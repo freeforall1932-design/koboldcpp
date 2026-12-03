@@ -1,0 +1,5 @@
+{
+  "library_dir": "/path/to/your/manga/library",
+  "index_path": "index.json",
+  "temperature": 0.2
+}
