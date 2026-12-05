@@ -35,7 +35,8 @@ vision-scanning remaining thumbnails one by one. Later: chrome extension/app UI 
 | Working branch | `arena/e3c891f5-koboldcpp` (session branch — do all work here) |
 | Base upstream | `lostruins/koboldcpp@concedo` at `69dedbe` — fork `concedo` is **identical** to it (0/0) |
 | Commits on branch | see `git log --oneline f41f621..HEAD` (7ad92f3 → 5ee924e → 66c1e6f → 83f0d88 → docs commit) |
-| Pull request | **PR #1**: https://github.com/freeforall1932-design/koboldcpp/pull/1 (base `concedo`, NOT merged — kept open for visibility) |
+| Pull request | **PR #1 — MERGED** into `concedo` as merge commit `48696c6` (2026-12-05 22:03 UTC) |
+| Upstream status | upstream `lostruins/koboldcpp@concedo` moved to `0704171` (Dec 5) — **455 commits ahead** of our sync point `69dedbe`, incl. `colab.ipynb` edits. **Manual sync via GitHub "Sync fork" pending** (user handles it); expect a possible conflict in `colab.ipynb` only — `library-app/` cannot conflict (folder doesn't exist upstream). |
 | Verification | `librarian.py` tested end-to-end against a mock KoboldCpp HTTP server. **Real-model run not done yet.** |
 
 ## 3. How to get the diff / patches (multiple ways)
