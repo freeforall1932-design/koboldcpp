@@ -1,0 +1,82 @@
+# WORKLOG — chronological session log
+
+Session spanned two days (sandbox was wiped between them): sync + first commits on 2026-12-03,
+review pass + PR + docs on 2026-12-05. Branch: `arena/e3c891f5-koboldcpp` (fork of
+`freeforall1932-design/koboldcpp@concedo`, itself synced to `lostruins/koboldcpp@concedo`).
+
+---
+
+### Step 1 — State audit (session start)
+- Found workspace = pristine checkout at base `f41f621` ("updated readme", Oct 17), zero local commits.
+- `colab.ipynb` present but 2 upstream commits behind the notebook at the user's link
+  (`lostruins/koboldcpp@concedo`): missing "Official links" line + `MusicModel` dropdown (AceStep/YuE2).
+
+### Step 2 — Upstream sync verification
+- User's fork `concedo` synced with upstream: GitHub compare = `ahead_by:1315, behind_by:0` vs old base.
+- Fetched `origin/concedo` (first fetch timed out but completed in background — beware),
+  fast-forwarded the session branch: `f41f621 → 69dedbe` ("updated lite", Nov 22).
+- Verified `colab.ipynb` blob `9373048a` == upstream byte-identical.
+
+### Step 3 — Commit `7ad92f3`: colab endpoint capture
+- Replaced raw `!./koboldcpp_linux …` launch line with a Python streaming launcher (same command):
+  captures trycloudflare/localtunnel URL, prints banner + `KCPP_ENDPOINT_JSON:` line, writes
+  `/content/koboldcpp_endpoint.json` + `/content/koboldcpp_public_url.txt` + `/content/kcpp_launch.log`,
+  sets `KOBOLDCPP_ENDPOINT_URL`, status `starting→ready→stopped`.
+- Added integration-doc cell (CORS facts verified in koboldcpp.py: per-origin ACAO `*`,
+  methods/headers allowed; route table) + endpoint health-check cell.
+- **Tested**: extracted the new block from the notebook and ran it against a fake
+  `koboldcpp_linux` emitting the same tunnel lines — capture/banner/files/status all verified.
+- Sandboxed machine has no `/content` (Colab-only path); test used `/tmp` substitution.
+
+### — SANDBOX WIPE #1 —
+- Workspace reverted to `f41f621`; commit survived on remote; restored via
+  `git reset --hard origin/arena/e3c891f5-koboldcpp`.
+
+### Step 4 — Commit `5ee924e`: library-app + Colab preset
+- Researched current uncensored VLMs (HF): picked **prithivMLmods/Qwen3-VL-8B-Instruct-abliterated-v2**
+  (abliterated v2, 0-refusal captioning, Qwen3-VL vision + thinking, GGUF + mmproj-Q8_0, T4-sized).
+  Alternatives logged in MODEL.md (HauhauCS Qwen3.5-4B/9B Uncensored-Aggressive, orcarouter Qwen3.8-27B).
+- Created `library-app/`: `MODEL.md`, `README.md`, `config.example.json`, `librarian.py`
+  (index/find/tags/describe/chat, stdlib-only), notebook preset `Library Vision 8B (Library)`
+  (model + mmproj only, ctx 32768) + doc-cell note.
+- **Mock-server test found & fixed 5 bugs**: `Path.suffix` on a str in sidecar discovery;
+  `tags` command demanded a live endpoint; tuple unpacking in index loop; sample records
+  colliding on one key (`::sample`); samples-branch resume filter using wrong record keys.
+
+### Step 5 — Commit `66c1e6f`: hygiene
+- Removed accidentally committed test artifact `library-app/find_results.json`; added `.gitignore`.
+
+### — SANDBOX WIPE #2 (Dec 3–5 gap) — restored from remote again —
+
+### Step 6 — Dec 5, commit `83f0d88`: review pass (7 fixes)
+1. README quickstart used nonexistent `--all` flag → removed (default = match ALL; `--any` opts in).
+2. `--url` before the subcommand was silently clobbered by subparser defaults → separate dest.
+3. Pasted URLs ending `/api` or `/v1` now stripped (KoboldCpp output invites this mistake).
+4. `match_score: "8/10"` string coercion before ranking sort.
+5. Lost-title relevance sort now counts sidecar tags, not just auto tags.
+6. `chat` REPL keeps system persona when trimming history.
+7. gitignore `index.json` / `config.json` / `koboldcpp_endpoint.json` (user data).
+- All re-verified against the mock server (5 flows).
+
+### Step 7 — Dec 5, PR opened
+- **PR #1** `concedo ← arena/e3c891f5-koboldcpp`
+  https://github.com/freeforall1932-design/koboldcpp/pull/1 — kept OPEN, not merged (visibility).
+
+### — SANDBOX WIPE #3 (Dec 5) — restored again —
+
+### Step 8 — Dec 5, docs + offline patch bundle (this commit)
+- User couldn't find the diff in the GitHub UI → HANDOFF.md documents every download route
+  (PR `.diff`/`.patch` URLs verified working: 955 lines served) and `library-app/patches/`
+  now holds `git format-patch` files + a combined `full-changes.diff` vs base `f41f621`.
+- Wrote `HANDOFF.md`, `WORKLIST.md` (tasks/review/limitations), `WORKLOG.md` (this file).
+
+---
+
+### Mock-server recipe (recreate for tests)
+Stdlib `http.server` on 127.0.0.1:8765 that: GET `/api/extra/version` →
+`{"result":"KoboldCpp","version":"…-mock"}`; POST chat/completions → if prompt contains
+"Index this library thumbnail" reply `<think>…</think>` + canned JSON (tests think-stripping);
+if "ONE specific item" → canned match_score JSON; else "generic reply". Fixtures: 2 flat images
+(one with `.json` sidecar, one with `.txt` sidecar) + 1 folder item with `thumb.jpg`, `item.json`
+sidecar, and `samples/p01.jpg`. Then run: `index`, `index --samples`, resume, `tags`,
+`find --tags wholesome,vanilla --scan …`, `find --text-only`, `describe`, `chat`.
