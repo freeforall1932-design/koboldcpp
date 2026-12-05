@@ -70,6 +70,29 @@ review pass + PR + docs on 2026-12-05. Branch: `arena/e3c891f5-koboldcpp` (fork 
   now holds `git format-patch` files + a combined `full-changes.diff` vs base `f41f621`.
 - Wrote `HANDOFF.md`, `WORKLIST.md` (tasks/review/limitations), `WORKLOG.md` (this file).
 
+### Step 9 — Dec 5, PR #1 MERGED
+- Merged `concedo ← arena/e3c891f5-koboldcpp` (--merge, no conflicts): merge commit `48696c6`.
+  All project changes (colab.ipynb + library-app/) now live on the fork's default branch.
+- Upstream checked before merging: 455 new commits since `69dedbe` (head `0704171` "fixed qwen4
+  mtp draft assert"), touching colab.ipynb + ~hundreds of C++/ggml files → sync deliberately NOT
+  done here (too heavy; user does it manually via GitHub Sync fork).
+- A post-merge doc update (commit `2f78979`) was mistakenly pushed to the closed session branch,
+  stranding it there; it is re-applied here as **PR #2** (`arena/4ff7e0b2-koboldcpp`) — the
+  HANDOFF/WORKLOG status rows you are reading now are that content, delivered properly.
+
+### Step 10 — Dec 5, patch bundle removed (PR #2 update)
+- All PR #1 commits confirmed merged on `concedo` → `library-app/patches/` deleted per user
+  decision (user will manually Sync fork right after this PR merges). Permanent offline copies
+  remain available via the PR #1 `.diff` / `.patch` URLs (see HANDOFF §3); HANDOFF references
+  to the bundle updated accordingly.
+
+### Step 11 — Dec 5, colab.ipynb maintenance contract documented (PR #2 update)
+- New HANDOFF §1b: upstream edits colab.ipynb every sync (proven twice), so after each manual
+  Sync fork the notebook must be re-aligned — §1b lists the 4 custom pieces to preserve
+  (Library Vision preset entry ×2, launch/capture block, doc + health-check cells), the
+  authoritative copy (PR #1 .patch / merge commit 48696c6), per-session alignment notes, and
+  a 10-second post-sync integrity check script. HANDOFF §2 rows refreshed to post-merge state.
+
 ---
 
 ### Mock-server recipe (recreate for tests)

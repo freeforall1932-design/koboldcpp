@@ -28,14 +28,59 @@ attributes, auto-tags, nsfw level into `index.json`), then find lost titles from
 ("English, wholesome + vanilla, white-haired kid in a sundress") by tag-filtering then
 vision-scanning remaining thumbnails one by one. Later: chrome extension/app UI + chat.
 
+### 1b. `colab.ipynb` maintenance contract — expect to re-align it after EVERY upstream sync
+
+Upstream edits `colab.ipynb` **constantly** (model presets come and go — proven twice already:
+the Nov sync swapped the music-model UI, the pending Dec sync touches the notebook again).
+Our fork carries **4 custom pieces** upstream doesn't know about, so every Sync fork will
+conflict in exactly this file (`library-app/` can never conflict — upstream doesn't have it).
+On conflict, keep upstream's new content **and** re-apply/preserve these pieces:
+
+1. **Preset dropdown entry** `Library Vision 8B (Library)` — appears in TWO places: the
+   `Template = ... # @param [...]` list, and the matching
+   `if Template == "Library Vision 8B (Library)":` preset branch (Model URL + CustomMmproj URL
+   + `CustomCtxSize = "32768"`). URLs live in `library-app/MODEL.md` too.
+2. **The launch block** — replaces upstream's raw `!./koboldcpp_linux …` line. Starts with
+   `# --- Launch KoboldCpp and auto-capture the PUBLIC endpoint URL for app integration ---`;
+   contains the URL-capture loop (trycloudflare/localtunnel regexes), the 🔗 banner, the
+   `KCPP_ENDPOINT_JSON:` line, and the `/content/koboldcpp_endpoint.json` /
+   `/content/koboldcpp_public_url.txt` / `/content/kcpp_launch.log` writes.
+3. **Integration doc cell** — markdown cell starting `## 🔗 Connect your Library app / Chrome
+   extension (integration notes)` (cell index 4, after upstream's 4 cells).
+4. **Health-check cell** — code cell titled `Show current endpoint / health check` (cell index 5).
+
+Authoritative copy of our customized notebook if ever lost: **PR #1 history** —
+`https://github.com/freeforall1932-design/koboldcpp/pull/1.patch` (or the `colab.ipynb` blob in
+merge commit `48696c6`).
+
+**Per-session alignment (separate from per-sync):** pick the template that matches the run's
+purpose (`Library Vision 8B (Library)` for indexing; other presets for general chat/image);
+the tunnel URL rotates every Colab session (apps must read it fresh); and if a preset fails to
+download, verify its HuggingFace URLs still resolve — repos get renamed/deleted (see MODEL.md).
+
+10-second post-sync integrity check:
+
+```bash
+python3 - <<'EOF'
+import json
+nb = json.load(open('colab.ipynb'))
+s = ''.join(nb['cells'][3]['source'])
+assert s.count('Library Vision 8B (Library)') == 2, "preset entry missing"
+assert 'KCPP_ENDPOINT_JSON' in s, "launch capture block missing"
+assert len(nb['cells']) >= 6 and 'Show current endpoint' in ''.join(nb['cells'][5]['source'])
+py = '\n'.join(l for l in s.splitlines() if not l.lstrip().startswith(('!','%')))
+compile(py, 'c3', 'exec')
+print('colab.ipynb custom pieces intact')
+EOF
+```
+
 ## 2. Current state (as of this handoff)
 
 | Thing | Value |
 |---|---|
-| Working branch | `arena/e3c891f5-koboldcpp` (session branch — do all work here) |
-| Base upstream | `lostruins/koboldcpp@concedo` at `69dedbe` — fork `concedo` is **identical** to it (0/0) |
-| Commits on branch | see `git log --oneline f41f621..HEAD` (7ad92f3 → 5ee924e → 66c1e6f → 83f0d88 → docs commit) |
-| Pull request | **PR #1**: https://github.com/freeforall1932-design/koboldcpp/pull/1 (base `concedo`, NOT merged — kept open for visibility) |
+| Working branch | PR #2 branch: `arena/4ff7e0b2-koboldcpp` (docs updates, branched from merge commit `48696c6`). PR #1 branch `arena/e3c891f5-koboldcpp` is closed/merged. |
+| Fork default branch | `concedo` at `48696c6` = upstream `69dedbe` + all 5 project commits |
+| Upstream status | upstream `lostruins/koboldcpp@concedo` moved to `0704171` (Dec 5) — **455 commits ahead** of our sync point `69dedbe`, incl. `colab.ipynb` edits. **Manual sync via GitHub "Sync fork" pending** (user handles it right after PR #2 merges); expect a possible conflict in `colab.ipynb` only — follow §1b to re-align. |
 | Verification | `librarian.py` tested end-to-end against a mock KoboldCpp HTTP server. **Real-model run not done yet.** |
 
 ## 3. How to get the diff / patches (multiple ways)
@@ -79,7 +124,6 @@ volatile. Commit + push early, push often.
 | `library-app/MODEL.md` | why abliterated Qwen3-VL-8B v2 (+mmproj); alternatives; VRAM math |
 | `library-app/README.md` | library layouts, index.json schema, quickstart, roadmap |
 | `library-app/config.example.json` | copy → `config.json`, set `library_dir` |
-| `library-app/patches/` | offline patch bundle (see §3) |
 
 Endpoint resolution in `librarian.py`: `--url` (before or after subcommand) → `$KCPP_URL` →
 `./koboldcpp_endpoint.json` → script-dir file. Pasted URLs with trailing `/api` or `/v1` are
