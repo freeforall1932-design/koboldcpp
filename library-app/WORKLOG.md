@@ -86,6 +86,13 @@ review pass + PR + docs on 2026-12-05. Branch: `arena/e3c891f5-koboldcpp` (fork 
   remain available via the PR #1 `.diff` / `.patch` URLs (see HANDOFF §3); HANDOFF references
   to the bundle updated accordingly.
 
+### Step 11 — Dec 5, colab.ipynb maintenance contract documented (PR #2 update)
+- New HANDOFF §1b: upstream edits colab.ipynb every sync (proven twice), so after each manual
+  Sync fork the notebook must be re-aligned — §1b lists the 4 custom pieces to preserve
+  (Library Vision preset entry ×2, launch/capture block, doc + health-check cells), the
+  authoritative copy (PR #1 .patch / merge commit 48696c6), per-session alignment notes, and
+  a 10-second post-sync integrity check script. HANDOFF §2 rows refreshed to post-merge state.
+
 ---
 
 ### Mock-server recipe (recreate for tests)
