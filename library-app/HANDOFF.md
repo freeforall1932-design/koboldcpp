@@ -80,7 +80,6 @@ volatile. Commit + push early, push often.
 | `library-app/MODEL.md` | why abliterated Qwen3-VL-8B v2 (+mmproj); alternatives; VRAM math |
 | `library-app/README.md` | library layouts, index.json schema, quickstart, roadmap |
 | `library-app/config.example.json` | copy → `config.json`, set `library_dir` |
-| `library-app/patches/` | offline patch bundle (see §3) |
 
 Endpoint resolution in `librarian.py`: `--url` (before or after subcommand) → `$KCPP_URL` →
 `./koboldcpp_endpoint.json` → script-dir file. Pasted URLs with trailing `/api` or `/v1` are

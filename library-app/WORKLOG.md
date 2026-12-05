@@ -80,6 +80,12 @@ review pass + PR + docs on 2026-12-05. Branch: `arena/e3c891f5-koboldcpp` (fork 
   stranding it there; it is re-applied here as **PR #2** (`arena/4ff7e0b2-koboldcpp`) — the
   HANDOFF/WORKLOG status rows you are reading now are that content, delivered properly.
 
+### Step 10 — Dec 5, patch bundle removed (PR #2 update)
+- All PR #1 commits confirmed merged on `concedo` → `library-app/patches/` deleted per user
+  decision (user will manually Sync fork right after this PR merges). Permanent offline copies
+  remain available via the PR #1 `.diff` / `.patch` URLs (see HANDOFF §3); HANDOFF references
+  to the bundle updated accordingly.
+
 ---
 
 ### Mock-server recipe (recreate for tests)
