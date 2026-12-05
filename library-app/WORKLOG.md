@@ -70,6 +70,15 @@ review pass + PR + docs on 2026-12-05. Branch: `arena/e3c891f5-koboldcpp` (fork 
   now holds `git format-patch` files + a combined `full-changes.diff` vs base `f41f621`.
 - Wrote `HANDOFF.md`, `WORKLIST.md` (tasks/review/limitations), `WORKLOG.md` (this file).
 
+### Step 9 — Dec 5, PR #1 MERGED
+- Merged `concedo ← arena/e3c891f5-koboldcpp` (--merge, no conflicts): merge commit `48696c6`.
+  All project changes (colab.ipynb + library-app/) now live on the fork's default branch.
+- Upstream checked before merging: 455 new commits since `69dedbe` (head `0704171` "fixed qwen4
+  mtp draft assert"), touching colab.ipynb + ~hundreds of C++/ggml files → sync deliberately NOT
+  done here (too heavy; user does it manually via GitHub Sync fork).
+- This doc commit lives on the session branch only (PR was already merged) — it rides along at
+  the next branch merge, or can be ignored; it's bookkeeping.
+
 ---
 
 ### Mock-server recipe (recreate for tests)
