@@ -37,7 +37,7 @@ Nothing else is required to run it — `librarian.py` uses only the Python stand
 
    ```bash
    python3 librarian.py find \
-     --tags "wholesome,vanilla" --all \
+     --tags "wholesome,vanilla" \
      --memory "English title, wholesome and vanilla tags. Thumbnail: white haired small kid wearing a sundress, sunny outdoor setting, soft pastel colors" \
      --scan 100
    ```

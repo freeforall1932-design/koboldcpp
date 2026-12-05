@@ -1,1 +1,5 @@
 find_results.json
+index.json
+config.json
+koboldcpp_endpoint.json
+__pycache__/

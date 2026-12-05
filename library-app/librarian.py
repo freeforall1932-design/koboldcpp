@@ -80,7 +80,7 @@ def die(msg):
 
 
 def resolve_endpoint(args):
-    base = args.url or os.environ.get("KCPP_URL")
+    base = getattr(args, "url", None) or getattr(args, "url_top", None) or os.environ.get("KCPP_URL")
     if not base:
         for cand in (Path.cwd() / "koboldcpp_endpoint.json", SCRIPT_DIR / "koboldcpp_endpoint.json"):
             if cand.is_file():
@@ -96,6 +96,10 @@ def resolve_endpoint(args):
             "PUBLIC ENDPOINT URL banner), set $KCPP_URL, or drop "
             "koboldcpp_endpoint.json next to this script.")
     base = base.rstrip("/")
+    # tolerate pasted API paths like ".../api" or ".../v1" (copied from the launcher output)
+    for suffix in ("/api", "/v1"):
+        if base.lower().endswith(suffix):
+            base = base[: -len(suffix)]
     try:
         info = http_json(base + "/api/extra/version", timeout=15)
         print(f"endpoint OK: {base}  (KoboldCpp {info.get('version', '?')})")
@@ -369,7 +373,7 @@ def cmd_find(args, base):
             recs = hits
             print(f"  text prefilter on cached descriptions -> {len(recs)} candidates")
     if args.text_only:
-        recs.sort(key=lambda r: -len(set(wanted) & set(r.get("auto_tags", []))) if wanted else 0)
+        recs.sort(key=lambda r: -len(set(wanted) & set(list(r.get("auto_tags", [])) + list(r.get("sidecar_tags", [])))) if wanted else 0)
         recs = recs[:args.scan]
         print(f"stage 2: text-only ranking over {len(recs)} cached descriptions")
         results = []
@@ -381,7 +385,7 @@ def cmd_find(args, base):
                             "match_score": score, "verdict": "text-only prefilter score",
                             "matched_attributes": [], "missing": []})
     else:
-        recs.sort(key=lambda r: -len(set(wanted) & set(r.get("auto_tags", []))) if wanted else 0)
+        recs.sort(key=lambda r: -len(set(wanted) & set(list(r.get("auto_tags", [])) + list(r.get("sidecar_tags", [])))) if wanted else 0)
         recs = recs[:args.scan]
         print(f"stage 2: vision scan of {len(recs)} thumbnails one by one"
               + (" (thinking on)" if args.think else ""))
@@ -397,8 +401,12 @@ def cmd_find(args, base):
             raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
                             max_tokens=400, temperature=cfg.get("temperature", 0.2))
             parsed = extract_json(raw) or {}
+            try:
+                _score = int(str(parsed.get("match_score", 0)).split("/")[0].strip())
+            except (ValueError, TypeError):
+                _score = 0
             r2 = {"key": key, "title": r.get("title"),
-                  "match_score": parsed.get("match_score", 0),
+                  "match_score": _score,
                   "matched_attributes": parsed.get("matched_attributes", []),
                   "missing": parsed.get("missing", []),
                   "verdict": parsed.get("verdict", "")}
@@ -455,7 +463,7 @@ def cmd_chat(args, base):
             break
         msgs.append({"role": "user", "content": line})
         print(f"librarian> {chat_call(base, msgs, max_tokens=600)}")
-        msgs = msgs[-11:]  # keep it small
+        msgs = [msgs[0]] + msgs[-10:]  # keep system message + recent turns
 
 
 # --------------------------------------------------------------------------- #
@@ -464,7 +472,7 @@ def cmd_chat(args, base):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--url", help="KoboldCpp endpoint base URL (overrides env/file)")
+    ap.add_argument("--url", dest="url_top", metavar="URL", help="KoboldCpp endpoint base URL (overrides env/file)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p):
