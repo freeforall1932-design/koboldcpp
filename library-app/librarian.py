@@ -1,25 +1,37 @@
 #!/usr/bin/env python3
-"""librarian.py — Vision indexer & lost-title finder for an offline manga library.
+"""librarian.py — Vision indexer & lost-title finder (headless sidecar for nh-dw-2.0).
 
-Talks to a KoboldCpp server (vision LLM + mmproj, e.g. the abliterated Qwen3-VL from
-the "Library Vision 8B (Library)" Colab preset) over its OpenAI-compatible API.
-Standard library only — no pip dependencies.
+Talks to a KoboldCpp server (vision LLM + mmproj, e.g. the "Library Vision 8B (Library)"
+or default "Gemma4 E4B Uncensored (General)" Colab preset) over its OpenAI-compatible API.
+Standard library only — no pip dependencies (Pillow, if installed, enables <=448px JPEG
+resizing for batched find scans and the fast RGB color-layout pre-check).
+
+Two library layouts:
+  nhdw    <root>/library/<site>.jsonl  (INDEX_SCHEMA = 1 positional catalog rows)
+          <root>/thumbs/<sha256-of-cover-url>          cached cover images
+          <root>/samples/<site>/[shard/]<id>__<range>.pack   optional sample pages
+          -> writes additive sidecars to <root>/library/visual-tags/<site>.jsonl
+             (stage-then-promote *.tmp -> *.jsonl, keyed "<site>:<id>")
+  legacy  folder of images / per-item folders with sidecars -> index.json (fallback)
 
 Commands:
-  index     describe every thumbnail in your library with the vision model -> index.json
-  find      lost-title search: tag filter -> scan remaining thumbnails one by one
+  index     describe every thumbnail with the vision model -> sidecar (nhdw) or index.json (legacy)
+  find      lost-title search: tag filter -> batched vision scan of remaining thumbnails
   describe  describe a single image
-  tags      list all tags in the index (for planning filters)
+  tags      list all tags in the catalog/sidecar or index (offline)
   chat      tiny chat REPL against the endpoint
 
-Endpoint resolution order: --url flag > $KCPP_URL > ./koboldcpp_endpoint.json >
-<folder of this script>/koboldcpp_endpoint.json. The JSON file is written by the
-Colab notebook (/content/koboldcpp_endpoint.json) — download it and drop it here,
-or just pass the URL.
+Endpoint resolution: --url > $KCPP_URL > ./koboldcpp_endpoint.json > <script dir>/...
+Auth: --api-key > $KCPP_API_KEY > `api_key` field of the endpoint file (Colab ApiPassword).
+All chat calls use stream:true SSE (defeats the Cloudflare Quick Tunnel ~100s HTTP 524
+idle timeout) and send `bypass-tunnel-reminder: true` for *.loca.lt URLs.
 """
 
 import argparse
 import base64
+import glob as globmod
+import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -34,6 +46,27 @@ from pathlib import Path
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 SCRIPT_DIR = Path(__file__).resolve().parent
 
+# Retry pacing (tests set this to 0 for speed).
+RETRY_BASE_SLEEP = 3.0
+
+# Set by resolve_endpoint(); attached to every request when present.
+API_KEY = None
+
+# nh-dw-2.0 INDEX_SCHEMA = 1 gallery row positions (src/library/indexFormat.ts ROW).
+ROW_ID, ROW_MEDIA_ID, ROW_TITLE, ROW_PAGES, ROW_UPLOADED, ROW_TAG_IDS, ROW_THUMB_EXT = range(7)
+INDEX_SCHEMA = 1
+
+COLOR_LAYOUTS = ("full_color", "colored_cover_mono_interior", "monochrome")
+# color_layout -> synthetic vtag (matches nh-dw-2.0's vtag:* vocabulary)
+COLOR_VTAG = {
+    "full_color": "full color",
+    "colored_cover_mono_interior": "color-cover-mono-pages",
+    "monochrome": "monochrome",
+}
+# Saturation thresholds (LIBRARIAN_AND_MULTIROOT_PLAN.md §1.4 chroma pre-check).
+COVER_COLORFUL_SAT = 0.10   # cover mean saturation > 0.10 counts as colored
+INTERIOR_MONO_SAT = 0.04    # interior pages 2-5 mean saturation < 0.04 counts as mono
+
 SYSTEM_PERSONA = (
     "You are the vision indexer for a private adult (NSFW) comic/manga library. "
     "Your job is factual visual description of cover art and sample pages for cataloguing "
@@ -44,24 +77,47 @@ SYSTEM_PERSONA = (
 )
 
 INDEX_PROMPT = (
-    "Index this library thumbnail. Output STRICT JSON with exactly these keys:\n"
-    '{"description": "1-3 sentences describing the image",\n'
-    ' "attributes": {"hair": "...", "age_impression": "...", "clothing": "...", '
-    '"pose": "...", "setting": "...", "art_style": "...", "color_palette": "...", '
-    '"notable_features": ["..."]},\n'
+    "Index this library thumbnail (interior sample pages are provided after the cover when available). "
+    "Output STRICT JSON with exactly these keys:\n"
+    '{"description": "1-3 sentences describing the cover",\n'
+    ' "color_layout": "full_color|colored_cover_mono_interior|monochrome",\n'
+    ' "attributes": {"hair_color": "...", "hair_style": "...", "clothing": "...", '
+    '"body_age_impression": "...", "pose": "...", "setting": "...", "art_style": "...", '
+    '"color_palette": "...", "notable_features": ["..."]},\n'
     ' "tags": ["3-10 lowercase descriptive tags", "..."],\n'
     ' "nsfw_level": "safe|ecchi|explicit"}\n'
-    "age_impression: your best estimate (e.g. 'small child (6-10)', 'teen', 'adult'). "
-    "Every attribute key must be present (use \"unknown\" if truly not visible)."
+    "color_layout: full_color = every page is in color; colored_cover_mono_interior = the "
+    "cover/thumbnail is colored but the interior pages are black-and-white; monochrome = no "
+    "colors anywhere. Judge from ALL images provided. body_age_impression: your best estimate "
+    "(e.g. 'small child (6-10)', 'teen', 'adult'). Never read or transcribe text. Every "
+    'attribute key must be present (use "unknown" if truly not visible).'
 )
 
 FIND_PROMPT = (
     "I am looking for ONE specific item in my library. Everything I remember about it:\n"
-    "\"{memory}\"\n\n"
-    "Compare this thumbnail against my memory carefully (hair, apparent age, clothing, "
-    "setting, palette, mood). Output STRICT JSON with exactly these keys:\n"
+    "\"{memory}\"\n"
+    "{exclude_line}"
+    "Compare this thumbnail (plus interior pages when provided) against my memory carefully "
+    "(hair, apparent age, clothing, setting, palette, color layout, mood). Output STRICT JSON "
+    "with exactly these keys:\n"
     '{{"match_score": 0-10, "matched_attributes": ["which remembered details are visible"],'
-    ' "missing": ["remembered details NOT visible here"], "verdict": "one short line"}}'
+    ' "missing": ["remembered details NOT visible here"],'
+    ' "color_layout": "full_color|colored_cover_mono_interior|monochrome|unknown",'
+    ' "verdict": "one short line"}}'
+)
+
+FIND_BATCH_PROMPT = (
+    "I am looking for ONE specific item in my library. Here are {n} candidate covers in order.\n"
+    "Everything I remember about it:\n"
+    "\"{memory}\"\n"
+    "{exclude_line}"
+    "Candidates:\n"
+    "{candidates}"
+    "Score EACH image 0-10 against my memory (hair, apparent age, clothing, setting, palette, "
+    "color layout, mood). Output STRICT JSON as an array with exactly {n} objects in the same "
+    "order as the images:\n"
+    '[{{"key": "<candidate key>", "match_score": 0-10, "matched_attributes": [...],'
+    ' "missing": [...], "verdict": "one short line"}}, ...]'
 )
 
 CHAT_INSTRUCTIONS = (
@@ -79,18 +135,38 @@ def die(msg):
     sys.exit(1)
 
 
+def request_headers(url, ctype="application/json", accept=None):
+    """Shared request headers: auth bearer, LocalTunnel reminder bypass."""
+    h = {"Content-Type": ctype, "Client-Agent": "librarian:1.0:arena"}
+    if accept:
+        h["Accept"] = accept
+    if API_KEY:
+        h["Authorization"] = "Bearer " + API_KEY
+    if ".loca.lt" in url:
+        # LocalTunnel otherwise serves its HTML interstitial instead of JSON.
+        h["bypass-tunnel-reminder"] = "true"
+    return h
+
+
 def resolve_endpoint(args):
+    global API_KEY
     base = getattr(args, "url", None) or getattr(args, "url_top", None) or os.environ.get("KCPP_URL")
-    if not base:
-        for cand in (Path.cwd() / "koboldcpp_endpoint.json", SCRIPT_DIR / "koboldcpp_endpoint.json"):
-            if cand.is_file():
-                try:
-                    base = json.loads(cand.read_text(encoding="utf-8")).get("url")
-                    if base:
-                        print(f"using endpoint from {cand}")
-                        break
-                except Exception:
-                    pass
+    file_key = None
+    # endpoint files are consulted for url AND api_key even when --url was passed
+    # (Colab writes the ApiPassword only into koboldcpp_endpoint.json).
+    for cand in (Path.cwd() / "koboldcpp_endpoint.json", SCRIPT_DIR / "koboldcpp_endpoint.json"):
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if not base and data.get("url"):
+                    base = data.get("url")
+                    print(f"using endpoint from {cand}")
+                if not file_key and data.get("api_key"):
+                    file_key = data.get("api_key")
+            except Exception:
+                pass
+        if base and file_key:
+            break
     if not base:
         die("no endpoint. Pass --url http://...trycloudflare.com (see the Colab "
             "PUBLIC ENDPOINT URL banner), set $KCPP_URL, or drop "
@@ -100,9 +176,15 @@ def resolve_endpoint(args):
     for suffix in ("/api", "/v1"):
         if base.lower().endswith(suffix):
             base = base[: -len(suffix)]
+    API_KEY = (getattr(args, "api_key", None) or getattr(args, "api_key_top", None)
+               or os.environ.get("KCPP_API_KEY") or file_key)
     try:
         info = http_json(base + "/api/extra/version", timeout=15)
-        print(f"endpoint OK: {base}  (KoboldCpp {info.get('version', '?')})")
+        caps = " ".join(f"{k}={info.get(k)}" for k in ("llm", "vision", "embeddings", "jinja", "protected")
+                        if k in info)
+        print(f"endpoint OK: {base}  (KoboldCpp {info.get('version', '?')})"
+              + (f"  [{caps}]" if caps else "")
+              + ("  [auth: bearer]" if API_KEY else ""))
     except Exception as e:
         die(f"endpoint not responding at {base} ({e}). Is the Colab VM still running?")
     return base
@@ -110,33 +192,79 @@ def resolve_endpoint(args):
 
 def http_json(url, payload=None, timeout=120):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Content-Type": "application/json", "Client-Agent": "librarian:1.0:arena"}
-    req = urllib.request.Request(url, data=data, headers=headers)
+    req = urllib.request.Request(url, data=data, headers=request_headers(url))
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
-def chat_call(base, messages, max_tokens=700, temperature=0.2, retries=2):
+def _read_sse(resp):
+    """Accumulate choices[0].delta.content from an OpenAI-style SSE body."""
+    parts = []
+    for raw in resp:  # HTTPResponse iterates by line
+        line = raw.decode("utf-8", "replace").strip()
+        if not line or line.startswith(":"):  # comments / keepalives
+            continue
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        try:
+            obj = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        choices = obj.get("choices") or [{}]
+        delta = choices[0].get("delta") or {}
+        chunk = delta.get("content")
+        if not chunk:
+            chunk = (choices[0].get("message") or {}).get("content")
+        if chunk:
+            parts.append(chunk)
+    return "".join(parts)
+
+
+def chat_call(base, messages, max_tokens=700, temperature=0.2, retries=2, timeout=600):
+    """POST /v1/chat/completions with stream:true SSE.
+
+    Streaming commits the HTTP 200 + event-stream headers before generation starts,
+    which defeats the Cloudflare Quick Tunnel ~100s TTFB timeout (HTTP 524) that
+    silently killed non-streaming multi-image VLM prefill requests.
+    """
     payload = {
         "model": "koboldcpp",
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
+        "stream": True,
     }
+    url = base + "/v1/chat/completions"
     last = None
     for attempt in range(retries + 1):
         try:
-            resp = http_json(base + "/v1/chat/completions", payload)
-            content = resp["choices"][0]["message"]["content"] or ""
+            req = urllib.request.Request(
+                url, data=json.dumps(payload).encode("utf-8"),
+                headers=request_headers(url, accept="text/event-stream"))
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                ctype = resp.headers.get("Content-Type", "")
+                if "event-stream" in ctype or "ndjson" in ctype:
+                    content = _read_sse(resp)
+                else:  # server ignored stream:true — plain JSON body
+                    body = json.loads(resp.read().decode("utf-8", "replace"))
+                    content = (body["choices"][0]["message"].get("content") or "")
             return strip_think(content)
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", "replace")[:300]
-            if e.code < 500 and attempt == retries:
+            if e.code in (401, 403):
+                die(f"API error {e.code}: {body}\n"
+                    "The endpoint requires Authorization: Bearer <api_key> — pass --api-key, "
+                    "set $KCPP_API_KEY, or use a koboldcpp_endpoint.json containing api_key.")
+            if e.code < 500:
                 die(f"API error {e.code}: {body}")
             last = f"HTTP {e.code}: {body}"
         except Exception as e:
             last = str(e)
-        time.sleep(3 * (attempt + 1))
+        if attempt < retries:
+            time.sleep(RETRY_BASE_SLEEP * (attempt + 1))
     die(f"chat call failed after retries: {last}")
 
 
@@ -156,7 +284,9 @@ def strip_think(text):
 
 
 def extract_json(text):
-    """Pull the first balanced {...} object out of a (possibly chatty) string."""
+    """Pull the first balanced {...} object or [...] array out of a (possibly chatty) string."""
+    if not text:
+        return None
     depth, start, in_str, esc = 0, None, False, False
     for i, ch in enumerate(text):
         if in_str:
@@ -169,11 +299,11 @@ def extract_json(text):
             continue
         if ch == '"':
             in_str = True
-        elif ch == "{":
+        elif ch in "{[":
             if depth == 0:
                 start = i
             depth += 1
-        elif ch == "}":
+        elif ch in "}]":
             if depth == 0:
                 continue
             depth -= 1
@@ -186,23 +316,399 @@ def extract_json(text):
     return None
 
 
-def encode_image(path):
+# --------------------------------------------------------------------------- #
+# image encoding (+ optional Pillow resize / RGB pre-check)
+# --------------------------------------------------------------------------- #
+
+def _pil():
+    try:
+        from PIL import Image  # optional: enables <=448px JPEG batches + chroma pre-check
+        return Image
+    except Exception:
+        return None
+
+
+def _mime_for(ext):
+    return {
+        "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
+        "webp": "image/webp", "gif": "image/gif", "bmp": "image/bmp",
+    }.get((ext or "").lower(), mimetypes.guess_type("x." + (ext or "jpg"))[0] or "image/jpeg")
+
+
+def encode_image_bytes(data, mime):
+    b64 = base64.b64encode(data).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def encode_image(path, resize=False):
+    """base64 data URL for a file path. resize=True downscales to <=448px JPEG via Pillow."""
+    if resize:
+        Image = _pil()
+        if Image is not None:
+            try:
+                img = Image.open(path)
+                img.thumbnail((448, 448))
+                if img.mode != "RGB":
+                    img = img.convert("RGB")
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=85)
+                return encode_image_bytes(buf.getvalue(), "image/jpeg")
+            except Exception:
+                pass  # fall through to raw bytes
     mime = mimetypes.guess_type(str(path))[0] or "image/jpeg"
     b64 = base64.b64encode(Path(path).read_bytes()).decode("ascii")
     return f"data:{mime};base64,{b64}"
 
 
-def vision_message(text, image_paths, think=False):
+def _image_item_to_url(item, resize=False):
+    """item: str path | ('bytes', data, mime) | already-built data URL."""
+    if isinstance(item, str):
+        if item.startswith("data:"):
+            return item
+        return encode_image(item, resize=resize)
+    if isinstance(item, tuple) and item and item[0] == "bytes":
+        return encode_image_bytes(item[1], item[2])
+    raise ValueError(f"unsupported image item: {type(item)!r}")
+
+
+def vision_message(text, image_items, think=False, resize=False):
+    """image_items: paths, ('bytes', data, mime) tuples, or data URLs."""
     if not think and "/no_think" not in text:
         text += "  /no_think"
     content = [{"type": "text", "text": text}]
-    for p in image_paths:
-        content.append({"type": "image_url", "image_url": {"url": encode_image(p)}})
+    for item in image_items:
+        content.append({"type": "image_url", "image_url": {"url": _image_item_to_url(item, resize=resize)}})
     return {"role": "user", "content": content}
 
 
+def rgb_color_layout(cover, interiors):
+    """Fast local chroma pre-check (Pillow required; None otherwise).
+
+    cover: path or ('bytes', data, mime); interiors: same, pages 2-5 (may be empty —
+    a monochrome cover alone is conclusive, a colored cover alone is not).
+    Returns color_layout string or None when evidence is insufficient.
+    """
+    if cover is None:
+        return None
+    Image = _pil()
+    if Image is None:
+        return None
+
+    def mean_sat(src):
+        try:
+            if isinstance(src, tuple) and src and src[0] == "bytes":
+                img = Image.open(io.BytesIO(src[1]))
+            elif isinstance(src, tuple) and src and src[0] == "path":
+                img = Image.open(src[1])
+            else:
+                img = Image.open(src)
+            img = img.convert("RGB")
+            img.thumbnail((64, 64))  # more than enough for mean saturation
+            raw = img.tobytes()
+            total, n = 0.0, 0
+            for i in range(0, len(raw), 3):
+                r, g, b = raw[i], raw[i + 1], raw[i + 2]
+                mx, mn = max(r, g, b), min(r, g, b)
+                total += 0.0 if mx == 0 else (mx - mn) / mx
+                n += 1
+            return total / max(n, 1)
+        except Exception:
+            return None
+
+    cs = mean_sat(cover)
+    if cs is None:
+        return None
+    interior_sats = [s for s in (mean_sat(p) for p in interiors) if s is not None]
+    if not interior_sats:
+        # cover-only evidence: monochrome cover is conclusive, colored cover is not
+        return "monochrome" if cs <= INTERIOR_MONO_SAT else None
+    ins = sum(interior_sats) / len(interior_sats)
+    if cs > COVER_COLORFUL_SAT and ins < INTERIOR_MONO_SAT:
+        return "colored_cover_mono_interior"
+    if cs > COVER_COLORFUL_SAT:
+        return "full_color"
+    if ins < INTERIOR_MONO_SAT:
+        return "monochrome"
+    return None
+
+
 # --------------------------------------------------------------------------- #
-# library discovery
+# nh-dw-2.0 catalog (INDEX_SCHEMA = 1) + sample packs + visual-tags sidecar
+# --------------------------------------------------------------------------- #
+
+def _norm_tag(t):
+    return " ".join(str(t).lower().replace("-", " ").split())
+
+
+def is_catalog_file(path):
+    """True when the first line of path is an INDEX_SCHEMA=1 _meta header."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                v = json.loads(line)
+                return (isinstance(v, dict) and isinstance(v.get("_meta"), dict)
+                        and v["_meta"].get("schema") == INDEX_SCHEMA)
+    except Exception:
+        return False
+    return False
+
+
+def detect_nhdw(root):
+    """Return (libdir, [catalog paths]) when root is an nh-dw-2.0 data root, else (None, [])."""
+    root = Path(root)
+    if (root / "library").is_dir():
+        libdir = root / "library"
+    elif root.name == "library":
+        libdir = root
+    else:
+        return None, []
+    catalogs = [p for p in sorted(libdir.glob("*.jsonl")) if is_catalog_file(p)]
+    if not catalogs:
+        return None, []
+    return libdir, catalogs
+
+
+def parse_catalog(path):
+    """Parse an INDEX_SCHEMA=1 .jsonl catalog -> (meta, tags_by_id, rows).
+
+    Malformed lines are skipped with a warning; the first line must be _meta.
+    Delta files (meta.delta=true) are readable — their rows are NEW-or-CHANGED.
+    """
+    path = Path(path)
+    meta, tags, rows = None, {}, []
+    bad = 0
+    with open(path, "r", encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                v = json.loads(line)
+            except json.JSONDecodeError:
+                bad += 1
+                continue
+            if meta is None:
+                if not (isinstance(v, dict) and isinstance(v.get("_meta"), dict)):
+                    die(f"{path.name}: first line must be the _meta header (line {lineno})")
+                if v["_meta"].get("schema") != INDEX_SCHEMA:
+                    die(f"{path.name}: unsupported index schema {v['_meta'].get('schema')} "
+                        f"(this build reads schema {INDEX_SCHEMA})")
+                meta = v["_meta"]
+                continue
+            if isinstance(v, dict) and v.get("_t") == 1:
+                if isinstance(v.get("id"), int) and isinstance(v.get("n"), str):
+                    tags[v["id"]] = v
+                else:
+                    bad += 1
+            elif isinstance(v, list) and len(v) >= 6:
+                rows.append(v)
+            else:
+                bad += 1
+    if meta is None:
+        die(f"{path.name}: missing _meta header")
+    if bad:
+        print(f"  ! {path.name}: skipped {bad} malformed line(s)")
+    meta.setdefault("site", path.stem)
+    return meta, tags, rows
+
+
+def cover_thumb_url(site, media_id, thumb_ext):
+    """Tier-3 cover URL derivation — mirrors library.ts coverUrl()."""
+    if site == "nhentai" and media_id:
+        return f"https://t.nhentai.net/galleries/{media_id}/thumb.{thumb_ext or 'jpg'}"
+    return None
+
+
+def find_pack(root, site, gid, want_ranges=None):
+    """Locate <root>/samples/<site>/[shard/]<id>__<range>.pack -> (path, range) or (None, None)."""
+    base = Path(root) / "samples" / site
+    if not base.is_dir():
+        return None, None
+    esc = globmod.escape(gid)
+    hits = list(base.glob(f"{esc}__*.pack")) + list(base.glob(f"*/{esc}__*.pack"))
+    found = {}
+    for p in hits:
+        stem = p.stem  # <id>__<range>
+        if stem.startswith(gid + "__"):
+            found[stem[len(gid) + 2:]] = p
+    if not found:
+        return None, None
+    order = want_ranges or sorted(found, key=lambda r: (len(r), r))
+    for rng in order:
+        if rng in found:
+            return found[rng], rng
+    rng = sorted(found)[0]
+    return found[rng], rng
+
+
+def pack_slice(path, rng, wanted_abs_pages):
+    """Extract pages with absolute numbers in wanted_abs_pages from a pack named <id>__<range>.
+
+    Sample .pack layout (LIBRARIAN_AND_MULTIROOT_PLAN.md §3.2): a 128-byte JSON offset
+    header followed by concatenated image blobs. The Phase 8 writer is not landed yet,
+    so the header parser accepts both shapes:
+      {"pages"/"entries":[{"off"/"offset","len"/"length"/"size","ext"}...]}
+      {"offsets":[...], "sizes"/"lengths":[...], "exts":[...]}
+    Offsets are absolute file offsets. Entry i holds absolute page range_start+i where
+    range_start is the first number of the pack's <range> name (1-5 -> 1, 6-10 -> 6).
+    Returns [(ext, bytes), ...] in page order.
+    """
+    try:
+        range_start = int(str(rng).split("-")[0])
+    except (ValueError, AttributeError):
+        range_start = 1
+    data = Path(path).read_bytes()
+    entries = []
+    if len(data) >= 128:
+        txt = data[:128].decode("utf-8", "replace").strip("\x00").strip()
+        s, e = txt.find("{"), txt.rfind("}")
+        if s >= 0 and e >= 0:
+            try:
+                hdr = json.loads(txt[s:e + 1])
+            except json.JSONDecodeError:
+                hdr = None
+            if isinstance(hdr, dict):
+                lst = hdr.get("pages") or hdr.get("entries")
+                if isinstance(lst, list):
+                    for p in lst:
+                        if isinstance(p, dict):
+                            off = p.get("off", p.get("offset"))
+                            ln = p.get("len", p.get("length", p.get("size")))
+                            if off is not None and ln is not None:
+                                entries.append((int(off), int(ln), str(p.get("ext", "jpg"))))
+                elif isinstance(hdr.get("offsets"), list):
+                    offs = hdr["offsets"]
+                    lns = hdr.get("sizes") or hdr.get("lengths") or hdr.get("lens") or []
+                    exts = hdr.get("exts") or hdr.get("extensions") or []
+                    for i, off in enumerate(offs):
+                        ln = lns[i] if i < len(lns) else 0
+                        ext = exts[i] if i < len(exts) else "jpg"
+                        entries.append((int(off), int(ln), str(ext)))
+    out = []
+    for i, (off, ln, ext) in enumerate(entries):
+        abs_page = range_start + i
+        if abs_page in wanted_abs_pages and off >= 0 and ln > 0 and off + ln <= len(data):
+            out.append((ext, data[off:off + ln]))
+    return out
+
+
+def resolve_cover(root, site, media_id, thumb_ext, gid):
+    """Local cover image for a catalog row -> ('path', p) | ('bytes', data, mime) | None.
+
+    1. nhentai: cached thumb at <root>/thumbs/<sha256(cover URL)> (thumbCache.ts keying)
+    2. sample pack page 1 from a 1-5 / 1-10 pack
+    """
+    url = cover_thumb_url(site, media_id, thumb_ext)
+    if url:
+        key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        p = Path(root) / "thumbs" / key
+        if p.is_file():
+            return ("path", str(p))
+    for rng in ("1-5", "1-10"):
+        pack, got_rng = find_pack(root, site, gid, want_ranges=[rng])
+        if pack:
+            pages = pack_slice(pack, got_rng, {1})
+            if pages:
+                ext, data = pages[0]
+                return ("bytes", data, _mime_for(ext))
+    return None
+
+
+def interior_pages_2_5(root, site, gid):
+    """[('bytes', data, mime), ...] for absolute pages 2-5, or []."""
+    pack, rng = find_pack(root, site, gid, want_ranges=["1-5", "1-10"])
+    if not pack:
+        return []
+    out = []
+    for ext, data in pack_slice(pack, rng, {2, 3, 4, 5}):
+        out.append(("bytes", data, _mime_for(ext)))
+    return out
+
+
+def sidecar_path(libdir, site):
+    return Path(libdir) / "visual-tags" / f"{site}.jsonl"
+
+
+def load_sidecar(path):
+    """Merged records from <site>.jsonl AND a leftover <site>.jsonl.tmp (crash resume).
+
+    Malformed lines are skipped so a torn tmp write never poisons the merge.
+    """
+    recs = {}
+    path = Path(path)
+    for f in (path, Path(str(path) + ".tmp")):
+        if not f.is_file():
+            continue
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(r, dict) and isinstance(r.get("key"), str):
+                recs[r["key"]] = r
+    return recs
+
+
+def save_sidecar(path, recs):
+    """Stage-then-promote: write <file>.tmp fully, then atomic os.replace -> <file>.
+
+    An interrupted run can never corrupt the previously promoted .jsonl; the tmp
+    holds the newest state and is merged back in by load_sidecar() on resume.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(str(path) + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        for key in sorted(recs):
+            f.write(json.dumps(recs[key], ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def build_visual_record(site, gid, title, parsed, rgb_hint):
+    """Sidecar record per the cross-repo contract (additive keys allowed)."""
+    layout = rgb_hint  # measured chroma wins when available
+    if layout not in COLOR_LAYOUTS:
+        model_layout = parsed.get("color_layout")
+        layout = model_layout if model_layout in COLOR_LAYOUTS else "unknown"
+    vtags, seen = [], set()
+    for t in (parsed.get("tags") or []):
+        n = _norm_tag(t)
+        if n and n not in seen:
+            seen.add(n)
+            vtags.append(n)
+    color_tag = COLOR_VTAG.get(layout)
+    if color_tag and color_tag not in seen:
+        vtags.append(color_tag)
+    attrs = parsed.get("attributes")
+    if not isinstance(attrs, dict):
+        attrs = {}
+    return {
+        # contract fields (LIBRARIAN_AND_MULTIROOT_PLAN.md §1.4)
+        "key": f"{site}:{gid}",
+        "vtags": vtags[:20],
+        "color_layout": layout,
+        "attributes": attrs,
+        "description": parsed.get("description", "") or "",
+        # additive metadata
+        "site": site,
+        "id": gid,
+        "title": title,
+        "nsfw_level": parsed.get("nsfw_level", "unknown"),
+        "indexed_at": datetime.now(timezone.utc).isoformat(),
+        "error": None,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# legacy discovery (flat / folder libraries -> index.json)
 # --------------------------------------------------------------------------- #
 
 def read_sidecar(json_path, txt_path):
@@ -286,18 +792,114 @@ def save_index(path, index):
     Path(path).write_text(json.dumps(index, indent=1, ensure_ascii=False), encoding="utf-8")
 
 
+def resolve_layout(args, cfg, require=True):
+    """Auto-detect nhdw vs legacy layout for library_dir."""
+    library_dir = getattr(args, "library_dir", None) or cfg.get("library_dir")
+    if not library_dir:
+        if require:
+            die("set library_dir in config.json or --library-dir")
+        return None, None, None
+    root = Path(library_dir).expanduser().resolve()
+    mode = getattr(args, "mode", None) or cfg.get("mode") or "auto"
+    if mode in ("auto", "nhdw"):
+        libdir, catalogs = detect_nhdw(root)
+        if catalogs:
+            # thumbs/ and samples/ live at the data root; library_dir may point at
+            # <root>/library directly, so derive the parent for asset lookups.
+            data_root = libdir.parent if libdir.name == "library" else libdir
+            return "nhdw", data_root, (libdir, catalogs)
+        if mode == "nhdw":
+            die(f"no INDEX_SCHEMA=1 catalog found under {root}/library/*.jsonl")
+    return "legacy", root, None
+
+
 # --------------------------------------------------------------------------- #
 # commands
 # --------------------------------------------------------------------------- #
 
-def cmd_index(args, base):
-    cfg = load_config()
-    library_dir = args.library_dir or cfg.get("library_dir") or die("set library_dir in config.json or --library-dir")
+def _prompt_with_context(base_prompt, interiors, rgb_hint, interior_note):
+    prompt = base_prompt
+    if interiors:
+        prompt = interior_note + "\n" + prompt
+    if rgb_hint:
+        prompt += (f"\nLocal RGB saturation pre-check (verify against the images): "
+                   f"color_layout={rgb_hint}.")
+    return prompt
+
+
+def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
+    think = args.think
+    site_filter = getattr(args, "site", None)
+    limit = getattr(args, "limit", 0) or 0
+    force = args.force
+    total_new = skipped_no_image = 0
+    stop = False
+    for cpath in catalogs:
+        if stop:
+            break
+        meta, tags_db, rows = parse_catalog(cpath)
+        site = meta.get("site") or cpath.stem
+        if site_filter and site != site_filter:
+            continue
+        spath = sidecar_path(libdir, site)
+        recs = load_sidecar(spath)
+        dirty = False
+        print(f"[{site}] {len(rows)} rows, {sum(1 for r in rows if f'{site}:{r[ROW_ID]}' in recs)} "
+              f"already in sidecar -> {spath.relative_to(root)}")
+        try:
+            for row in rows:
+                if limit and total_new >= limit:
+                    stop = True
+                    break
+                gid = str(row[ROW_ID])
+                key = f"{site}:{gid}"
+                if key in recs and not force:
+                    continue
+                title = str(row[ROW_TITLE]) if len(row) > ROW_TITLE else gid
+                cover = resolve_cover(root, site, row[ROW_MEDIA_ID] if len(row) > ROW_MEDIA_ID else None,
+                                      row[ROW_THUMB_EXT] if len(row) > ROW_THUMB_EXT else None, gid)
+                if cover is None:
+                    skipped_no_image += 1
+                    print(f"  - {key}: no local cover (browse it in nh-dw-2.0 to cache the thumb, "
+                          f"or build a 1-5 sample pack) — skipped")
+                    continue
+                interiors = interior_pages_2_5(root, site, gid)
+                rgb_hint = rgb_color_layout(cover, interiors)
+                prompt = _prompt_with_context(
+                    INDEX_PROMPT, interiors, rgb_hint,
+                    "Image 1 is the cover thumbnail; the following images are interior sample "
+                    "pages 2-5. Use them to judge color_layout.")
+                images = [cover[1] if cover[0] == "path" else ("bytes", cover[1], cover[2])]
+                images += interiors
+                print(f"  * {key}: {title[:60]}" + (f"  [rgb:{rgb_hint}]" if rgb_hint else ""))
+                msg = vision_message(prompt, images, think=think)
+                raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
+                                max_tokens=900, temperature=cfg.get("temperature", 0.2))
+                parsed = extract_json(raw)
+                if not parsed or not isinstance(parsed, dict):
+                    raise ValueError("model did not return parseable JSON")
+                recs[key] = build_visual_record(site, gid, title, parsed, rgb_hint)
+                dirty = True
+                total_new += 1
+                if total_new % 10 == 0:
+                    save_sidecar(spath, recs)  # periodic promote
+        except KeyboardInterrupt:
+            print("\ninterrupted — progress promoted to sidecar")
+            raise
+        finally:
+            # one promote covers normal completion, SystemExit (die) and Ctrl-C
+            if dirty:
+                save_sidecar(spath, recs)
+    print(f"\nindexed {total_new} new records -> {root}/library/visual-tags/"
+          + (f" (skipped {skipped_no_image} without local covers)" if skipped_no_image else ""))
+
+
+def cmd_index_legacy(args, base, cfg, root):
     index_path = args.index or cfg.get("index_path", "index.json")
     think = args.think
-    items = discover_items(library_dir)
+    items = discover_items(root)
     index = load_index(index_path)
-    index["library_dir"] = str(library_dir)
+    index["library_dir"] = str(root)
     index["model_hint"] = "vision-llm (see MODEL.md)"
     done = 0
     todo = [it for it in items if args.force or it["key"] not in index["items"]
@@ -329,12 +931,13 @@ def cmd_index(args, base):
             raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
                             max_tokens=900, temperature=cfg.get("temperature", 0.2))
             parsed = extract_json(raw)
-            if not parsed:
+            if not parsed or not isinstance(parsed, dict):
                 raise ValueError("model did not return parseable JSON")
             rec["description"] = parsed.get("description", "")
             rec["attributes"] = parsed.get("attributes", {})
             rec["auto_tags"] = [t.lower() for t in parsed.get("tags", []) if str(t).strip()]
             rec["nsfw_level"] = parsed.get("nsfw_level", "unknown")
+            rec["color_layout"] = parsed.get("color_layout", "unknown")
             rec["error"] = None
         except SystemExit:
             raise
@@ -352,70 +955,228 @@ def cmd_index(args, base):
             print(f"warning: {errs} item(s) have errors; re-run index to retry them")
 
 
+def cmd_index(args, base):
+    cfg = load_config()
+    mode, root, extra = resolve_layout(args, cfg)
+    if mode == "nhdw":
+        libdir, catalogs = extra
+        cmd_index_nhdw(args, base, cfg, root, libdir, catalogs)
+    else:
+        cmd_index_legacy(args, base, cfg, root)
+
+
+# --------------------------------------------------------------------------- #
+# find
+# --------------------------------------------------------------------------- #
+
+def _parse_tag_list(s):
+    return [_norm_tag(t) for t in str(s).split(",") if t.strip()] if s else []
+
+
+def candidates_from_nhdw(root, libdir, catalogs, site_filter=None):
+    cands = []
+    for cpath in catalogs:
+        meta, tags_db, rows = parse_catalog(cpath)
+        site = meta.get("site") or cpath.stem
+        if site_filter and site != site_filter:
+            continue
+        recs = load_sidecar(sidecar_path(libdir, site))
+        for row in rows:
+            gid = str(row[ROW_ID])
+            key = f"{site}:{gid}"
+            tag_ids = row[ROW_TAG_IDS] if len(row) > ROW_TAG_IDS else []
+            tags = [_norm_tag(tags_db[i]["n"]) for i in tag_ids
+                    if isinstance(i, int) and i in tags_db and tags_db[i].get("n")]
+            sidecar = recs.get(key) or {}
+            for t in sidecar.get("vtags") or []:
+                n = _norm_tag(t)
+                if n and n not in tags:
+                    tags.append(n)
+            cover = resolve_cover(root, site,
+                                  row[ROW_MEDIA_ID] if len(row) > ROW_MEDIA_ID else None,
+                                  row[ROW_THUMB_EXT] if len(row) > ROW_THUMB_EXT else None, gid)
+            image = None
+            if cover:
+                image = cover[1] if cover[0] == "path" else ("bytes", cover[1], cover[2])
+            cands.append({
+                "key": key,
+                "title": str(row[ROW_TITLE]) if len(row) > ROW_TITLE else gid,
+                "tags": tags,
+                "image": image,
+                "site": site,
+                "gid": gid,
+                "description": sidecar.get("description", ""),
+                "attributes": sidecar.get("attributes", {}),
+                "color_layout": sidecar.get("color_layout", "unknown"),
+                "_root": root,
+            })
+    return cands
+
+
+def candidates_from_legacy(index, root):
+    cands = []
+    for r in index["items"].values():
+        if r.get("kind", "thumb") != "thumb":
+            continue
+        rel = r.get("key") or r.get("thumb")
+        tags = [_norm_tag(t) for t in list(r.get("sidecar_tags", [])) + list(r.get("auto_tags", []))]
+        cands.append({
+            "key": rel,
+            "title": r.get("title"),
+            "tags": tags,
+            "image": str(Path(root) / rel),
+            "site": None,
+            "gid": None,
+            "description": r.get("description", ""),
+            "attributes": r.get("attributes", {}),
+            "color_layout": r.get("color_layout", "unknown"),
+            "_root": root,
+        })
+    return cands
+
+
+def _rgb_exclusion_pass(cands, excluded):
+    """Offline drop: candidates whose pack pages 2-5 prove an excluded color_layout."""
+    color_map = {"full color": "full_color", "monochrome": "monochrome",
+                 "color cover mono pages": "colored_cover_mono_interior"}
+    color_ex = {color_map[e] for e in excluded if e in color_map}
+    if not color_ex or _pil() is None:
+        return cands
+    kept = []
+    for c in cands:
+        drop = False
+        if c.get("site") and c.get("gid"):
+            interiors = interior_pages_2_5(c["_root"], c["site"], c["gid"])
+            if interiors:
+                cover = None
+                if isinstance(c.get("image"), str):
+                    cover = c["image"]
+                elif isinstance(c.get("image"), tuple):
+                    cover = c["image"]
+                layout = rgb_color_layout(cover, interiors)
+                if layout in color_ex:
+                    drop = True
+        if not drop:
+            kept.append(c)
+    return kept
+
+
 def cmd_find(args, base):
     cfg = load_config()
+    mode, root, extra = resolve_layout(args, cfg, require=False)
     index_path = args.index or cfg.get("index_path", "index.json")
-    index = load_index(index_path)
-    recs = [r for r in index["items"].values() if r.get("kind", "thumb") == "thumb"]
-    if not recs:
-        die(f"no indexed items in {index_path} — run `index` first")
-    wanted = [t.strip().lower() for t in args.tags.split(",") if t.strip()] if args.tags else []
+    site_filter = getattr(args, "site", None)
+    if mode == "nhdw":
+        libdir, catalogs = extra
+        cands = candidates_from_nhdw(root, libdir, catalogs, site_filter=site_filter)
+    else:
+        index = load_index(index_path)
+        if not index["items"]:
+            die(f"no indexed items in {index_path} — run `index` first")
+        legacy_root = Path(index.get("library_dir") or root or ".").expanduser().resolve()
+        cands = candidates_from_legacy(index, legacy_root)
+
+    wanted = _parse_tag_list(args.tags)
+    excluded = _parse_tag_list(getattr(args, "exclude_tags", None))
     if wanted:
         if args.any:
-            recs = [r for r in recs if set(wanted) & set(list(r.get("sidecar_tags", [])) + list(r.get("auto_tags", [])))]
+            cands = [c for c in cands if set(wanted) & set(c["tags"])]
         else:
-            recs = [r for r in recs if all(t in list(r.get("sidecar_tags", [])) + list(r.get("auto_tags", [])) for t in wanted)]
-    print(f"stage 1: tag filter {wanted} -> {len(recs)} candidates")
+            cands = [c for c in cands if all(t in c["tags"] for t in wanted)]
+    print(f"stage 1: tag filter {wanted} -> {len(cands)} candidates"
+          + (f" (excluding {excluded})" if excluded else ""))
+    if excluded:
+        before = len(cands)
+        cands = [c for c in cands if not (set(excluded) & set(c["tags"]))]
+        cands = _rgb_exclusion_pass(cands, excluded)
+        print(f"  negative exclusions dropped {before - len(cands)} -> {len(cands)} candidates")
     if args.query and not args.no_prefilter:
-        hits = [r for r in recs if args.query.lower() in json.dumps(
-            [r.get("description", ""), r.get("attributes", {})], ensure_ascii=False).lower()]
+        hits = [c for c in cands if args.query.lower() in json.dumps(
+            [c.get("description", ""), c.get("attributes", {})], ensure_ascii=False).lower()]
         if hits:
-            recs = hits
-            print(f"  text prefilter on cached descriptions -> {len(recs)} candidates")
+            cands = hits
+            print(f"  text prefilter on cached descriptions -> {len(cands)} candidates")
+
     if args.text_only:
-        recs.sort(key=lambda r: -len(set(wanted) & set(list(r.get("auto_tags", [])) + list(r.get("sidecar_tags", [])))) if wanted else 0)
-        recs = recs[:args.scan]
-        print(f"stage 2: text-only ranking over {len(recs)} cached descriptions")
+        cands.sort(key=lambda c: -len(set(wanted) & set(c["tags"])) if wanted else 0)
+        cands = cands[:args.scan]
+        print(f"stage 2: text-only ranking over {len(cands)} cached descriptions")
         results = []
-        for n, r in enumerate(recs, 1):
-            blob = json.dumps([r.get("description", ""), r.get("attributes", {}), r.get("auto_tags", [])],
+        for c in cands:
+            blob = json.dumps([c.get("description", ""), c.get("attributes", ""), c.get("tags", [])],
                               ensure_ascii=False)
             score = sum(3 for kw in _keywords(args.memory) if kw in blob.lower())
-            results.append({"key": r.get("key") or r.get("thumb"), "title": r.get("title"),
+            results.append({"key": c["key"], "title": c["title"],
                             "match_score": score, "verdict": "text-only prefilter score",
                             "matched_attributes": [], "missing": []})
     else:
-        recs.sort(key=lambda r: -len(set(wanted) & set(list(r.get("auto_tags", [])) + list(r.get("sidecar_tags", [])))) if wanted else 0)
-        recs = recs[:args.scan]
-        print(f"stage 2: vision scan of {len(recs)} thumbnails one by one"
+        cands.sort(key=lambda c: -len(set(wanted) & set(c["tags"])) if wanted else 0)
+        cands = cands[:args.scan]
+        batch = max(1, getattr(args, "batch", 4))
+        with_image = [c for c in cands if c.get("image")]
+        no_image = len(cands) - len(with_image)
+        print(f"stage 2: vision scan of {len(with_image)} thumbnails in batches of {batch}"
+              + (f" ({no_image} skipped: no local cover)" if no_image else "")
               + (" (thinking on)" if args.think else ""))
         results = []
-        for n, r in enumerate(recs, 1):
-            key = r.get("key") or r.get("thumb")
-            thumb_abs = Path(index.get("library_dir", ".")) / key
-            if not thumb_abs.is_file():
-                print(f"[{n}/{len(recs)}] ! thumbnail missing: {key}")
-                continue
-            prompt = FIND_PROMPT.format(memory=args.memory)
-            msg = vision_message(prompt, [thumb_abs], think=args.think)
-            raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
-                            max_tokens=400, temperature=cfg.get("temperature", 0.2))
-            parsed = extract_json(raw) or {}
-            try:
-                _score = int(str(parsed.get("match_score", 0)).split("/")[0].strip())
-            except (ValueError, TypeError):
-                _score = 0
-            r2 = {"key": key, "title": r.get("title"),
-                  "match_score": _score,
-                  "matched_attributes": parsed.get("matched_attributes", []),
-                  "missing": parsed.get("missing", []),
-                  "verdict": parsed.get("verdict", "")}
-            results.append(r2)
-            print(f"[{n}/{len(recs)}] score {r2['match_score']:>2} | {r2['title']} | {r2['verdict']}")
+        exclude_line = ""
+        if excluded:
+            exclude_line = ("Traits I do NOT want (hard exclusion — if an image shows any of these, "
+                            "its match_score must be 0-2): " + ", ".join(f'"{e}"' for e in excluded) + "\n")
+        batches = [with_image[i:i + batch] for i in range(0, len(with_image), batch)]
+        n_done = 0
+        for b in batches:
+            n_done += len(b)
+            if len(b) == 1:
+                c = b[0]
+                interiors = []
+                if c.get("site") and c.get("gid"):
+                    interiors = interior_pages_2_5(c["_root"], c["site"], c["gid"])
+                rgb_hint = rgb_color_layout(c["image"], interiors) if interiors else None
+                prompt = _prompt_with_context(
+                    FIND_PROMPT.format(memory=args.memory, exclude_line=exclude_line),
+                    interiors, rgb_hint,
+                    "Image 1 is the cover thumbnail; following images are interior sample pages 2-5.")
+                images = [c["image"]] + interiors
+                msg = vision_message(prompt, images, think=args.think)
+                raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
+                                max_tokens=400, temperature=cfg.get("temperature", 0.2))
+                parsed = extract_json(raw) or {}
+                results.append(_find_result(c, parsed))
+                print(f"[{n_done}/{len(with_image)}] score {results[-1]['match_score']:>2} | "
+                      f"{c['title']} | {results[-1]['verdict']}")
+            else:
+                labels = "\n".join(f"{i+1}) {c['title']}  (key: {c['key']})" for i, c in enumerate(b))
+                prompt = FIND_BATCH_PROMPT.format(memory=args.memory, n=len(b),
+                                                  exclude_line=exclude_line, candidates=labels)
+                # resize covers to <=448px JPEG when Pillow is installed (payload + prefill speed)
+                images = [c["image"] for c in b]
+                msg = vision_message(prompt, images, think=args.think, resize=True)
+                raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
+                                max_tokens=min(2400, 350 * len(b) + 200),
+                                temperature=cfg.get("temperature", 0.2))
+                parsed = extract_json(raw)
+                items = parsed if isinstance(parsed, list) else ((parsed or {}).get("results")
+                                                                 if isinstance(parsed, dict) else None)
+                if not isinstance(items, list):
+                    items = []
+                by_key = {}
+                for it in items:
+                    if isinstance(it, dict) and isinstance(it.get("key"), str):
+                        by_key[it["key"]] = it
+                for i, c in enumerate(b):
+                    it = by_key.get(c["key"])
+                    if not isinstance(it, dict):
+                        it = items[i] if i < len(items) and isinstance(items[i], dict) else {}
+                    results.append(_find_result(c, it))
+                    print(f"[{n_done - len(b) + i + 1}/{len(with_image)}] score "
+                          f"{results[-1]['match_score']:>2} | {c['title']} | {results[-1]['verdict']}")
+
     results.sort(key=lambda x: -x["match_score"])
     good = [r for r in results if r["match_score"] >= args.min_score]
     Path("find_results.json").write_text(json.dumps(
-        {"memory": args.memory, "tags": wanted, "results": results}, indent=1, ensure_ascii=False))
+        {"memory": args.memory, "tags": wanted, "exclude_tags": excluded,
+         "results": results}, indent=1, ensure_ascii=False))
     print(f"\ntop matches (score >= {args.min_score}), full list in find_results.json:")
     for r in good[:args.top]:
         print(f"  {r['match_score']:>2}/10  {r['title']}  ({r['key']})")
@@ -425,7 +1186,20 @@ def cmd_find(args, base):
             print(f"       {r['verdict']}")
     if not good:
         print("  nothing above threshold — try: more --scan, looser tags (--any), "
-              "a more visual --memory (colors/hair/clothing), or --think")
+              "a more visual --memory (colors/hair/clothing), --exclude-tags to cut noise, or --think")
+
+
+def _find_result(cand, parsed):
+    try:
+        score = int(str(parsed.get("match_score", 0)).split("/")[0].strip())
+    except (ValueError, TypeError):
+        score = 0
+    return {"key": cand["key"], "title": cand.get("title"),
+            "match_score": score,
+            "matched_attributes": parsed.get("matched_attributes", []),
+            "missing": parsed.get("missing", []),
+            "color_layout": parsed.get("color_layout", cand.get("color_layout", "unknown")),
+            "verdict": parsed.get("verdict", "")}
 
 
 def _keywords(memory):
@@ -435,18 +1209,37 @@ def _keywords(memory):
 
 
 def cmd_tags(args, base=None):
-    index = load_index(args.index or load_config().get("index_path", "index.json"))
+    cfg = load_config()
+    mode, root, extra = resolve_layout(args, cfg, require=False)
     counter = Counter()
-    for r in index["items"].values():
-        for t in list(r.get("sidecar_tags", [])) + list(r.get("auto_tags", [])):
-            counter[t.lower()] += 1
-    print(f"{len(index['items'])} items, {len(counter)} distinct tags:")
+    if mode == "nhdw":
+        libdir, catalogs = extra
+        n_rows = 0
+        for cpath in catalogs:
+            meta, tags_db, rows = parse_catalog(cpath)
+            site = meta.get("site") or cpath.stem
+            n_rows += len(rows)
+            for t in tags_db.values():
+                if t.get("n"):
+                    counter[_norm_tag(t["n"])] += int(t.get("c") or 0)
+            for rec in load_sidecar(sidecar_path(libdir, site)).values():
+                for v in rec.get("vtags") or []:
+                    counter[_norm_tag(v)] += 1
+        print(f"{n_rows} catalog rows across {len(catalogs)} site(s), "
+              f"{len(counter)} distinct tags (catalog dictionary + visual sidecar):")
+    else:
+        index = load_index(args.index or cfg.get("index_path", "index.json"))
+        for r in index["items"].values():
+            for t in list(r.get("sidecar_tags", [])) + list(r.get("auto_tags", [])):
+                counter[t.lower()] += 1
+        print(f"{len(index['items'])} items, {len(counter)} distinct tags:")
     for t, c in counter.most_common():
         print(f"  {c:>4}  {t}")
 
 
 def cmd_describe(args, base):
-    msg = vision_message(args.question or "Describe this image in detail (visual attributes, no OCR).", [args.image], think=args.think)
+    msg = vision_message(args.question or "Describe this image in detail (visual attributes, no OCR).",
+                         [args.image], think=args.think)
     out = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg], max_tokens=800)
     print(out)
 
@@ -473,38 +1266,52 @@ def cmd_chat(args, base):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", dest="url_top", metavar="URL", help="KoboldCpp endpoint base URL (overrides env/file)")
+    ap.add_argument("--api-key", dest="api_key_top", metavar="TOKEN",
+                    help="Bearer token for ApiPassword-protected endpoints (overrides env/file)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p):
         p.add_argument("--url", dest="url", help="endpoint base URL")
+        p.add_argument("--api-key", dest="api_key", help="Bearer token (Colab ApiPassword)")
         p.add_argument("--think", action="store_true", help="enable model thinking (slower, deeper)")
-        p.set_defaults(url=None)
+        p.add_argument("--mode", choices=("auto", "nhdw", "legacy"), default=None,
+                       help="library layout (default: auto-detect)")
+        p.set_defaults(url=None, api_key=None)
 
-    p = sub.add_parser("index", help="describe every thumbnail -> index.json")
+    p = sub.add_parser("index", help="describe every thumbnail -> visual-tags sidecar (nhdw) or index.json (legacy)")
     common(p)
-    p.add_argument("--library-dir", help="path to the library folder")
-    p.add_argument("--index", help="index file path (default index.json)")
+    p.add_argument("--library-dir", help="nh-dw data root (library/thumbs/samples) or legacy library folder")
+    p.add_argument("--index", help="legacy index file path (default index.json)")
+    p.add_argument("--site", help="only index this site slug (nhdw mode)")
+    p.add_argument("--limit", type=int, default=0, help="stop after N new records (0 = no limit)")
     p.add_argument("--force", action="store_true", help="re-index even if cached")
-    p.add_argument("--samples", action="store_true", help="also describe samples/ pages")
+    p.add_argument("--samples", action="store_true", help="(legacy) also describe samples/ pages")
     p.set_defaults(func=cmd_index)
 
     p = sub.add_parser("find", help="find a lost title from a fuzzy memory")
     common(p)
     p.add_argument("--memory", required=True, help="what you remember (visual + tags)")
+    p.add_argument("--library-dir", help="nh-dw data root or legacy library folder")
+    p.add_argument("--site", help="only search this site slug (nhdw mode)")
     p.add_argument("--tags", help="comma-separated tags to filter on first")
+    p.add_argument("--exclude-tags", help='comma-separated negative tags, e.g. "full color"')
     p.add_argument("--any", action="store_true", help="match ANY tag instead of ALL")
     p.add_argument("--query", help="optional text prefilter over cached descriptions")
     p.add_argument("--no-prefilter", action="store_true")
-    p.add_argument("--scan", type=int, default=60, help="max thumbnails to vision-scan (default 60)")
+    p.add_argument("--scan", type=int, default=60, help="max candidates to vision-scan (default 60)")
+    p.add_argument("--batch", type=int, default=4,
+                   help="thumbnails per VLM scoring request (default 4, <=448px when Pillow installed)")
     p.add_argument("--text-only", action="store_true", help="rank cached descriptions without images")
     p.add_argument("--min-score", type=int, default=4)
     p.add_argument("--top", type=int, default=10)
-    p.add_argument("--index", help="index file path (default index.json)")
+    p.add_argument("--index", help="legacy index file path (default index.json)")
     p.set_defaults(func=cmd_find)
 
-    p = sub.add_parser("tags", help="list tags in the index (offline, no endpoint needed)")
+    p = sub.add_parser("tags", help="list tags in the catalog/sidecar or index (offline, no endpoint needed)")
+    p.add_argument("--library-dir", help="nh-dw data root or legacy library folder")
+    p.add_argument("--mode", choices=("auto", "nhdw", "legacy"), default=None)
     p.add_argument("--index")
-    p.set_defaults(func=cmd_tags, url=None)
+    p.set_defaults(func=cmd_tags, url=None, api_key=None)
 
     p = sub.add_parser("describe", help="describe one image")
     common(p)

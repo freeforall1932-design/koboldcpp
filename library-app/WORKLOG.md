@@ -95,11 +95,60 @@ review pass + PR + docs on 2026-12-05. Branch: `arena/e3c891f5-koboldcpp` (fork 
 
 ---
 
-### Mock-server recipe (recreate for tests)
-Stdlib `http.server` on 127.0.0.1:8765 that: GET `/api/extra/version` →
-`{"result":"KoboldCpp","version":"…-mock"}`; POST chat/completions → if prompt contains
-"Index this library thumbnail" reply `<think>…</think>` + canned JSON (tests think-stripping);
-if "ONE specific item" → canned match_score JSON; else "generic reply". Fixtures: 2 flat images
-(one with `.json` sidecar, one with `.txt` sidecar) + 1 folder item with `thumb.jpg`, `item.json`
-sidecar, and `samples/p01.jpg`. Then run: `index`, `index --samples`, resume, `tags`,
-`find --tags wholesome,vanilla --scan …`, `find --text-only`, `describe`, `chat`.
+### Step 12 — Dec 7, three-task session (branch `arena/8ce23fba-koboldcpp`, from `91c5c0e8`)
+
+**Upstream sync confirmed**: `LostRuins:concedo` `0704171` merged cleanly at `91c5c0e8`
+(parent2 of the merge commit) with **all 4 custom colab.ipynb hooks intact** — the §1b
+integrity check passes. Repo is shallow at `91c5c0e` (fetch-by-SHA beyond it impossible).
+
+**Task 1 — colab.ipynb hardening (cells 3+4+5, verified):**
+- Readiness poller: after tunnel-URL capture, daemon hits `127.0.0.1:5001/api/extra/version`
+  until `llm` → `_apply_ready` flips `endpoint_status` to `ready`, records capability booleans
+  (llm/vision/embeddings/jinja/protected) + `api_key` in `/content/koboldcpp_endpoint.json`,
+  reprints masked `KCPP_ENDPOINT_JSON:` (real token never in stdout — `***`).
+- `CoLoadEmbeddings=True` param decoupled from `has_checked_box` → `snowflake-arctic-embed-s-Q4_0.gguf`
+  (~33 MB) co-loads with any Template preset without the manual-override that skips LLM+mmproj.
+- `--jinja` on Customized preset launches; optional `ApiPassword` → `--password` (masked).
+- Dropdown: `Gemma4 E4B Uncensored (General)` kept first/default, `Library Vision 8B (Library)`
+  second. Cell 4 = nh-dw-2.0 integration notes (CORS, no host_permissions, route table);
+  cell 5 = health check with capability pills + auth note.
+
+**Task 2 — librarian.py rewrite for nh-dw-2.0 (verified by tests):**
+- Reads `INDEX_SCHEMA=1` catalogs (`_meta`, `{"_t":1}` tag rows, positional gallery rows),
+  `<root>/thumbs/<sha256(cover-url)>`, optional `<root>/samples/<site>/[shard/]<id>__<range>.pack`
+  (128-byte JSON header, both `pages[]` and parallel-array shapes; ranges `1-5`/`6-10`/`1-10`).
+- Writes additive sidecar `<root>/library/visual-tags/<site>.jsonl`, keyed `"<site>:<id>"`,
+  contract fields `vtags`/`color_layout`/`attributes`/`description` + site/id/title/nsfw_level/
+  indexed_at/error — stage-then-promote (`*.tmp` fsync → `os.replace`), leftover `.tmp` merged
+  back on crash resume.
+- `INDEX_PROMPT`/`FIND_PROMPT` classify `color_layout` ∈ `full_color|colored_cover_mono_interior|
+  monochrome` (cover vs interior pages 2–5), extract hair_color/hair_style/clothing/
+  body_age_impression/setting/art_style; `--exclude-tags` (stage-1 tag drop + offline RGB drop).
+- Fast RGB saturation pre-check (Pillow): cover >0.10 colored / interior 2–5 <0.04 mono —
+  local measurement wins over the model's guess. Never OCR.
+- `chat_call` → `stream: true` SSE accumulating `delta.content` (defeats Cloudflare Quick
+  Tunnel ~100 s HTTP 524); `bypass-tunnel-reminder: true` for `*.loca.lt`.
+- `find` batches `--batch` (default 4) thumbnails ≤448 px JPEG per VLM scoring prompt;
+  legacy `index.json` kept as optional fallback (`--mode auto|nhdw|legacy`).
+
+**Task 3 — docs + tests:**
+- README/WORKLIST/HANDOFF/WORKLOG rewritten around the cross-repo integration contract;
+  old P1 "Chrome extension scaffold" removed (UI = nh-dw-2.0 `library.html`, never here).
+- `library-app/tests/test_librarian.py` — **29 offline tests, all green**: mock
+  `ThreadingHTTPServer` serving `/api/extra/version` + SSE `/v1/chat/completions`
+  (stream accumulation, plain-JSON fallback, `stream:true` assertion), endpoint/auth
+  resolution (file `api_key`, CLI precedence, `/api`/`/v1` suffix tolerance, loca.lt header),
+  INDEX_SCHEMA=1 parsing, pack slicing both header shapes, thumb sha256 lookup, sidecar
+  stage-then-promote + torn-tmp crash resume, RGB helper (4 layouts + bytes-cover),
+  data-root derivation, and end-to-end `index`/`find` (batch, `--exclude-tags`, `--text-only`).
+
+### Mock-server recipe → superseded
+The ad-hoc mock recipe below is superseded by the committed suite — run
+`python3 library-app/tests/test_librarian.py` (mock server + fixtures included).
+Historical recipe (for archaeology): stdlib `http.server` on 127.0.0.1:8765 that: GET
+`/api/extra/version` → `{"result":"KoboldCpp","version":"…-mock"}`; POST chat/completions → if
+prompt contains "Index this library thumbnail" reply `<think>…</think>` + canned JSON (tests
+think-stripping); if "ONE specific item" → canned match_score JSON; else "generic reply".
+Fixtures: 2 flat images (one with `.json` sidecar, one with `.txt` sidecar) + 1 folder item with
+`thumb.jpg`, `item.json` sidecar, and `samples/p01.jpg`. Then run: `index`, `index --samples`,
+resume, `tags`, `find --tags wholesome,vanilla --scan …`, `find --text-only`, `describe`, `chat`.

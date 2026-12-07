@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+"""Offline unit tests for librarian.py.
+
+No network, no model: a local ThreadingHTTPServer mocks KoboldCpp's
+  GET  /api/extra/version     -> capability JSON
+  POST /v1/chat/completions   -> SSE (or plain JSON) with canned content
+Sidecar stage-then-promote, .tmp crash resume, pack parsing and the RGB
+color-layout helper are exercised against on-disk fixtures in temp dirs.
+
+Run:  python3 library-app/tests/test_librarian.py
+"""
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from argparse import Namespace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import librarian  # noqa: E402
+
+librarian.RETRY_BASE_SLEEP = 0  # no backoff waits in tests
+
+try:
+    from PIL import Image
+    HAVE_PIL = True
+except Exception:  # pragma: no cover
+    HAVE_PIL = False
+
+
+# --------------------------------------------------------------------------- #
+# mock KoboldCpp
+# --------------------------------------------------------------------------- #
+
+class MockKobold(BaseHTTPRequestHandler):
+    version_payload = {"version": "test-1", "llm": True, "vision": True,
+                       "embeddings": False, "jinja": True, "protected": False}
+    chat_content = "{}"
+    stream_sse = True
+    requests = []  # [{"payload", "headers"}] for every chat POST
+
+    def log_message(self, *args):  # keep test output clean
+        pass
+
+    def do_GET(self):
+        if self.path == "/api/extra/version":
+            body = json.dumps(type(self).version_payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        n = int(self.headers.get("Content-Length", 0))
+        payload = json.loads(self.rfile.read(n))
+        type(self).requests.append({"payload": payload, "headers": dict(self.headers)})
+        content = type(self).chat_content
+        if type(self).stream_sse:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            third = max(1, len(content) // 3)
+            for chunk in (content[:third], content[third:2 * third], content[2 * third:]):
+                obj = {"choices": [{"delta": {"content": chunk}}]}
+                self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+        else:
+            body = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+
+# --------------------------------------------------------------------------- #
+# fixture builders
+# --------------------------------------------------------------------------- #
+
+def jpeg_bytes(color):
+    """Tiny JPEG of a solid color via Pillow (or a placeholder blob without it)."""
+    if not HAVE_PIL:
+        return b"\xff\xd8\xff" + bytes(color) * 64 + b"\xff\xd9"
+    import io as _io
+    buf = _io.BytesIO()
+    Image.new("RGB", (64, 64), color).save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+def make_pack(path, page_blobs, header_shape="arrays"):
+    """Write a sample .pack: exactly 128-byte JSON header + concatenated blobs.
+
+    Compact separators and no ext fields (the reader defaults to jpg) keep the
+    header inside the 128-byte budget even for 5-page packs.
+    """
+    entries, off = [], 128
+    for b in page_blobs:
+        entries.append({"off": off, "len": len(b)})
+        off += len(b)
+    if header_shape == "pages":
+        hdr = json.dumps({"pages": entries}, separators=(",", ":")).encode()
+    else:  # parallel-array shape
+        hdr = json.dumps({
+            "offsets": [e["off"] for e in entries],
+            "sizes": [e["len"] for e in entries],
+        }, separators=(",", ":")).encode()
+    assert len(hdr) <= 127, f"header must fit in 128 bytes ({len(hdr)})"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(hdr + b" " * (128 - len(hdr)) + b"".join(page_blobs))
+
+
+def make_nhdw_root(base, items):
+    """items: [(gid, media_id, title, tag_ids)] -> (root, {gid: thumb_path})."""
+    root = Path(base) / "data"
+    (root / "library").mkdir(parents=True, exist_ok=True)
+    (root / "thumbs").mkdir(parents=True, exist_ok=True)
+    tags = {1: {"_t": 1, "id": 1, "n": "full color", "c": 3, "ns": "tag"},
+            2: {"_t": 1, "id": 2, "n": "school uniform", "c": 5, "ns": "tag"}}
+    lines = [json.dumps({"_meta": {"schema": 1, "site": "nhentai",
+                                   "count": len(items), "tagCount": len(tags)}})]
+    for tid, t in tags.items():
+        lines.append(json.dumps(t))
+    thumbs = {}
+    for gid, media_id, title, tag_ids in items:
+        lines.append(json.dumps([gid, media_id, title, 24, 1700000000,
+                                 tag_ids, "jpg"]))
+        url = f"https://t.nhentai.net/galleries/{media_id}/thumb.jpg"
+        key = hashlib.sha256(url.encode()).hexdigest()
+        p = root / "thumbs" / key
+        p.write_bytes(jpeg_bytes((200, 30, 30)))
+        thumbs[gid] = p
+    (root / "library" / "nhentai.jsonl").write_text("\n".join(lines) + "\n",
+                                                    encoding="utf-8")
+    return root, thumbs
+
+
+INDEX_MODEL_JSON = json.dumps({
+    "description": "a girl with white hair in a sundress",
+    "color_layout": "full_color",
+    "attributes": {"hair_color": "white", "hair_style": "long",
+                   "clothing": "sundress", "body_age_impression": "teen",
+                   "pose": "standing", "setting": "outdoors",
+                   "art_style": "manga", "color_palette": "warm",
+                   "notable_features": []},
+    "tags": ["white hair", "sundress", "outdoors"],
+    "nsfw_level": "ecchi",
+})
+
+
+# --------------------------------------------------------------------------- #
+# base test case
+# --------------------------------------------------------------------------- #
+
+class LibrarianTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), MockKobold)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        MockKobold.chat_content = "{}"
+        MockKobold.stream_sse = True
+        MockKobold.requests = []
+        librarian.API_KEY = None
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.old_cwd = os.getcwd()
+        os.chdir(self.tmp.name)
+        self.addCleanup(os.chdir, self.old_cwd)
+
+    def run_main(self, argv):
+        with mock.patch.object(sys, "argv", ["librarian.py"] + argv):
+            librarian.main()
+
+
+# --------------------------------------------------------------------------- #
+# endpoint plumbing
+# --------------------------------------------------------------------------- #
+
+class TestEndpoint(LibrarianTest):
+    def test_version_probe_and_capabilities(self):
+        args = Namespace(url=self.base, url_top=None, api_key=None, api_key_top=None)
+        self.assertEqual(librarian.resolve_endpoint(args), self.base)
+        self.assertIsNone(librarian.API_KEY)
+
+    def test_endpoint_file_supplies_url_and_api_key(self):
+        Path("koboldcpp_endpoint.json").write_text(json.dumps(
+            {"url": self.base, "api_key": "file-secret"}))
+        args = Namespace(url=None, url_top=None, api_key=None, api_key_top=None)
+        librarian.resolve_endpoint(args)
+        self.assertEqual(librarian.API_KEY, "file-secret")
+
+    def test_api_key_precedence_cli_over_file(self):
+        Path("koboldcpp_endpoint.json").write_text(json.dumps(
+            {"url": self.base, "api_key": "file-secret"}))
+        args = Namespace(url=None, url_top=None, api_key="cli-secret", api_key_top=None)
+        librarian.resolve_endpoint(args)
+        self.assertEqual(librarian.API_KEY, "cli-secret")
+
+    def test_no_endpoint_dies(self):
+        args = Namespace(url=None, url_top=None, api_key=None, api_key_top=None)
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                self.assertRaises(SystemExit):
+            librarian.resolve_endpoint(args)
+
+    def test_request_headers_auth_and_localtunnel(self):
+        librarian.API_KEY = "tok"
+        h = librarian.request_headers("http://x.example/v1")
+        self.assertEqual(h["Authorization"], "Bearer tok")
+        h2 = librarian.request_headers("https://abc.loca.lt/api")
+        self.assertEqual(h2["bypass-tunnel-reminder"], "true")
+        self.assertNotIn("bypass-tunnel-reminder", h)
+        librarian.API_KEY = None
+
+    def test_url_suffix_tolerance(self):
+        args = Namespace(url=self.base + "/api", url_top=None,
+                         api_key=None, api_key_top=None)
+        self.assertEqual(librarian.resolve_endpoint(args), self.base)
+
+
+# --------------------------------------------------------------------------- #
+# SSE chat_call
+# --------------------------------------------------------------------------- #
+
+class TestChatCall(LibrarianTest):
+    def test_stream_true_sse_accumulation(self):
+        MockKobold.chat_content = '{"color_layout": "monochrome", "tags": ["gray"]}'
+        out = librarian.chat_call(self.base, [{"role": "user", "content": "hi"}])
+        self.assertEqual(out, MockKobold.chat_content)
+        req = MockKobold.requests[-1]
+        self.assertIs(req["payload"]["stream"], True)
+        self.assertEqual(len(req["payload"]["messages"]), 1)
+
+    def test_plain_json_fallback_when_stream_ignored(self):
+        MockKobold.stream_sse = False
+        MockKobold.chat_content = '{"ok": true}'
+        out = librarian.chat_call(self.base, [{"role": "user", "content": "hi"}])
+        self.assertEqual(out, '{"ok": true}')
+
+    def test_strip_think_and_extract_json(self):
+        self.assertEqual(
+            librarian.strip_think(" answer <think>secret reasoning </think> done"),
+            "answer  done")
+        self.assertEqual(
+            librarian.extract_json('noise {"a": [1, 2]} trailing'),
+            {"a": [1, 2]})
+        self.assertEqual(
+            librarian.extract_json('here: [{"key": "x"}]'),
+            [{"key": "x"}])
+        self.assertIsNone(librarian.extract_json("no json at all"))
+
+
+# --------------------------------------------------------------------------- #
+# catalog / pack / cover fixtures
+# --------------------------------------------------------------------------- #
+
+class TestCatalog(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def test_is_catalog_and_parse(self):
+        p = self.dir / "nhentai.jsonl"
+        p.write_text(
+            json.dumps({"_meta": {"schema": 1, "site": "nhentai"}}) + "\n"
+            + json.dumps({"_t": 1, "id": 1, "n": "full color", "c": 2, "ns": "tag"}) + "\n"
+            + "{bad json}\n"
+            + json.dumps([7, 42, "T", 12, 1700000000, [1], "png"]) + "\n",
+            encoding="utf-8")
+        self.assertTrue(librarian.is_catalog_file(p))
+        meta, tags, rows = librarian.parse_catalog(p)
+        self.assertEqual(meta["schema"], 1)
+        self.assertEqual(tags[1]["n"], "full color")
+        self.assertEqual(rows[0][librarian.ROW_ID], 7)
+        self.assertEqual(rows[0][librarian.ROW_MEDIA_ID], 42)
+
+    def test_wrong_schema_dies(self):
+        p = self.dir / "old.jsonl"
+        p.write_text(json.dumps({"_meta": {"schema": 99}}) + "\n", encoding="utf-8")
+        self.assertFalse(librarian.is_catalog_file(p))
+        with self.assertRaises(SystemExit):
+            librarian.parse_catalog(p)
+
+    def test_pack_slice_both_header_shapes(self):
+        # pure byte-slicing: synthetic blobs keep the 128-byte header roomy
+        pages = [b"IMG" + bytes([i]) * 57 for i in range(5)]  # 60-byte blobs
+        for shape in ("pages", "arrays"):
+            p = self.dir / f"pack_{shape}.pack"
+            make_pack(p, pages, header_shape=shape)
+            got = librarian.pack_slice(p, "1-5", {1})
+            self.assertEqual(len(got), 1, shape)
+            self.assertEqual(got[0][1], pages[0])  # page 1 == first blob
+            got2345 = librarian.pack_slice(p, "1-5", {2, 3, 4, 5})
+            self.assertEqual(len(got2345), 4, shape)
+            self.assertEqual(got2345[0][1], pages[1])  # page 2 == second blob
+            # same entries read under a 6-10 range name: entry 0 is abs page 6
+            got67 = librarian.pack_slice(p, "6-10", {6, 7})
+            self.assertEqual(len(got67), 2, shape)
+            self.assertEqual(got67[0][1], pages[0])
+
+    def test_resolve_cover_thumb_and_pack_page1(self):
+        root, thumbs = make_nhdw_root(self.dir, [(1001, 999, "T", [1])])
+        cov = librarian.resolve_cover(root, "nhentai", 999, "jpg", "1001")
+        self.assertEqual(cov[0], "path")
+        self.assertEqual(cov[1], str(thumbs[1001]))
+        # no thumb -> fall back to pack page 1
+        thumbs[1001].unlink()
+        make_pack(root / "samples" / "nhentai" / "1001__1-5.pack",
+                  [jpeg_bytes((10, 20, 30))] * 5)
+        cov2 = librarian.resolve_cover(root, "nhentai", 999, "jpg", "1001")
+        self.assertEqual(cov2[0], "bytes")
+        interiors = librarian.interior_pages_2_5(root, "nhentai", "1001")
+        self.assertEqual(len(interiors), 4)
+        self.assertTrue(all(i[0] == "bytes" for i in interiors))
+
+
+# --------------------------------------------------------------------------- #
+# sidecar stage-then-promote + crash resume
+# --------------------------------------------------------------------------- #
+
+class TestSidecar(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "visual-tags" / "nhentai.jsonl"
+
+    def test_stage_then_promote_leaves_no_tmp(self):
+        recs = {"nhentai:1": librarian.build_visual_record(
+            "nhentai", "1", "t", {"tags": ["a"], "color_layout": "full_color",
+                                  "attributes": {}, "description": "d"}, None)}
+        librarian.save_sidecar(self.path, recs)
+        self.assertTrue(self.path.is_file())
+        self.assertFalse(Path(str(self.path) + ".tmp").exists())
+        loaded = librarian.load_sidecar(self.path)
+        self.assertEqual(set(loaded), {"nhentai:1"})
+        self.assertEqual(loaded["nhentai:1"]["vtags"], ["a", "full color"])
+
+    def test_crash_resume_merges_leftover_tmp(self):
+        promoted = {"nhentai:1": {"key": "nhentai:1", "vtags": ["old"]}}
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(json.dumps(promoted["nhentai:1"]) + "\n")
+        # torn/partial tmp from an interrupted run (one good record + garbage)
+        Path(str(self.path) + ".tmp").write_text(
+            json.dumps({"key": "nhentai:2", "vtags": ["new"]}) + "\n{torn\n")
+        merged = librarian.load_sidecar(self.path)
+        self.assertEqual(set(merged), {"nhentai:1", "nhentai:2"})
+        librarian.save_sidecar(self.path, merged)  # resume promote
+        self.assertFalse(Path(str(self.path) + ".tmp").exists())
+        final = librarian.load_sidecar(self.path)
+        self.assertEqual(set(final), {"nhentai:1", "nhentai:2"})
+
+    def test_rgb_wins_over_model_layout(self):
+        rec = librarian.build_visual_record(
+            "nhentai", "5", "t",
+            {"tags": ["x"], "color_layout": "full_color",
+             "attributes": {}, "description": ""}, "colored_cover_mono_interior")
+        self.assertEqual(rec["color_layout"], "colored_cover_mono_interior")
+        self.assertIn("color-cover-mono-pages", rec["vtags"])
+
+
+# --------------------------------------------------------------------------- #
+# RGB color-layout helper (Pillow optional)
+# --------------------------------------------------------------------------- #
+
+class TestRgb(unittest.TestCase):
+    def setUp(self):
+        if not HAVE_PIL:
+            self.skipTest("Pillow not installed")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = Path(self.tmp.name)
+
+        def put(name, color):
+            p = d / name
+            Image.new("RGB", (64, 64), color).save(p, format="JPEG")
+            return ("path", str(p))
+
+        self.color_cover = put("cover_color.jpg", (200, 30, 30))    # sat ~0.85
+        self.mono_cover = put("cover_mono.jpg", (128, 128, 128))    # sat 0
+        self.mono_page = put("page_mono.jpg", (127, 127, 127))
+        self.color_page = put("page_color.jpg", (10, 10, 200))      # sat ~0.95
+
+    def test_colored_cover_mono_interior(self):
+        self.assertEqual(
+            librarian.rgb_color_layout(self.color_cover,
+                                       [self.mono_page] * 4),
+            "colored_cover_mono_interior")
+
+    def test_full_color(self):
+        self.assertEqual(
+            librarian.rgb_color_layout(self.color_cover,
+                                       [self.color_page] * 4),
+            "full_color")
+
+    def test_monochrome(self):
+        self.assertEqual(
+            librarian.rgb_color_layout(self.mono_cover,
+                                       [self.mono_page] * 4),
+            "monochrome")
+
+    def test_cover_only(self):
+        self.assertEqual(librarian.rgb_color_layout(self.mono_cover, []),
+                         "monochrome")
+        self.assertIsNone(librarian.rgb_color_layout(self.color_cover, []))
+
+    def test_bytes_cover_accepted(self):
+        data = jpeg_bytes((200, 30, 30))
+        self.assertEqual(
+            librarian.rgb_color_layout(("bytes", data, "image/jpeg"),
+                                       [self.mono_page] * 4),
+            "colored_cover_mono_interior")
+
+
+# --------------------------------------------------------------------------- #
+# layout detection
+# --------------------------------------------------------------------------- #
+
+class TestLayout(unittest.TestCase):
+    def test_detect_when_library_dir_points_at_library_subdir(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, _ = make_nhdw_root(d, [(1, 1, "t", [1])])
+            args = Namespace(library_dir=str(root / "library"), mode=None)
+            mode, data_root, extra = librarian.resolve_layout(args, {}, require=True)
+            self.assertEqual(mode, "nhdw")
+            self.assertEqual(Path(data_root), root)  # thumbs/samples parent
+            libdir, catalogs = extra
+            self.assertEqual(Path(libdir), root / "library")
+            self.assertEqual(len(catalogs), 1)
+
+    def test_legacy_fallback_when_no_catalog(self):
+        with tempfile.TemporaryDirectory() as d:
+            plain = Path(d) / "flat"
+            plain.mkdir()
+            (plain / "a.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+            args = Namespace(library_dir=str(plain), mode=None)
+            mode, root, extra = librarian.resolve_layout(args, {}, require=True)
+            self.assertEqual(mode, "legacy")
+            self.assertIsNone(extra)
+
+
+# --------------------------------------------------------------------------- #
+# end-to-end: index / find against the mock server
+# --------------------------------------------------------------------------- #
+
+class TestIndexEndToEnd(LibrarianTest):
+    def test_index_writes_sidecar_with_measured_color_layout(self):
+        MockKobold.chat_content = INDEX_MODEL_JSON
+        with tempfile.TemporaryDirectory() as d:
+            root, _ = make_nhdw_root(d, [(1001, 999, "Title One", [1, 2])])
+            # sample pack: colored cover + mono interiors 2-5 -> measured layout wins
+            make_pack(root / "samples" / "nhentai" / "1001__1-5.pack",
+                      [jpeg_bytes((200, 30, 30))]
+                      + [jpeg_bytes((127, 127, 127))] * 4)
+            self.run_main(["index", "--library-dir", str(root), "--url", self.base])
+
+            spath = root / "library" / "visual-tags" / "nhentai.jsonl"
+            self.assertTrue(spath.is_file())
+            self.assertFalse(Path(str(spath) + ".tmp").exists())
+            recs = librarian.load_sidecar(spath)
+            self.assertEqual(set(recs), {"nhentai:1001"})
+            rec = recs["nhentai:1001"]
+            # local chroma measurement beats the model's "full_color"
+            self.assertEqual(rec["color_layout"], "colored_cover_mono_interior")
+            self.assertIn("color-cover-mono-pages", rec["vtags"])
+            self.assertIn("white hair", rec["vtags"])
+            self.assertEqual(rec["attributes"]["hair_color"], "white")
+            self.assertEqual(rec["nsfw_level"], "ecchi")
+            # request facts: stream:true + multi-image message (cover + 4 interiors)
+            req = MockKobold.requests[-1]
+            self.assertIs(req["payload"]["stream"], True)
+            content = req["payload"]["messages"][-1]["content"]
+            self.assertEqual(sum(1 for c in content if c["type"] == "image_url"), 5)
+
+    def test_index_skips_rows_without_local_cover(self):
+        MockKobold.chat_content = INDEX_MODEL_JSON
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data"
+            (root / "library").mkdir(parents=True)
+            (root / "library" / "nhentai.jsonl").write_text(
+                json.dumps({"_meta": {"schema": 1, "site": "nhentai"}}) + "\n"
+                + json.dumps([1001, 999, "NoThumb", 24, 1700000000, [], "jpg"]) + "\n",
+                encoding="utf-8")
+            self.run_main(["index", "--library-dir", str(root), "--url", self.base])
+            self.assertFalse(
+                (root / "library" / "visual-tags" / "nhentai.jsonl").exists())
+            self.assertEqual(MockKobold.requests, [])  # never called the model
+
+
+class TestFindEndToEnd(LibrarianTest):
+    def _root_with_sidecars(self, d):
+        root, thumbs = make_nhdw_root(d, [
+            (1001, 999, "Colored One", [1]),
+            (1002, 998, "Mono Two", []),
+        ])
+        spath = root / "library" / "visual-tags" / "nhentai.jsonl"
+        librarian.save_sidecar(spath, {
+            "nhentai:1001": librarian.build_visual_record(
+                "nhentai", "1001", "Colored One",
+                {"tags": ["full color"], "color_layout": "full_color",
+                 "attributes": {"hair_color": "blonde"}, "description": "blonde girl"}, None),
+            "nhentai:1002": librarian.build_visual_record(
+                "nhentai", "1002", "Mono Two",
+                {"tags": ["monochrome"], "color_layout": "monochrome",
+                 "attributes": {}, "description": "gray school girl"}, None),
+        })
+        return root
+
+    def test_batch_scans_multiple_thumbnails_in_one_call(self):
+        MockKobold.chat_content = json.dumps([
+            {"key": "nhentai:1001", "match_score": 9,
+             "matched_attributes": ["blonde"], "missing": [], "verdict": "yes"},
+            {"key": "nhentai:1002", "match_score": 3,
+             "matched_attributes": [], "missing": ["blonde"], "verdict": "no"},
+        ])
+        with tempfile.TemporaryDirectory() as d:
+            root = self._root_with_sidecars(d)
+            self.run_main(["find", "--memory", "blonde girl outdoors",
+                           "--library-dir", str(root), "--url", self.base,
+                           "--batch", "2"])
+            self.assertEqual(len(MockKobold.requests), 1)
+            content = MockKobold.requests[0]["payload"]["messages"][-1]["content"]
+            self.assertEqual(
+                sum(1 for c in content if c["type"] == "image_url"), 2)
+            self.assertIn("blonde girl outdoors",
+                          next(c["text"] for c in content if c["type"] == "text"))
+            out = json.loads(Path("find_results.json").read_text())
+            self.assertEqual(out["results"][0]["key"], "nhentai:1001")
+            self.assertEqual(out["results"][0]["match_score"], 9)
+
+    def test_exclude_tags_drops_before_vision(self):
+        MockKobold.chat_content = json.dumps(
+            {"match_score": 7, "matched_attributes": [], "missing": [],
+             "verdict": "only mono left"})
+        with tempfile.TemporaryDirectory() as d:
+            root = self._root_with_sidecars(d)
+            self.run_main(["find", "--memory", "girl",
+                           "--library-dir", str(root), "--url", self.base,
+                           "--exclude-tags", "full color", "--batch", "2"])
+            # 1001 dropped by stage-1 tag exclusion -> single-candidate path
+            self.assertEqual(len(MockKobold.requests), 1)
+            content = MockKobold.requests[0]["payload"]["messages"][-1]["content"]
+            self.assertEqual(
+                sum(1 for c in content if c["type"] == "image_url"), 1)
+            out = json.loads(Path("find_results.json").read_text())
+            self.assertEqual([r["key"] for r in out["results"]],
+                             ["nhentai:1002"])
+            self.assertEqual(out["exclude_tags"], ["full color"])
+
+    def test_text_only_makes_no_model_calls(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = self._root_with_sidecars(d)
+            self.run_main(["find", "--memory", "gray school girl",
+                           "--library-dir", str(root), "--url", self.base,
+                           "--text-only"])
+            self.assertEqual(MockKobold.requests, [])
+            out = json.loads(Path("find_results.json").read_text())
+            self.assertEqual(len(out["results"]), 2)
+
+    def test_find_requires_index_in_legacy_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            plain = Path(d) / "flat"
+            plain.mkdir()
+            with self.assertRaises(SystemExit):
+                self.run_main(["find", "--memory", "x",
+                               "--library-dir", str(plain), "--url", self.base,
+                               "--mode", "legacy"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
