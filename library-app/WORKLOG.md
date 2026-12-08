@@ -142,6 +142,24 @@ integrity check passes. Repo is shallow at `91c5c0e` (fetch-by-SHA beyond it imp
   stage-then-promote + torn-tmp crash resume, RGB helper (4 layouts + bytes-cover),
   data-root derivation, and end-to-end `index`/`find` (batch, `--exclude-tags`, `--text-only`).
 
+### Step 13 — Dec 7, review pass (follow-up commit)
+- Sandbox reset between turns (local branch fell back to `91c5c0e`); restored by verifying
+  working-tree hashes against remote `32e38af` and resetting HEAD to it — no work lost.
+- **Cell 5 health check leaked the raw `api_key`**: it pretty-printed the whole endpoint
+  file, token included. Now masked to `***` before printing (rule: raw ApiPassword never
+  in stdout; the real token stays in `/content/koboldcpp_endpoint.json` only).
+- **nhdw `index` crashed on one bad model reply** (unparseable JSON raised out of the row
+  loop): per-item `try/except` added — failures print a warning, write no record (so the
+  next run retries them), and `SystemExit`/Ctrl-C still abort with the sidecar promoted.
+- **`find --text-only` went offline**: `main()` no longer resolves an endpoint for it
+  (it never makes a model call); regression test runs it with no `--url` at all.
+- Single-candidate `find` path now resizes covers ≤448 px like the batch path.
+- Mock server gained scripted response lists; one regression test added (bad-JSON
+  resilience) and the text-only test strengthened (runs with no endpoint at all) →
+  **30 offline tests, all green** — the 6 Pillow-dependent tests skip cleanly when
+  Pillow is absent (the sandbox reset also wiped the pip install; reinstalled to
+  `--break-system-packages`).
+
 ### Mock-server recipe → superseded
 The ad-hoc mock recipe below is superseded by the committed suite — run
 `python3 library-app/tests/test_librarian.py` (mock server + fixtures included).

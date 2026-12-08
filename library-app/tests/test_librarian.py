@@ -66,6 +66,8 @@ class MockKobold(BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(n))
         type(self).requests.append({"payload": payload, "headers": dict(self.headers)})
         content = type(self).chat_content
+        if isinstance(content, list):  # scripted responses, consumed in order
+            content = content.pop(0) if len(content) > 1 else content[0]
         if type(self).stream_sse:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -463,6 +465,7 @@ class TestLayout(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 
 class TestIndexEndToEnd(LibrarianTest):
+    @unittest.skipUnless(HAVE_PIL, "Pillow required for the RGB pre-check")
     def test_index_writes_sidecar_with_measured_color_layout(self):
         MockKobold.chat_content = INDEX_MODEL_JSON
         with tempfile.TemporaryDirectory() as d:
@@ -504,6 +507,21 @@ class TestIndexEndToEnd(LibrarianTest):
             self.assertFalse(
                 (root / "library" / "visual-tags" / "nhentai.jsonl").exists())
             self.assertEqual(MockKobold.requests, [])  # never called the model
+
+    def test_index_survives_bad_model_json(self):
+        # first model reply is garbage: the run must continue, index the rest,
+        # and leave the failed item record-free so the next run retries it.
+        MockKobold.chat_content = ["this is not JSON at all", INDEX_MODEL_JSON]
+        with tempfile.TemporaryDirectory() as d:
+            root, _ = make_nhdw_root(d, [(1001, 999, "Bad One", [1]),
+                                         (1002, 998, "Good Two", [2])])
+            self.run_main(["index", "--library-dir", str(root), "--url", self.base])
+            spath = root / "library" / "visual-tags" / "nhentai.jsonl"
+            recs = librarian.load_sidecar(spath)
+            self.assertEqual(set(recs), {"nhentai:1002"})
+            self.assertEqual(recs["nhentai:1002"]["color_layout"], "full_color")
+            self.assertEqual(len(MockKobold.requests), 2)  # both items attempted
+            self.assertFalse(Path(str(spath) + ".tmp").exists())
 
 
 class TestFindEndToEnd(LibrarianTest):
@@ -567,10 +585,11 @@ class TestFindEndToEnd(LibrarianTest):
             self.assertEqual(out["exclude_tags"], ["full color"])
 
     def test_text_only_makes_no_model_calls(self):
+        # deliberately NO --url: text-only ranking must not resolve an endpoint at all
         with tempfile.TemporaryDirectory() as d:
             root = self._root_with_sidecars(d)
             self.run_main(["find", "--memory", "gray school girl",
-                           "--library-dir", str(root), "--url", self.base,
+                           "--library-dir", str(root),
                            "--text-only"])
             self.assertEqual(MockKobold.requests, [])
             out = json.loads(Path("find_results.json").read_text())

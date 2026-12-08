@@ -832,7 +832,7 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
     site_filter = getattr(args, "site", None)
     limit = getattr(args, "limit", 0) or 0
     force = args.force
-    total_new = skipped_no_image = 0
+    total_new = skipped_no_image = failed = 0
     stop = False
     for cpath in catalogs:
         if stop:
@@ -855,34 +855,41 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
                 key = f"{site}:{gid}"
                 if key in recs and not force:
                     continue
-                title = str(row[ROW_TITLE]) if len(row) > ROW_TITLE else gid
-                cover = resolve_cover(root, site, row[ROW_MEDIA_ID] if len(row) > ROW_MEDIA_ID else None,
-                                      row[ROW_THUMB_EXT] if len(row) > ROW_THUMB_EXT else None, gid)
-                if cover is None:
-                    skipped_no_image += 1
-                    print(f"  - {key}: no local cover (browse it in nh-dw-2.0 to cache the thumb, "
-                          f"or build a 1-5 sample pack) — skipped")
-                    continue
-                interiors = interior_pages_2_5(root, site, gid)
-                rgb_hint = rgb_color_layout(cover, interiors)
-                prompt = _prompt_with_context(
-                    INDEX_PROMPT, interiors, rgb_hint,
-                    "Image 1 is the cover thumbnail; the following images are interior sample "
-                    "pages 2-5. Use them to judge color_layout.")
-                images = [cover[1] if cover[0] == "path" else ("bytes", cover[1], cover[2])]
-                images += interiors
-                print(f"  * {key}: {title[:60]}" + (f"  [rgb:{rgb_hint}]" if rgb_hint else ""))
-                msg = vision_message(prompt, images, think=think)
-                raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
-                                max_tokens=900, temperature=cfg.get("temperature", 0.2))
-                parsed = extract_json(raw)
-                if not parsed or not isinstance(parsed, dict):
-                    raise ValueError("model did not return parseable JSON")
-                recs[key] = build_visual_record(site, gid, title, parsed, rgb_hint)
-                dirty = True
-                total_new += 1
-                if total_new % 10 == 0:
-                    save_sidecar(spath, recs)  # periodic promote
+                try:
+                    title = str(row[ROW_TITLE]) if len(row) > ROW_TITLE else gid
+                    cover = resolve_cover(root, site, row[ROW_MEDIA_ID] if len(row) > ROW_MEDIA_ID else None,
+                                          row[ROW_THUMB_EXT] if len(row) > ROW_THUMB_EXT else None, gid)
+                    if cover is None:
+                        skipped_no_image += 1
+                        print(f"  - {key}: no local cover (browse it in nh-dw-2.0 to cache the thumb, "
+                              f"or build a 1-5 sample pack) — skipped")
+                        continue
+                    interiors = interior_pages_2_5(root, site, gid)
+                    rgb_hint = rgb_color_layout(cover, interiors)
+                    prompt = _prompt_with_context(
+                        INDEX_PROMPT, interiors, rgb_hint,
+                        "Image 1 is the cover thumbnail; the following images are interior sample "
+                        "pages 2-5. Use them to judge color_layout.")
+                    images = [cover[1] if cover[0] == "path" else ("bytes", cover[1], cover[2])]
+                    images += interiors
+                    print(f"  * {key}: {title[:60]}" + (f"  [rgb:{rgb_hint}]" if rgb_hint else ""))
+                    msg = vision_message(prompt, images, think=think)
+                    raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
+                                    max_tokens=900, temperature=cfg.get("temperature", 0.2))
+                    parsed = extract_json(raw)
+                    if not parsed or not isinstance(parsed, dict):
+                        raise ValueError("model did not return parseable JSON")
+                    recs[key] = build_visual_record(site, gid, title, parsed, rgb_hint)
+                    dirty = True
+                    total_new += 1
+                    if total_new % 10 == 0:
+                        save_sidecar(spath, recs)  # periodic promote
+                except Exception as e:
+                    # one bad model reply must not kill a long run: no record is
+                    # written, so the item is retried automatically next run.
+                    # SystemExit (auth/server die) and Ctrl-C still propagate.
+                    failed += 1
+                    print(f"  ! {key}: indexing failed ({e}) — will retry next run")
         except KeyboardInterrupt:
             print("\ninterrupted — progress promoted to sidecar")
             raise
@@ -891,7 +898,8 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
             if dirty:
                 save_sidecar(spath, recs)
     print(f"\nindexed {total_new} new records -> {root}/library/visual-tags/"
-          + (f" (skipped {skipped_no_image} without local covers)" if skipped_no_image else ""))
+          + (f" (skipped {skipped_no_image} without local covers)" if skipped_no_image else "")
+          + (f" (failed {failed}: re-run index to retry)" if failed else ""))
 
 
 def cmd_index_legacy(args, base, cfg, root):
@@ -1138,7 +1146,7 @@ def cmd_find(args, base):
                     interiors, rgb_hint,
                     "Image 1 is the cover thumbnail; following images are interior sample pages 2-5.")
                 images = [c["image"]] + interiors
-                msg = vision_message(prompt, images, think=args.think)
+                msg = vision_message(prompt, images, think=args.think, resize=True)
                 raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
                                 max_tokens=400, temperature=cfg.get("temperature", 0.2))
                 parsed = extract_json(raw) or {}
@@ -1301,7 +1309,8 @@ def main():
     p.add_argument("--scan", type=int, default=60, help="max candidates to vision-scan (default 60)")
     p.add_argument("--batch", type=int, default=4,
                    help="thumbnails per VLM scoring request (default 4, <=448px when Pillow installed)")
-    p.add_argument("--text-only", action="store_true", help="rank cached descriptions without images")
+    p.add_argument("--text-only", action="store_true",
+                   help="rank cached descriptions without images (offline: no endpoint needed)")
     p.add_argument("--min-score", type=int, default=4)
     p.add_argument("--top", type=int, default=10)
     p.add_argument("--index", help="legacy index file path (default index.json)")
@@ -1325,7 +1334,10 @@ def main():
 
     args = ap.parse_args()
     base = None
-    if args.cmd in ("index", "find", "describe", "chat"):  # tags works fully offline
+    # tags and find --text-only are fully offline; everything else needs a live endpoint
+    needs_endpoint = args.cmd in ("index", "describe", "chat") or (
+        args.cmd == "find" and not getattr(args, "text_only", False))
+    if needs_endpoint:
         base = resolve_endpoint(args)
     args.func(args, base)
 

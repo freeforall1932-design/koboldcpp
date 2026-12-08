@@ -134,7 +134,7 @@ Force a layout with `--mode nhdw|legacy` when auto-detection isn't what you want
 python3 library-app/tests/test_librarian.py
 ```
 
-29 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
+30 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
 `/api/extra/version` + SSE `/v1/chat/completions`, plus fixtures for INDEX_SCHEMA=1 catalogs,
 128-byte `.pack` headers, thumb sha256 lookup, sidecar stage-then-promote / crash resume, the
 RGB color-layout helper, `--exclude-tags`, batching, and endpoint/auth resolution.
