@@ -619,6 +619,71 @@ class TestFindEndToEnd(LibrarianTest):
             out = json.loads(Path("find_results.json").read_text())
             self.assertEqual(len(out["results"]), 2)
 
+    def test_rerank_selects_before_vision(self):
+        # stage 1.5: first call is a TEXT-only title+tag rerank; vision only
+        # ever sees the single candidate the rerank picked.
+        MockKobold.chat_content = [
+            json.dumps([{"key": "nhentai:1002", "match_score": 9,
+                         "verdict": "the mono one"}]),
+            json.dumps({"match_score": 8, "matched_attributes": [], "missing": [],
+                        "verdict": "vision agrees"}),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            root = self._root_with_sidecars(d)
+            self.run_main(["find", "--memory", "gray school girl",
+                           "--library-dir", str(root), "--url", self.base,
+                           "--scan", "1", "--rerank", "10"])
+            self.assertEqual(len(MockKobold.requests), 2)
+            first = MockKobold.requests[0]["payload"]["messages"][-1]["content"]
+            self.assertIsInstance(first, str)          # text-only: no image parts
+            self.assertIn("Colored One", first)        # titles+tags were fed to the model
+            self.assertIn("gray school girl", first)
+            second = MockKobold.requests[1]["payload"]["messages"][-1]["content"]
+            self.assertEqual(sum(1 for p in second if p["type"] == "image_url"), 1)
+            out = json.loads(Path("find_results.json").read_text())
+            self.assertEqual([r["key"] for r in out["results"]], ["nhentai:1002"])
+            self.assertEqual(out["results"][0]["match_score"], 8)  # vision rescoring
+
+    def test_rerank_chunks_windows(self):
+        # RERANK_CHUNK=1 forces one text-only call per candidate: library size
+        # scales the NUMBER of bounded windows, never the per-request context.
+        MockKobold.chat_content = [
+            json.dumps([{"key": "nhentai:1001", "match_score": 5, "verdict": "a"}]),
+            json.dumps([{"key": "nhentai:1002", "match_score": 9, "verdict": "b"}]),
+            json.dumps([{"key": "nhentai:1003", "match_score": 7, "verdict": "c"}]),
+            json.dumps([{"key": "nhentai:1002", "match_score": 9,
+                         "matched_attributes": [], "missing": [], "verdict": "best"},
+                        {"key": "nhentai:1003", "match_score": 6,
+                         "matched_attributes": [], "missing": [], "verdict": "second"}]),
+        ]
+        old = librarian.RERANK_CHUNK
+        librarian.RERANK_CHUNK = 1
+        self.addCleanup(setattr, librarian, "RERANK_CHUNK", old)
+        with tempfile.TemporaryDirectory() as d:
+            root, _ = make_nhdw_root(d, [(1001, 999, "One", [1]),
+                                         (1002, 998, "Two", [2]),
+                                         (1003, 997, "Three", [])])
+            spath = root / "library" / "visual-tags" / "nhentai.jsonl"
+            librarian.save_sidecar(spath, {
+                f"nhentai:{g}": librarian.build_visual_record(
+                    "nhentai", g, t, {"tags": [], "color_layout": "monochrome",
+                                      "attributes": {}, "description": ""}, None)
+                for g, t in ((1001, "One"), (1002, "Two"), (1003, "Three"))})
+            self.run_main(["find", "--memory", "best one",
+                           "--library-dir", str(root), "--url", self.base,
+                           "--rerank", "3", "--scan", "2"])
+            # 3 bounded text windows + 1 vision batch over the top-2 survivors
+            self.assertEqual(len(MockKobold.requests), 4)
+            for req in MockKobold.requests[:3]:
+                c = req["payload"]["messages"][-1]["content"]
+                self.assertIsInstance(c, str)          # every window is text-only
+            last = MockKobold.requests[-1]["payload"]["messages"][-1]["content"]
+            self.assertEqual(sum(1 for p in last if p["type"] == "image_url"), 2)
+            out = json.loads(Path("find_results.json").read_text())
+            # vision rescoring of the rerank survivors, ranked 9 > 6
+            self.assertEqual([r["key"] for r in out["results"]],
+                             ["nhentai:1002", "nhentai:1003"])
+
     def test_find_requires_index_in_legacy_mode(self):
         with tempfile.TemporaryDirectory() as d:
             plain = Path(d) / "flat"

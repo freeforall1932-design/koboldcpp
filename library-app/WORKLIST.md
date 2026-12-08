@@ -46,6 +46,9 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
   index-once / search-by-meaning in librarian (was P2, unblocked by Task 1b).
 
 ### P2 — quality & depth
+- [x] **Bounded metadata rerank** (`find --rerank N`): model reasons over top-N titles+tags in
+  ≤200-item text-only windows before the vision scan — how large libraries scale without ever
+  exceeding the context (done, 2 regression tests).
 - [ ] **Better matching**: in `find`, consider a second pass with `--think` only on candidates
   scoring ≥ threshold, and image-diff against user-supplied reference thumbnail.
 - [ ] **Incremental indexing UX**: `--retry-errors` flag (resume is automatic via sidecar

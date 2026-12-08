@@ -99,13 +99,15 @@ interrupted index can never corrupt the promoted file.
      --tags "wholesome,vanilla" \
      --exclude-tags "full color" \
      --memory "English title, wholesome and vanilla tags. Thumbnail: white haired small kid wearing a sundress, sunny outdoor setting, soft pastel colors" \
+     --rerank 240 \
      --scan 100
    ```
 
    Stage 1 filters by catalog tags (+ `--exclude-tags` negatives, and an offline RGB exclusion
-   pass when sample packs prove a color layout), stage 2 sends the remaining thumbnails to the
-   vision model in batches of `--batch` (default 4) and ranks them — results land in
-   `find_results.json`.
+   pass when sample packs prove a color layout). Stage 1.5 (`--rerank N`, for large libraries)
+   lets the model reason over the **titles+tags of the top N candidates** in bounded text-only
+   windows. Stage 2 sends only the survivors to the vision model in batches of `--batch`
+   (default 4) and ranks them — results land in `find_results.json`.
 
 ## Library layouts
 
@@ -133,10 +135,16 @@ Force a layout with `--mode nhdw|legacy` when auto-detection isn't what you want
 Every image is capped at **≤448 px** before it enters a request — file paths *and* pack bytes
 alike — so a worst-case 5-image index call stays under ~6k tokens (fits a 16k ctx with room,
 safe at the preset's 32k). Output `max_tokens` are bounded per command, `find` fan-out is
-bounded (`--scan` × `--batch`), and the chat REPL trims to the last 10 turns. KV cache scales
-with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs ≈ 2.2–2.4 GB at 16k — drop
-`CustomCtxSize` to `16384` for pure index/find sessions, keep `32768` for `--jinja` Task mode.
-Full menu of models that fit these criteria + the contract for nh-dw-2.0:
+bounded (`--scan` × `--batch`), and the chat REPL trims to the last 10 turns. 
+**Scaling to thousands/tens of thousands of items:** context is *per-request working memory*,
+never library capacity — 10k titles+tags ≈ 500k tokens is ~15× a 32k window (50k ≈ 78×), so
+no context size can hold a library and the design never tries. Library size flows through
+bounded stages instead: offline tag/keyword filtering (exact, **zero tokens**, handles all N) →
+`--rerank N` metadata windows (≤200 titles+tags ≈ ≤14k tokens each — size changes the *number*
+of cheap text calls, not their size) → vision scan of ≤`--scan` survivors (≤4 images/call).
+KV cache scales with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs ≈ 2.2–2.4 GB at
+16k — drop `CustomCtxSize` to `16384` for pure index/find sessions, keep `32768` for
+`--jinja` Task mode. Full model menu + the contract for nh-dw-2.0:
 **`library-app/NHDW_HANDOFF.md`**.
 
 ## Tests
@@ -145,11 +153,12 @@ Full menu of models that fit these criteria + the contract for nh-dw-2.0:
 python3 library-app/tests/test_librarian.py
 ```
 
-31 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
+33 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
 `/api/extra/version` + SSE `/v1/chat/completions`, plus fixtures for INDEX_SCHEMA=1 catalogs,
 128-byte `.pack` headers, thumb sha256 lookup, sidecar stage-then-promote / crash resume, the
-RGB color-layout helper, `--exclude-tags`, batching, endpoint/auth resolution, and the
-≤448 px resize guarantee (oversize pack pages must arrive bounded).
+RGB color-layout helper, `--exclude-tags`, batching, endpoint/auth resolution, the ≤448 px
+resize guarantee (oversize pack pages must arrive bounded), and the
+`--rerank` stage (text-only selection + bounded window chunking).
 
 ## Roadmap
 

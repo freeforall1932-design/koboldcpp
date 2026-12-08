@@ -49,6 +49,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 # Retry pacing (tests set this to 0 for speed).
 RETRY_BASE_SLEEP = 3.0
 
+# Metadata-rerank window size (tests set this to 1). 200 candidates ≈ 10-12k tokens
+# of titles+tags + prompt + output ≈ stays inside a 16k context, never touches 32k.
+RERANK_CHUNK = 200
+
 # Set by resolve_endpoint(); attached to every request when present.
 API_KEY = None
 
@@ -118,6 +122,19 @@ FIND_BATCH_PROMPT = (
     "order as the images:\n"
     '[{{"key": "<candidate key>", "match_score": 0-10, "matched_attributes": [...],'
     ' "missing": [...], "verdict": "one short line"}}, ...]'
+)
+
+RERANK_PROMPT = (
+    "I am looking for ONE specific item in my library. Below are {n} candidates, one per "
+    "line: number | key | title | tags.\n"
+    "{candidates}\n"
+    "Everything I remember about it:\n"
+    "\"{memory}\"\n"
+    "{exclude_line}"
+    "Score each candidate against my memory using ONLY its title and tags. Output STRICT "
+    "JSON as an array with at most {k} objects, best first:\n"
+    '[{{"key": "<candidate key>", "match_score": 0-10, "verdict": "one short line"}}, ...]\n'
+    "Only include candidates that plausibly match; return [] if none do."
 )
 
 CHAT_INSTRUCTIONS = (
@@ -1143,6 +1160,18 @@ def cmd_find(args, base):
                             "matched_attributes": [], "missing": []})
     else:
         cands.sort(key=lambda c: -len(set(wanted) & set(c["tags"])) if wanted else 0)
+        exclude_line = ""
+        if excluded:
+            exclude_line = ("Traits I do NOT want (hard exclusion — if an image shows any of these, "
+                            "its match_score must be 0-2): " + ", ".join(f'"{e}"' for e in excluded) + "\n")
+        rerank_n = getattr(args, "rerank", 0) or 0
+        if rerank_n and len(cands) > args.scan:
+            print(f"stage 1.5: LLM metadata rerank of top {min(rerank_n, len(cands))} "
+                  f"title+tag candidates (text-only windows of {RERANK_CHUNK}) -> top {args.scan}")
+            cands = _llm_rerank(base, cands, rerank_n, args.memory, exclude_line,
+                                args.scan, cfg, think=args.think)
+        elif rerank_n:
+            print(f"stage 1.5: skipped ({len(cands)} candidates already fit --scan {args.scan})")
         cands = cands[:args.scan]
         batch = max(1, getattr(args, "batch", 4))
         with_image = [c for c in cands if c.get("image")]
@@ -1151,10 +1180,6 @@ def cmd_find(args, base):
               + (f" ({no_image} skipped: no local cover)" if no_image else "")
               + (" (thinking on)" if args.think else ""))
         results = []
-        exclude_line = ""
-        if excluded:
-            exclude_line = ("Traits I do NOT want (hard exclusion — if an image shows any of these, "
-                            "its match_score must be 0-2): " + ", ".join(f'"{e}"' for e in excluded) + "\n")
         batches = [with_image[i:i + batch] for i in range(0, len(with_image), batch)]
         n_done = 0
         for b in batches:
@@ -1238,6 +1263,57 @@ def _keywords(memory):
     stop = {"the", "a", "an", "and", "or", "with", "in", "on", "of", "it", "was", "is",
             "title", "english", "tags", "thumbnail", "cover", "manga"}
     return [w for w in memory.lower().replace(",", " ").split() if w not in stop and len(w) > 2]
+
+
+def _llm_rerank(base, cands, rerank_n, memory, exclude_line, k, cfg, think=False):
+    """Stage 1.5 — bounded metadata rerank: score the top-rerank_n title+tag candidates
+    in text-only windows of RERANK_CHUNK (never more than ~12-14k tokens per request),
+    keep the global top-k by model score.
+
+    This is how large libraries scale: offline stages shrink 10k+ items to rerank_n
+    for zero tokens, each rerank call stays inside the context budget no matter how
+    big the library is, and the vision scan only ever sees k survivors. Library size
+    changes the NUMBER of cheap text calls, never the per-request context.
+    """
+    pool = list(cands[:rerank_n])
+    if not pool:
+        return pool
+    scores = {}
+    for wstart in range(0, len(pool), RERANK_CHUNK):
+        window = pool[wstart:wstart + RERANK_CHUNK]
+        labels = "\n".join(
+            f"{i + 1}) {c['key']} | {c.get('title') or ''} | "
+            + ", ".join(str(t) for t in c["tags"][:12])
+            for i, c in enumerate(window))
+        prompt = RERANK_PROMPT.format(
+            n=len(window), candidates=labels, memory=memory,
+            exclude_line=exclude_line, k=min(k, len(window)))
+        if not think:
+            prompt += "  /no_think"
+        raw = chat_call(
+            base, [{"role": "system", "content": SYSTEM_PERSONA},
+                   {"role": "user", "content": prompt}],
+            max_tokens=(4000 if think else
+                        max(400, min(2400, 100 + 30 * min(k, len(window))))),
+            temperature=cfg.get("temperature", 0.2))
+        parsed = extract_json(raw)
+        items = parsed if isinstance(parsed, list) else (
+            (parsed or {}).get("results") if isinstance(parsed, dict) else None)
+        if not isinstance(items, list):
+            items = []
+        for it in items:
+            if isinstance(it, dict) and isinstance(it.get("key"), str):
+                try:
+                    sc = int(str(it.get("match_score", 0)).split("/")[0].strip())
+                except (ValueError, TypeError):
+                    sc = 0
+                scores[it["key"]] = sc
+    ranked = sorted((c for c in pool if c["key"] in scores),
+                    key=lambda c: -scores[c["key"]])
+    if not ranked:
+        print("  ! rerank produced no usable scores — falling back to offline order")
+        return pool[:k]
+    return ranked[:k]
 
 
 def cmd_tags(args, base=None):
@@ -1333,6 +1409,10 @@ def main():
     p.add_argument("--scan", type=int, default=60, help="max candidates to vision-scan (default 60)")
     p.add_argument("--batch", type=int, default=4,
                    help="thumbnails per VLM scoring request (default 4, <=448px when Pillow installed)")
+    p.add_argument("--rerank", type=int, default=0, metavar="N",
+                   help="stage 1.5: LLM-rerank the top N title+tag candidates in bounded "
+                        "text-only windows before the vision scan (recommended 200-500 "
+                        "for libraries beyond a few thousand items; 0 = off)")
     p.add_argument("--text-only", action="store_true",
                    help="rank cached descriptions without images (offline: no endpoint needed)")
     p.add_argument("--min-score", type=int, default=4)

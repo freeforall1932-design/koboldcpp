@@ -176,6 +176,19 @@ integrity check passes. Repo is shallow at `91c5c0e` (fetch-by-SHA beyond it imp
   index/find vs 32768 for Task mode), `library.html` parity checklist. Delivery as an
   issue/PR in that repo is pending the user's go-ahead (WORKLIST P1).
 
+### Step 15 — Dec 7, scale question: bounded metadata rerank (`--rerank`)
+- User pushed back: with thousands/tens of thousands of items, "32k is not nearly enough to
+  reason each thumbnail title and filtering by tags". Correct in the literal sense — 10k
+  titles+tags ≈ 500k tokens ≈ 15× a 32k window (50k ≈ 78×); no context holds a library.
+- Answer implemented as **stage 1.5**: `find --rerank N` scores the top-N title+tag
+  candidates with the model in **text-only windows of RERANK_CHUNK=200** (≈ ≤14k tokens per
+  call), merges scores, keeps the global top `--scan` for the vision stage. Library size
+  scales the NUMBER of cheap bounded calls, never per-request context. Offline tag/keyword
+  filtering still handles all N for zero tokens upstream of it.
+- New tests: rerank is text-only + selects before vision; RERANK_CHUNK=1 forces one window
+  per candidate (chunking proof) → **33 offline tests, all green**. Docs: README scale
+  paragraph + `--rerank 240` in quickstart, NHDW_HANDOFF contract row, WORKLIST P2 done.
+
 ### Mock-server recipe → superseded
 The ad-hoc mock recipe below is superseded by the committed suite — run
 `python3 library-app/tests/test_librarian.py` (mock server + fixtures included).

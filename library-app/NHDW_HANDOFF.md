@@ -42,6 +42,12 @@ of tokens, ×5 pages = dead context + KV OOM risk. The backend therefore enforce
 | Worst-case request | ≈5×(≤448 px ≈ few hundred tokens) + ~700 prompt + ≤900 out ≈ **<6k tokens** | fits **16k** comfortably, safe at 32k |
 | No cross-request growth | index = one gallery per call · find = stateless batches · chat REPL keeps system + **last 10 turns** | `cmd_chat` trim |
 | find fan-out bound | stage-1 tag filter → `--scan` (60) → `--batch` (4) → **≤15 calls/run** | `cmd_find` |
+| Metadata rerank windows | `--rerank N` scores titles+tags in text-only windows of **≤200 items ≈ ≤14k tokens** per call | `_llm_rerank` / `RERANK_CHUNK` |
+
+**Library size never enters one context:** 10k titles+tags ≈ 500k tokens ≈ 15× a 32k window
+(50k ≈ 78×) — no ctx setting makes whole-library in-context reasoning possible, and the
+pipeline never attempts it. N scales the *number* of bounded calls: offline filter (0 tokens,
+all N) → rerank windows (≤200 each) → vision (≤4 imgs each).
 
 **KV/VRAM vs context size** (Qwen3-8B-class GQA, fp16 KV — estimates):
 
@@ -71,7 +77,7 @@ loops or long `chat` sessions. The preset ships 32768 because Task mode needs it
 ## 4. Verification
 
 ```bash
-python3 library-app/tests/test_librarian.py   # 31 offline tests, incl. the ≤448 guarantee
+python3 library-app/tests/test_librarian.py   # 33 offline tests, incl. the ≤448 guarantee
 ```
 
 `test_index_resizes_pack_pages_to_448` builds 1000×1400 pack pages and asserts every image
