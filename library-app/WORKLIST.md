@@ -40,8 +40,11 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
   the full `KCPP_ENDPOINT_JSON:` line with the masked/unmasked variants straight.
 - [ ] **Batch parity check**: librarian `--batch 4` ≤448 px JPEG SSE calls vs the extension's
   OffscreenCanvas batches — same scoring prompt semantics (`FIND_BATCH_PROMPT` array reply).
-- [ ] **Deliver `NHDW_HANDOFF.md` to nh-dw-2.0** (model menu + context/VRAM budget contract,
-  drafted in this repo) — file it as an issue/PR in that repo when the user gives the word.
+- [x] **Deliver `NHDW_HANDOFF.md` to nh-dw-2.0** (model menu + context/VRAM budget contract,
+  drafted in this repo) — delivered as
+  [nh-dw-2.0 issue #61](https://github.com/freeforall1932-design/nh-dw-2.0/issues/61)
+  (full file + delivery notes: `.full.jsonl` consumed per PR #60, new `*.vecs.jsonl` skip
+  request for `loadAllIndexes()`, Q5_K_M headroom option).
 - [x] **`/v1/embeddings`**: `CoLoadEmbeddings` now loads the embed model by default — wire
   index-once / search-by-meaning in librarian (was P2, unblocked by Task 1b).
   Shipped as `embed` + `find --recall` (see Feasibility MVP below); real-Colab validation

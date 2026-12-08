@@ -231,6 +231,21 @@ integrity check passes. Repo is shallow at `91c5c0e` (fetch-by-SHA beyond it imp
 - Docs: README contract rows (`.full.jsonl`, `.vecs.jsonl`) + hybrid quickstart + 46-test
   list + roadmap, WORKLIST MVP block, NHDW_HANDOFF recall row + count, HANDOFF state rows.
 
+### Step 17 — Dec 7, delivered `NHDW_HANDOFF.md` to nh-dw-2.0
+- User said "Deliver handoff" → WORKLIST P1 item executed: filed
+  **[nh-dw-2.0 issue #61](https://github.com/freeforall1932-design/nh-dw-2.0/issues/61)**
+  ("Handoff from koboldcpp: model menu + context/VRAM budget contract") — first issue in
+  that repo (no duplicates existed).
+- Body = delivery preamble + the full current `library-app/NHDW_HANDOFF.md` (8 KB): model
+  menu table, ≤448 px / bounded-fanout / rerank-window / vector-recall budget rows,
+  KV-vs-ctx table (16384 for index/find, 32768 for Task mode), `library.html` parity
+  checklist, 46-test verification.
+- Preamble's two operational notes: (1) their `.full.jsonl` (PR #60) is consumed exactly as
+  `fullCatalogExport.ts` emits it; (2) new librarian-owned `<site>.vecs.jsonl` — requested
+  `loadAllIndexes()` skip alongside `*.full.jsonl`/`*.tmp`; plus the Q5_K_M ~1 GB headroom
+  option (preset URLs unchanged).
+- WORKLIST P1 delivery item → [x] with the issue link.
+
 ### Mock-server recipe → superseded
 The ad-hoc mock recipe below is superseded by the committed suite — run
 `python3 library-app/tests/test_librarian.py` (mock server + fixtures included).
