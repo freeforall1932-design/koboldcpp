@@ -508,6 +508,30 @@ class TestIndexEndToEnd(LibrarianTest):
                 (root / "library" / "visual-tags" / "nhentai.jsonl").exists())
             self.assertEqual(MockKobold.requests, [])  # never called the model
 
+    @unittest.skipUnless(HAVE_PIL, "Pillow required to build and inspect large pack pages")
+    def test_index_resizes_pack_pages_to_448(self):
+        # oversize pack pages (1000x1400) must arrive at the model <=448px on every
+        # side — the context-budget guarantee that keeps image tokens bounded.
+        import base64 as _b64
+        import io as _io
+        MockKobold.chat_content = INDEX_MODEL_JSON
+        with tempfile.TemporaryDirectory() as d:
+            root, _ = make_nhdw_root(d, [(1001, 999, "Big Pages", [1])])
+            big = _io.BytesIO()
+            Image.new("RGB", (1000, 1400), (127, 127, 127)).save(big, format="JPEG", quality=90)
+            make_pack(root / "samples" / "nhentai" / "1001__1-5.pack",
+                      [big.getvalue()] * 5)
+            self.run_main(["index", "--library-dir", str(root), "--url", self.base])
+            recs = librarian.load_sidecar(root / "library" / "visual-tags" / "nhentai.jsonl")
+            self.assertIn("nhentai:1001", recs)  # indexed despite huge source pages
+            content = MockKobold.requests[-1]["payload"]["messages"][-1]["content"]
+            urls = [p["image_url"]["url"] for p in content if p["type"] == "image_url"]
+            self.assertEqual(len(urls), 5)  # cover + interiors 2-5
+            for u in urls:
+                raw = _b64.b64decode(u.split(",", 1)[1])
+                im = Image.open(_io.BytesIO(raw))
+                self.assertLessEqual(max(im.size), 448, f"unbounded image: {im.size}")
+
     def test_index_survives_bad_model_json(self):
         # first model reply is garbage: the run must continue, index the rest,
         # and leave the failed item record-free so the next run retries it.

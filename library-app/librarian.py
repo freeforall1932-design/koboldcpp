@@ -346,18 +346,32 @@ def encode_image(path, resize=False):
         Image = _pil()
         if Image is not None:
             try:
-                img = Image.open(path)
-                img.thumbnail((448, 448))
-                if img.mode != "RGB":
-                    img = img.convert("RGB")
-                buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=85)
-                return encode_image_bytes(buf.getvalue(), "image/jpeg")
+                out = _shrink_to_448_jpeg(Image.open(path))
             except Exception:
-                pass  # fall through to raw bytes
+                out = None
+            if out:
+                return encode_image_bytes(out, "image/jpeg")
     mime = mimetypes.guess_type(str(path))[0] or "image/jpeg"
     b64 = base64.b64encode(Path(path).read_bytes()).decode("ascii")
     return f"data:{mime};base64,{b64}"
+
+
+def _shrink_to_448_jpeg(img):
+    """Pillow Image -> <=448px JPEG bytes, or None on failure.
+
+    Bounding every image we send is the context-budget guarantee: image token
+    cost scales with pixel area, so <=448px keeps a 5-image VLM request in the
+    low thousands of tokens no matter how big the source page was.
+    """
+    try:
+        img.thumbnail((448, 448))
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+    except Exception:
+        return None
 
 
 def _image_item_to_url(item, resize=False):
@@ -367,7 +381,17 @@ def _image_item_to_url(item, resize=False):
             return item
         return encode_image(item, resize=resize)
     if isinstance(item, tuple) and item and item[0] == "bytes":
-        return encode_image_bytes(item[1], item[2])
+        data, mime = item[1], item[2]
+        if resize:
+            Image = _pil()
+            if Image is not None:
+                try:
+                    out = _shrink_to_448_jpeg(Image.open(io.BytesIO(data)))
+                except Exception:
+                    out = None
+                if out:
+                    return encode_image_bytes(out, "image/jpeg")
+        return encode_image_bytes(data, mime)
     raise ValueError(f"unsupported image item: {type(item)!r}")
 
 
@@ -873,7 +897,7 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
                     images = [cover[1] if cover[0] == "path" else ("bytes", cover[1], cover[2])]
                     images += interiors
                     print(f"  * {key}: {title[:60]}" + (f"  [rgb:{rgb_hint}]" if rgb_hint else ""))
-                    msg = vision_message(prompt, images, think=think)
+                    msg = vision_message(prompt, images, think=think, resize=True)
                     raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
                                     max_tokens=900, temperature=cfg.get("temperature", 0.2))
                     parsed = extract_json(raw)
@@ -935,7 +959,7 @@ def cmd_index_legacy(args, base, cfg, root):
                     "thumb": it["key"], "image": str(Path(img).name),
                     "kind": kind, "indexed_at": datetime.now(timezone.utc).isoformat()})
         try:
-            msg = vision_message(INDEX_PROMPT, [img], think=think)
+            msg = vision_message(INDEX_PROMPT, [img], think=think, resize=True)
             raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
                             max_tokens=900, temperature=cfg.get("temperature", 0.2))
             parsed = extract_json(raw)
@@ -1247,7 +1271,7 @@ def cmd_tags(args, base=None):
 
 def cmd_describe(args, base):
     msg = vision_message(args.question or "Describe this image in detail (visual attributes, no OCR).",
-                         [args.image], think=args.think)
+                         [args.image], think=args.think, resize=True)
     out = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg], max_tokens=800)
     print(out)
 

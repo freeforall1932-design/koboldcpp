@@ -128,16 +128,28 @@ library/
 
 Force a layout with `--mode nhdw|legacy` when auto-detection isn't what you want.
 
+## Context & VRAM budget (no overflows)
+
+Every image is capped at **≤448 px** before it enters a request — file paths *and* pack bytes
+alike — so a worst-case 5-image index call stays under ~6k tokens (fits a 16k ctx with room,
+safe at the preset's 32k). Output `max_tokens` are bounded per command, `find` fan-out is
+bounded (`--scan` × `--batch`), and the chat REPL trims to the last 10 turns. KV cache scales
+with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs ≈ 2.2–2.4 GB at 16k — drop
+`CustomCtxSize` to `16384` for pure index/find sessions, keep `32768` for `--jinja` Task mode.
+Full menu of models that fit these criteria + the contract for nh-dw-2.0:
+**`library-app/NHDW_HANDOFF.md`**.
+
 ## Tests
 
 ```bash
 python3 library-app/tests/test_librarian.py
 ```
 
-30 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
+31 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
 `/api/extra/version` + SSE `/v1/chat/completions`, plus fixtures for INDEX_SCHEMA=1 catalogs,
 128-byte `.pack` headers, thumb sha256 lookup, sidecar stage-then-promote / crash resume, the
-RGB color-layout helper, `--exclude-tags`, batching, and endpoint/auth resolution.
+RGB color-layout helper, `--exclude-tags`, batching, endpoint/auth resolution, and the
+≤448 px resize guarantee (oversize pack pages must arrive bounded).
 
 ## Roadmap
 

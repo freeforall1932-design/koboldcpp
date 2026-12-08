@@ -111,8 +111,8 @@ EOF
 | Upstream status | Synced through `0704171` (Dec 5). No pending manual Sync fork. Repo is shallow (`91c5c0e` is the shallow boundary) — fetch-by-SHA beyond it fails; use `git cat-file -p` on known commits instead. |
 | Task 1 (colab hardening) | DONE, uncommitted: cell 3 readiness poller + capability JSON + `CoLoadEmbeddings` + `--jinja` + `ApiPassword`; cell 4 = nh-dw-2.0 integration notes; cell 5 = health check with capability pills. Integrity check passes. |
 | Task 2 (librarian) | DONE, uncommitted: `librarian.py` rewritten for nh-dw-2.0 schemas (nhdw auto-detect, sidecar stage-then-promote, RGB pre-check, SSE `stream:true` chat, `--exclude-tags`, `--batch 4` ≤448px find, `--api-key`/`--mode`/`--site`/`--limit`). |
-| Task 3 (docs + tests) | DONE (pushed): README/WORKLIST/HANDOFF/WORKLOG updated to the cross-repo contract (old "Chrome extension scaffold" P1 removed); `library-app/tests/test_librarian.py` = 30 offline tests (mock SSE server + version probe + sidecar resume/staging + bad-JSON resilience + offline text-only), all green. A post-push review pass fixed cell-5 raw-`api_key` printing, nhdw per-item error isolation, and offline `find --text-only`. |
-| Verification | 30/30 offline tests pass (`python3 library-app/tests/test_librarian.py`); the 6 Pillow-dependent tests run when Pillow is installed and skip cleanly otherwise. **Real-model run not done yet.** |
+| Task 3 (docs + tests) | DONE (pushed): README/WORKLIST/HANDOFF/WORKLOG updated to the cross-repo contract (old "Chrome extension scaffold" P1 removed); `library-app/tests/test_librarian.py` = 31 offline tests (mock SSE server + version probe + sidecar resume/staging + bad-JSON resilience + offline text-only), all green. A post-push review pass fixed cell-5 raw-`api_key` printing, nhdw per-item error isolation, and offline `find --text-only`. |
+| Verification | 31/31 offline tests pass (`python3 library-app/tests/test_librarian.py`); the 7 Pillow-dependent tests run when Pillow is installed and skip cleanly otherwise. **Real-model run not done yet.** |
 
 ## 3. How to get the diff / patches (multiple ways)
 
@@ -152,9 +152,10 @@ volatile. Commit + push early, push often.
 |---|---|
 | `colab.ipynb` | notebook: cell 3 = form + hardened launch/capture (readiness poller, CoLoadEmbeddings, ApiPassword, --jinja), cell 4 = nh-dw-2.0 integration docs, cell 5 = endpoint health check |
 | `library-app/librarian.py` | CLI: `index` / `find` / `tags` / `describe` / `chat`. Stdlib only (Pillow optional). Reads `INDEX_SCHEMA=1` catalogs + thumbs + `.pack`s; writes `visual-tags` sidecars stage-then-promote; SSE `stream:true` everywhere. |
-| `library-app/tests/test_librarian.py` | 30 offline tests: mock KoboldCpp (`/api/extra/version` + SSE chat), catalog/pack/thumb fixtures, sidecar staging + crash resume, RGB helper, exclude/batch find, auth resolution, bad-JSON resilience, offline text-only find. |
+| `library-app/tests/test_librarian.py` | 31 offline tests: mock KoboldCpp (`/api/extra/version` + SSE chat), catalog/pack/thumb fixtures, sidecar staging + crash resume, RGB helper, exclude/batch find, auth resolution, bad-JSON resilience, offline text-only find. |
 | `library-app/MODEL.md` | why abliterated Qwen3-VL-8B v2 (+mmproj); alternatives; VRAM math |
 | `library-app/README.md` | cross-repo data contract (paths/schemas/rules), quickstart, layouts, tests |
+| `library-app/NHDW_HANDOFF.md` | handoff to nh-dw-2.0: model menu + context/VRAM budget contract |
 | `library-app/config.example.json` | copy → `config.json`, set `library_dir` (nh-dw data root or legacy folder) |
 
 Endpoint resolution in `librarian.py`: `--url` (before or after subcommand) → `$KCPP_URL` →

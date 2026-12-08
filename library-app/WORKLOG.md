@@ -160,6 +160,22 @@ integrity check passes. Repo is shallow at `91c5c0e` (fetch-by-SHA beyond it imp
   Pillow is absent (the sandbox reset also wiped the pip install; reinstalled to
   `--break-system-packages`).
 
+### Step 14 — Dec 7, context-budget pass + nh-dw-2.0 handoff
+- User asked which models fit the criteria and how to stop model/context overflow.
+- **Found & fixed a real overflow vector**: `('bytes', …)` image items (sample-pack pages)
+  ignored the resize flag — raw full-size scan pages went to the model unsized. Extracted
+  `_shrink_to_448_jpeg()` and applied it to path *and* bytes items; `index` (nhdw + legacy)
+  and `describe` now pass `resize=True` too (find already did). Worst-case request is now
+  bounded: ≤5 images × ≤448 px + bounded `max_tokens` ≈ <6k tokens.
+- New test `test_index_resizes_pack_pages_to_448`: builds 1000×1400 pack pages, asserts
+  every outbound data-URL decodes to ≤448 px → **31 offline tests, all green**.
+- Wrote **`library-app/NHDW_HANDOFF.md`** — reverse-direction handoff to nh-dw-2.0: model
+  menu fitting the criteria (Library Vision 8B primary / Gemma4 default / budget 4B alt /
+  censored-vs-not notes + embeddings co-load), context/VRAM contract table (≤448 px, ≤5 imgs,
+  output caps, <6k worst case, KV 32k≈4.8 GB vs 16k≈2.4 GB, ctx recommendation 16384 for
+  index/find vs 32768 for Task mode), `library.html` parity checklist. Delivery as an
+  issue/PR in that repo is pending the user's go-ahead (WORKLIST P1).
+
 ### Mock-server recipe → superseded
 The ad-hoc mock recipe below is superseded by the committed suite — run
 `python3 library-app/tests/test_librarian.py` (mock server + fixtures included).
