@@ -42,8 +42,32 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
   OffscreenCanvas batches — same scoring prompt semantics (`FIND_BATCH_PROMPT` array reply).
 - [ ] **Deliver `NHDW_HANDOFF.md` to nh-dw-2.0** (model menu + context/VRAM budget contract,
   drafted in this repo) — file it as an issue/PR in that repo when the user gives the word.
-- [ ] **`/v1/embeddings`**: `CoLoadEmbeddings` now loads the embed model by default — wire
+- [x] **`/v1/embeddings`**: `CoLoadEmbeddings` now loads the embed model by default — wire
   index-once / search-by-meaning in librarian (was P2, unblocked by Task 1b).
+  Shipped as `embed` + `find --recall` (see Feasibility MVP below); real-Colab validation
+  still rides on P0.
+
+### Feasibility MVP (assessment §8) — DONE, pushed with this PR
+- [x] **`.full.jsonl` rich catalog adapter**: `detect_nhdw` prefers `<site>.full.jsonl`
+  (nh-dw-2.0 PR #60 / `fullCatalogExport.ts` contract), parses authors/genres/status/
+  thumb_path, falls back to `artist:`/`group:` namespaced tags when `authors[]` is empty;
+  positional rows stay authoritative for `index` (row-catalog re-glob).
+- [x] **Offline rich filters on `find`**: `--author` / `--genre` / `--status` (zero tokens;
+  author/genre fall back to plain tags on older catalogs; `--status` warns and is ignored
+  when the catalog carries no status data).
+- [x] **`embed` subcommand** → `<root>/library/<site>.vecs.jsonl`: L2-normalized
+  `entry_blob()` vectors (title+authors+genres+tags+description+visual profile), batched
+  `/v1/embeddings`, stage-then-promote, resume skips cached keys, `--force` refresh.
+- [x] **Stage 1.2 vector recall**: `find --recall N` = query embed → cosine top-K over the
+  filtered catalog → existing rerank/vision funnel (recall order never re-sorted; recall may
+  be approximate — later stages and the human clean up the order). `--image` = VLM describe
+  → embed caption → same funnel (implies `--recall 60`).
+- [x] **Guards**: `--recall`/`--image` die cleanly with `--text-only`; missing vector cache
+  dies with "run embed first"; dim mismatch dies advising `embed --force`.
+- [ ] **Phase 2 (explicitly NOT in the MVP)**: Qwen3-VL-Embedding-2B int8 as a separate
+  process — validate recall on ~200 labelled pairs before swapping the snowflake text
+  tower (assessment §9; koboldcpp's `/v1/embeddings` is text-only, so a multimodal embedder
+  needs its own runtime).
 
 ### P2 — quality & depth
 - [x] **Bounded metadata rerank** (`find --rerank N`): model reasons over top-N titles+tags in

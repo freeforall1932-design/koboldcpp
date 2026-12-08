@@ -189,6 +189,48 @@ integrity check passes. Repo is shallow at `91c5c0e` (fetch-by-SHA beyond it imp
   per candidate (chunking proof) → **33 offline tests, all green**. Docs: README scale
   paragraph + `--rerank 240` in quickstart, NHDW_HANDOFF contract row, WORKLIST P2 done.
 
+### Step 16 — Dec 7, feasibility MVP: full catalog + filters + embedding recall + image query
+- Context: assessment-first gate on the user's real goal (local librarian over an already
+  curated Mihon-style catalog — retrieval-augmented, never name-from-memory). Assessment
+  delivered in chat (T4 budget: 8B Q5_K_M default with Q6_K optional, 16k ctx kept — context
+  is per-request memory, not library capacity; recall may be approximate because rerank +
+  vision + the human clean up the order). User said **"build the MVP"**.
+- nh-dw-2.0 landed the catalog side first: **their PR #60** (`arena/0c808536-nh-dw-2-0`,
+  `fullCatalogExport.ts`) emits `<root>/library/<site>.full.jsonl` — `_meta
+  {schema:1,kind:"full",site,count}` + one JSON object per gallery with authors/genres/
+  status/source_url/thumb_path, stage-then-promote, additive to the positional rows.
+  Parsed against that canonical file, not the handoff prose (handoff example showed
+  namespaced tags; the code emits plain names — parser accepts both shapes).
+- **librarian.py MVP** (13 new tests → **46 offline tests, all green** with Pillow):
+  - `detect_nhdw` prefers `<site>.full.jsonl` per site (`*.full.jsonl` never counts as a
+    row catalog, mirroring `isFullCatalogFileName`); `cmd_index` re-globs the positional
+    rows (index reads ROW format only — the companion is derived from rows, never reversed).
+  - `parse_full_catalog` (strict `schema:1,kind:"full"` header, count-mismatch warning),
+    rich candidates: explicit `authors[]` win with `artist:`/`group:` tag fallback,
+    `genres[]`, `status`, `thumb_path` first + URL-hash/pack cover fallback, catalog blurb
+    joined with the VLM description. Base rows now derive authors/genres from tag `ns`.
+  - Offline rich filters on `find`: `--author` / `--genre` (both fall back to tags on older
+    catalogs) / `--status` (ignored with a warning when no status data exists).
+  - `embed` subcommand → `<root>/library/<site>.vecs.jsonl`: `entry_blob()` (title+authors+
+    genres+tags+description+color_layout+attributes+status), batched `/v1/embeddings`
+    (`--batch`, default 16), L2-normalized + rounded, `_meta {schema:1,kind:"vecs",dim,blob}`,
+    stage-then-promote, resume skips cached keys, `--force` full refresh, blob-version
+    mismatch warning.
+  - Stage 1.2 `find --recall N`: one query embed → cosine top-K over the *filtered* catalog
+    → existing rerank/vision funnel; recall order is never re-sorted; uncovered/new
+    candidates reported. `--image` = VLM describe (new `describe_image()` helper, shared
+    with `describe`) → embed caption → same funnel, implies `--recall 60`; caption becomes
+    the memory used by rerank + vision prompts and `find_results.json`.
+  - Guards: `--recall`/`--image` + `--text-only` die (offline), missing cache dies with
+    "run embed first", dim mismatch dies advising `embed --force`, missing query file dies.
+  - `cmd_tags` counts full-catalog entries (names per entry) when the companion is present.
+- Tests: MockKobold gained `/v1/embeddings` (deterministic bag-of-words `fake_embed`, dim
+  64) + a unified `log` for cross-endpoint ordering. New: full-catalog preference/parsing/
+  ns-derivation/thumb fallback (5), filters offline + status-no-data (2), embed write/resume/
+  batching + recall ordering + missing-cache/text-only deaths + image funnel (6).
+- Docs: README contract rows (`.full.jsonl`, `.vecs.jsonl`) + hybrid quickstart + 46-test
+  list + roadmap, WORKLIST MVP block, NHDW_HANDOFF recall row + count, HANDOFF state rows.
+
 ### Mock-server recipe → superseded
 The ad-hoc mock recipe below is superseded by the committed suite — run
 `python3 library-app/tests/test_librarian.py` (mock server + fixtures included).

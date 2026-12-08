@@ -9,8 +9,11 @@ color-layout helper are exercised against on-disk fixtures in temp dirs.
 
 Run:  python3 library-app/tests/test_librarian.py
 """
+import contextlib
 import hashlib
+import io
 import json
+import math
 import os
 import sys
 import tempfile
@@ -37,12 +40,27 @@ except Exception:  # pragma: no cover
 # mock KoboldCpp
 # --------------------------------------------------------------------------- #
 
+EMBED_DIM = 64
+
+
+def fake_embed(text):
+    """Deterministic bag-of-words vectors: shared words -> higher cosine."""
+    v = [0.0] * EMBED_DIM
+    for w in str(text).lower().split():
+        h = int(hashlib.md5(w.encode("utf-8")).hexdigest(), 16)
+        v[h % EMBED_DIM] += 1.0
+        v[(h // EMBED_DIM) % EMBED_DIM] += 0.5
+    return v
+
+
 class MockKobold(BaseHTTPRequestHandler):
     version_payload = {"version": "test-1", "llm": True, "vision": True,
                        "embeddings": False, "jinja": True, "protected": False}
     chat_content = "{}"
     stream_sse = True
-    requests = []  # [{"payload", "headers"}] for every chat POST
+    requests = []        # [{"payload", "headers"}] for every chat POST
+    embed_requests = []  # [{"payload", "headers"}] for every /v1/embeddings POST
+    log = []             # [{"kind": "chat"|"embed", "payload"}] in arrival order
 
     def log_message(self, *args):  # keep test output clean
         pass
@@ -59,12 +77,29 @@ class MockKobold(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        payload = json.loads(self.rfile.read(n))
+        if self.path == "/v1/embeddings":
+            type(self).embed_requests.append({"payload": payload, "headers": dict(self.headers)})
+            type(self).log.append({"kind": "embed", "payload": payload})
+            inputs = payload.get("input")
+            if isinstance(inputs, str):
+                inputs = [inputs]
+            data = [{"object": "embedding", "index": i, "embedding": fake_embed(t)}
+                    for i, t in enumerate(inputs)]
+            body = json.dumps({"object": "list", "data": data,
+                               "model": "koboldcpp"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path != "/v1/chat/completions":
             self.send_error(404)
             return
-        n = int(self.headers.get("Content-Length", 0))
-        payload = json.loads(self.rfile.read(n))
         type(self).requests.append({"payload": payload, "headers": dict(self.headers)})
+        type(self).log.append({"kind": "chat", "payload": payload})
         content = type(self).chat_content
         if isinstance(content, list):  # scripted responses, consumed in order
             content = content.pop(0) if len(content) > 1 else content[0]
@@ -148,6 +183,59 @@ def make_nhdw_root(base, items):
     return root, thumbs
 
 
+def full_entry(gid, title, authors=None, genres=None, tags=None,
+               status="unknown", description="", media_id=None, **extra):
+    """One <site>.full.jsonl entry (fullCatalogExport.ts contract)."""
+    e = {"key": f"nhentai:{gid}", "id": str(gid),
+         "media_id": str(media_id or (900000 + int(gid))), "title": title,
+         "authors": authors or [], "genres": genres or [],
+         "tags": tags or [], "description": description, "status": status,
+         "pages": 24, "uploaded": 1700000000, "thumb_ext": "jpg",
+         "source_url": f"https://nhentai.net/g/{gid}/"}
+    e.update(extra)
+    return e
+
+
+def make_nhdw_full_root(base, entries, keep_base=True):
+    """entries: full-catalog dicts -> (root, {gid: thumb_path}).
+
+    Writes <site>.full.jsonl (rich, preferred by detect_nhdw) plus the
+    positional <site>.jsonl rows when keep_base — the contract says the row
+    catalog always stays alongside the companion.
+    """
+    root = Path(base) / "data"
+    (root / "library").mkdir(parents=True, exist_ok=True)
+    (root / "thumbs").mkdir(parents=True, exist_ok=True)
+    thumbs, lines = {}, [json.dumps({"_meta": {"schema": 1, "kind": "full",
+                                               "site": "nhentai",
+                                               "count": len(entries)}})]
+    for ent in entries:
+        gid = str(ent["id"])
+        digest = hashlib.sha256(f"full-{gid}".encode()).hexdigest()
+        p = root / "thumbs" / digest
+        p.write_bytes(jpeg_bytes((210, 120, 40)))
+        ent = dict(ent)
+        if "thumb_path" not in ent:
+            ent["thumb_path"] = f"thumbs/{digest}"
+        lines.append(json.dumps(ent))
+        thumbs[gid] = p
+    (root / "library" / "nhentai.full.jsonl").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8")
+    if keep_base:
+        tags = {1: {"_t": 1, "id": 1, "n": "full color", "c": 3, "ns": "tag"},
+                2: {"_t": 1, "id": 2, "n": "school uniform", "c": 5, "ns": "tag"},
+                3: {"_t": 1, "id": 3, "n": "some artist", "c": 7, "ns": "artist"}}
+        blines = [json.dumps({"_meta": {"schema": 1, "site": "nhentai",
+                                        "count": len(entries), "tagCount": len(tags)}})]
+        blines += [json.dumps(t) for t in tags.values()]
+        for ent in entries:
+            blines.append(json.dumps([int(ent["id"]), int(ent.get("media_id") or 999),
+                                      ent["title"], 24, 1700000000, [1, 3], "jpg"]))
+        (root / "library" / "nhentai.jsonl").write_text(
+            "\n".join(blines) + "\n", encoding="utf-8")
+    return root, thumbs
+
+
 INDEX_MODEL_JSON = json.dumps({
     "description": "a girl with white hair in a sundress",
     "color_layout": "full_color",
@@ -182,6 +270,8 @@ class LibrarianTest(unittest.TestCase):
         MockKobold.chat_content = "{}"
         MockKobold.stream_sse = True
         MockKobold.requests = []
+        MockKobold.embed_requests = []
+        MockKobold.log = []
         librarian.API_KEY = None
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -692,6 +782,254 @@ class TestFindEndToEnd(LibrarianTest):
                 self.run_main(["find", "--memory", "x",
                                "--library-dir", str(plain), "--url", self.base,
                                "--mode", "legacy"])
+
+
+class TestFullCatalog(unittest.TestCase):
+    """<site>.full.jsonl companion parsing + rich candidate fields (nh-dw PR #60)."""
+
+    def test_full_catalog_preferred_over_base(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, thumbs = make_nhdw_full_root(d, [
+                full_entry(1001, "Alpha", authors=["Foo Bar"], genres=["romance"],
+                           tags=["tag:romance", "artist:foo bar", "glasses"],
+                           status="ongoing"),
+                full_entry(1002, "Beta", authors=["Baz Qui"], genres=["horror"],
+                           tags=["dark"], status="completed"),
+            ])
+            libdir, cats = librarian.detect_nhdw(root)
+            self.assertEqual([p.name for p in cats], ["nhentai.full.jsonl"])
+            cands = librarian.candidates_from_nhdw(root, libdir, cats)
+            self.assertEqual(len(cands), 2)
+            a = next(c for c in cands if c["key"] == "nhentai:1001")
+            self.assertEqual(a["authors"], ["Foo Bar"])   # explicit authors win
+            self.assertEqual(a["genres"], ["romance"])
+            self.assertEqual(a["status"], "ongoing")
+            self.assertIn("romance", a["tags"])           # ns prefix stripped
+            self.assertIn("glasses", a["tags"])
+            self.assertNotIn("artist:foo bar", a["tags"])
+            self.assertEqual(a["image"], str(thumbs["1001"]))  # thumb_path wins
+
+    def test_authors_derived_from_namespaced_tags(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, _ = make_nhdw_full_root(d, [
+                full_entry(1003, "Gamma", authors=[],
+                           tags=["artist:shy circle", "tag:vanilla"]),
+            ])
+            libdir, cats = librarian.detect_nhdw(root)
+            cands = librarian.candidates_from_nhdw(root, libdir, cats)
+            self.assertEqual(cands[0]["authors"], ["shy circle"])
+            self.assertIn("shy circle", cands[0]["tags"])
+            self.assertIn("vanilla", cands[0]["tags"])
+
+    def test_thumb_path_falls_back_to_url_hash(self):
+        with tempfile.TemporaryDirectory() as d:
+            # entry without thumb_path: cover comes from thumbs/<sha256(url)> like base rows
+            root, _ = make_nhdw_full_root(d, [
+                full_entry(1004, "Delta", thumb_path=None),
+            ])
+            ent = full_entry(1004, "Delta", thumb_path=None)
+            url = f"https://t.nhentai.net/galleries/{ent['media_id']}/thumb.jpg"
+            digest = hashlib.sha256(url.encode()).hexdigest()
+            p = root / "thumbs" / digest
+            p.write_bytes(jpeg_bytes((10, 120, 200)))
+            libdir, cats = librarian.detect_nhdw(root)
+            cands = librarian.candidates_from_nhdw(root, libdir, cats)
+            self.assertEqual(cands[0]["image"], str(p))
+
+    def test_parse_full_catalog_rejects_bad_header(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data" / "library"
+            root.mkdir(parents=True)
+            bad = root / "nhentai.full.jsonl"
+            bad.write_text(json.dumps({"_meta": {"schema": 1, "kind": "rows",
+                                                 "site": "nhentai"}}) + "\n"
+                           + json.dumps(full_entry(1, "x")) + "\n", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                librarian.parse_full_catalog(bad)
+
+    def test_base_rows_derive_authors_genres_from_ns(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data"
+            lib = root / "library"
+            lib.mkdir(parents=True)
+            tags = {1: {"_t": 1, "id": 1, "n": "full color", "c": 3, "ns": "tag"},
+                    2: {"_t": 1, "id": 2, "n": "some artist", "c": 7, "ns": "artist"}}
+            lines = [json.dumps({"_meta": {"schema": 1, "site": "nhentai",
+                                           "count": 1, "tagCount": 2}})]
+            lines += [json.dumps(t) for t in tags.values()]
+            lines.append(json.dumps([1001, 999, "One", 24, 1700000000,
+                                     [1, 2], "jpg"]))
+            (lib / "nhentai.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            libdir, cats = librarian.detect_nhdw(root)
+            self.assertEqual([p.name for p in cats], ["nhentai.jsonl"])
+            cands = librarian.candidates_from_nhdw(root, libdir, cats)
+            self.assertEqual(cands[0]["authors"], ["some artist"])
+            self.assertEqual(cands[0]["genres"], ["full color"])
+            self.assertEqual(cands[0]["status"], "")
+            self.assertIn("some artist", cands[0]["tags"])
+
+
+class TestRichFilters(LibrarianTest):
+    """--author/--genre/--status: offline filters over the rich catalog."""
+
+    def _full_root(self, d):
+        root, _ = make_nhdw_full_root(d, [
+            full_entry(1001, "Sunset Romance", authors=["Foo Bar"], genres=["romance"],
+                       tags=["tag:romance"], status="ongoing"),
+            full_entry(1002, "Iron Horror", authors=["Baz Qui"], genres=["horror"],
+                       tags=["tag:horror"], status="completed"),
+        ])
+        return root
+
+    def test_author_genre_status_filters(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = self._full_root(d)
+            self.run_main(["find", "--memory", "x", "--library-dir", str(root),
+                           "--text-only", "--author", "foo", "--genre", "romance",
+                           "--status", "ongoing"])
+            out = json.loads(Path("find_results.json").read_text())
+            self.assertEqual([r["key"] for r in out["results"]], ["nhentai:1001"])
+            self.assertEqual(out["filters"],
+                             {"author": "foo", "genre": "romance", "status": "ongoing"})
+            self.assertEqual(out["recall"], 0)
+
+    def test_status_filter_ignored_without_data(self):
+        # positional-only catalog: no status anywhere -> filter must not nuke results
+        with tempfile.TemporaryDirectory() as d:
+            root, _ = make_nhdw_root(d, [(1001, 999, "One", [1]),
+                                         (1002, 998, "Two", [])])
+            self.run_main(["find", "--memory", "x", "--library-dir", str(root),
+                           "--text-only", "--status", "ongoing"])
+            out = json.loads(Path("find_results.json").read_text())
+            self.assertEqual(len(out["results"]), 2)
+
+
+class TestEmbedRecall(LibrarianTest):
+    """embed -> .vecs.jsonl -> find --recall / --image funnel."""
+
+    def _root(self, d):
+        root, thumbs = make_nhdw_full_root(d, [
+            full_entry(1001, "Mono Two", authors=["gray"], genres=["drama"],
+                       tags=["school uniform"], status="unknown"),
+            full_entry(1002, "Blonde Sundress", authors=["sunny"], genres=["romance"],
+                       tags=["full color"], status="ongoing",
+                       description="a blonde girl in a sundress outdoors"),
+        ])
+        return root, thumbs
+
+    def _embed(self, root):
+        self.run_main(["embed", "--library-dir", str(root), "--url", self.base])
+        vp = root / "library" / "nhentai.vecs.jsonl"
+        self.assertTrue(vp.is_file())
+        MockKobold.log = []          # cache build traffic is setup, not the assertion
+        MockKobold.embed_requests = []
+        return vp
+
+    def test_embed_writes_cache_and_resume(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, _ = self._root(d)
+            vp = self._embed(root)
+            # first run embedded both entries in ONE batched call
+            # (embed_requests was reset by _embed — rebuild expectation below)
+            lines = [json.loads(l) for l in vp.read_text().splitlines() if l.strip()]
+            self.assertEqual(lines[0]["_meta"]["kind"], "vecs")
+            self.assertEqual(lines[0]["_meta"]["dim"], EMBED_DIM)
+            entries = {l["key"]: l["vec"] for l in lines[1:]}
+            self.assertEqual(set(entries), {"nhentai:1001", "nhentai:1002"})
+            norm = math.sqrt(sum(x * x for x in entries["nhentai:1001"]))
+            self.assertAlmostEqual(norm, 1.0, places=3)
+            # resume: both cached -> zero new embed calls
+            self.run_main(["embed", "--library-dir", str(root), "--url", self.base])
+            self.assertEqual(MockKobold.embed_requests, [])
+            # drop one line -> exactly that entry re-embedded, others kept
+            keep = [json.dumps(lines[0])] + [l for l in vp.read_text().splitlines()
+                                             if l.strip() and "1001" not in l]
+            vp.write_text("\n".join(keep) + "\n", encoding="utf-8")
+            self.run_main(["embed", "--library-dir", str(root), "--url", self.base])
+            self.assertEqual(len(MockKobold.embed_requests), 1)
+            inputs = MockKobold.embed_requests[0]["payload"]["input"]
+            self.assertEqual(len(inputs), 1)
+            self.assertIn("Mono Two", inputs[0])
+            lines = [json.loads(l) for l in vp.read_text().splitlines() if l.strip()]
+            self.assertEqual(len(lines), 3)  # meta + both entries restored
+
+    def test_embed_batches_inputs(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, _ = self._root(d)
+            self.run_main(["embed", "--library-dir", str(root), "--url", self.base,
+                           "--batch", "1"])
+            self.assertEqual(len(MockKobold.embed_requests), 2)  # 2 texts / batch 1
+            self.assertEqual(len(MockKobold.embed_requests[0]["payload"]["input"]), 1)
+
+    def test_recall_orders_candidates_before_vision(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, _ = self._root(d)
+            vp = self._embed(root)
+            self.assertTrue(vp.is_file())
+            MockKobold.chat_content = json.dumps(
+                {"match_score": 8, "matched_attributes": [], "missing": [],
+                 "verdict": "blonde confirmed"})
+            # catalog order has Mono Two first; recall must promote Blonde Sundress
+            self.run_main(["find", "--memory", "blonde sundress",
+                           "--library-dir", str(root), "--url", self.base,
+                           "--recall", "2", "--scan", "1"])
+            kinds = [e["kind"] for e in MockKobold.log]
+            self.assertEqual(kinds, ["embed", "chat"])  # query embed BEFORE vision
+            self.assertIn("blonde sundress",
+                          MockKobold.log[0]["payload"]["input"][0])
+            vision = MockKobold.log[1]["payload"]["messages"][-1]["content"]
+            self.assertEqual(sum(1 for p in vision if p["type"] == "image_url"), 1)
+            out = json.loads(Path("find_results.json").read_text())
+            self.assertEqual(out["recall"], 2)
+            self.assertEqual([r["key"] for r in out["results"]], ["nhentai:1002"])
+
+    def test_recall_without_cache_dies(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, _ = self._root(d)
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                with self.assertRaises(SystemExit):
+                    self.run_main(["find", "--memory", "blonde",
+                                   "--library-dir", str(root), "--url", self.base,
+                                   "--recall", "5"])
+            self.assertIn("embed", buf.getvalue())
+
+    def test_text_only_with_recall_dies(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, _ = self._root(d)
+            with self.assertRaises(SystemExit):
+                self.run_main(["find", "--memory", "blonde",
+                               "--library-dir", str(root), "--text-only",
+                               "--recall", "5"])
+
+    def test_image_query_describes_embeds_then_scans(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, _ = self._root(d)
+            self._embed(root)
+            MockKobold.chat_content = [
+                "a blonde girl in a sundress standing outdoors",
+                json.dumps({"match_score": 9, "matched_attributes": [], "missing": [],
+                            "verdict": "yes"}),
+            ]
+            qimg = Path(d) / "query.jpg"
+            qimg.write_bytes(jpeg_bytes((250, 200, 120)))
+            self.run_main(["find", "--memory", "", "--image", str(qimg),
+                           "--library-dir", str(root), "--url", self.base,
+                           "--scan", "1"])
+            kinds = [e["kind"] for e in MockKobold.log]
+            self.assertEqual(kinds, ["chat", "embed", "chat"])
+            describe = MockKobold.log[0]["payload"]["messages"][-1]["content"]
+            self.assertTrue(any(p.get("type") == "image_url" for p in describe))
+            self.assertIn("search query",
+                          next(p["text"] for p in describe if p["type"] == "text"))
+            caption = MockKobold.log[1]["payload"]["input"][0]
+            self.assertIn("blonde", caption)
+            vision = MockKobold.log[2]["payload"]["messages"][-1]["content"]
+            self.assertEqual(sum(1 for p in vision if p["type"] == "image_url"), 1)
+            out = json.loads(Path("find_results.json").read_text())
+            self.assertEqual(out["recall"], 60)  # --image implies DEFAULT_RECALL
+            self.assertTrue(out["memory"].startswith("a blonde girl"))
+            self.assertEqual([r["key"] for r in out["results"]], ["nhentai:1002"])
 
 
 if __name__ == "__main__":

@@ -27,9 +27,11 @@ Given the nh-dw-2.0 **data root** (the folder containing `library/`, `thumbs/`, 
 | Path | Format | Written by |
 |---|---|---|
 | `<root>/library/<site>.jsonl` | `INDEX_SCHEMA=1` catalog: first line `_meta` header, then `{"_t":1,...}` tag rows, then positional gallery rows `[id, media_id, title, pages, uploaded_unix, tag_ids[], thumb_ext?]` | nh-dw-2.0 |
-| `<root>/thumbs/<sha256-hex>` | cached cover image; key = sha256 of the cover URL (`https://t.nhentai.net/galleries/<media_id>/thumb.<ext>`) | nh-dw-2.0 |
+| `<root>/library/<site>.full.jsonl` | **rich companion** (nh-dw-2.0 PR #60): line 1 `_meta {schema:1, kind:"full", site, count}`, then one JSON object per gallery — `key`/`id`/`media_id`/`title`/`authors[]`/`genres[]`/`tags[]`/`description`/`status`(`ongoing|completed|unknown`)/`pages`/`uploaded`/`thumb_ext`/`source_url`/`thumb_path?`. Additive: the positional rows stay authoritative for `index`; `find`/`embed` prefer this file when present | nh-dw-2.0 (`fullCatalogExport.ts`) |
+| `<root>/thumbs/<sha256-hex>` | cached cover image; key = sha256 of the cover URL (`https://t.nhentai.net/galleries/<media_id>/thumb.<ext>`); `thumb_path` in the full catalog points here | nh-dw-2.0 |
 | `<root>/samples/<site>/[shard/]<id>__<range>.pack` | optional sample pages; ranges `1-5` / `6-10` / `1-10`; 128-byte JSON offset header + concatenated image blobs (Phase 8 writer still pending in nh-dw-2.0 — this reader accepts both `pages[]` and parallel-array headers) | nh-dw-2.0 |
 | `<root>/library/visual-tags/<site>.jsonl` | **additive visual sidecar**, keyed `"<site>:<id>"` | **librarian.py** |
+| `<root>/library/<site>.vecs.jsonl` | **derived text vectors** for `find --recall`: `_meta {schema:1, kind:"vecs", dim, blob:"v1"}` then `{"key","vec"}` per entry (L2-normalized, rounded). Deletable cache — rebuild with `embed`, refresh all with `embed --force` | **librarian.py `embed`** |
 
 Sidecar record — contract fields first, additive metadata after:
 
@@ -109,6 +111,26 @@ interrupted index can never corrupt the promoted file.
    windows. Stage 2 sends only the survivors to the vision model in batches of `--batch`
    (default 4) and ranks them — results land in `find_results.json`.
 
+6. **Optional — rich filters, vector recall, image query** (hybrid search):
+
+   ```bash
+   python3 librarian.py embed                       # build library/<site>.vecs.jsonl (resumable)
+   python3 librarian.py find \
+     --author "shiwasu" --genre romance --status ongoing \
+     --memory "vampire girl in a gothic castle, red palette" \
+     --recall 60 --rerank 240 --scan 100
+   python3 librarian.py find --memory "" --image cover.jpg --scan 40
+   ```
+
+   `--author`/`--genre`/`--status` are exact offline filters (zero tokens; author/genre fall
+   back to the plain tag list when no `.full.jsonl` exists, `--status` warns and is ignored
+   when the catalog carries no status). `--recall N` ranks the *filtered* catalog by
+   `/v1/embeddings` cosine similarity over each entry's title+authors+genres+tags+
+   description+visual-profile blob and keeps the top N for the rerank/vision stages — recall
+   is allowed to be approximate; rerank and the vision scan clean up the order. `--image`
+   describes your picture with the VLM once, embeds that caption, and runs the same funnel
+   (implies `--recall 60`). Library size changes call counts, never per-request context.
+
 ## Library layouts
 
 **nhdw (primary)** — auto-detected when `<library_dir>/library/*.jsonl` starts with an
@@ -153,12 +175,16 @@ KV cache scales with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs 
 python3 library-app/tests/test_librarian.py
 ```
 
-33 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
-`/api/extra/version` + SSE `/v1/chat/completions`, plus fixtures for INDEX_SCHEMA=1 catalogs,
-128-byte `.pack` headers, thumb sha256 lookup, sidecar stage-then-promote / crash resume, the
-RGB color-layout helper, `--exclude-tags`, batching, endpoint/auth resolution, the ≤448 px
-resize guarantee (oversize pack pages must arrive bounded), and the
-`--rerank` stage (text-only selection + bounded window chunking).
+46 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
+`/api/extra/version` + SSE `/v1/chat/completions` + `/v1/embeddings` (deterministic
+bag-of-words vectors), plus fixtures for INDEX_SCHEMA=1 catalogs, the `.full.jsonl`
+companion, 128-byte `.pack` headers, thumb sha256 lookup, sidecar stage-then-promote /
+crash resume, the RGB color-layout helper, `--exclude-tags`, batching, endpoint/auth
+resolution, the ≤448 px resize guarantee (oversize pack pages must arrive bounded), the
+`--rerank` stage (text-only selection + bounded window chunking), rich-field
+`--author/--genre/--status` filters, the `embed` cache (write/resume/batching/L2 norms),
+vector-recall ordering (embed-before-vision, catalog order never wins over cosine), and the
+`--image` describe→embed→scan funnel. 7 of them need Pillow and skip cleanly without it.
 
 ## Roadmap
 
@@ -166,10 +192,14 @@ resize guarantee (oversize pack pages must arrive bounded), and the
       (readiness poller, capability JSON, `CoLoadEmbeddings`, `--jinja`, `ApiPassword`)
 - [x] CLI indexer + lost-title finder reading/writing nh-dw-2.0 schemas (`librarian.py`)
 - [x] Offline test suite (`tests/test_librarian.py`)
-- [ ] UI = **nh-dw-2.0's `library.html`** (other repo — nothing to build here)
-- [ ] Embeddings semantic search (`/v1/embeddings`): the Colab now co-loads
-      `snowflake-arctic-embed-s-Q4_0.gguf` via `CoLoadEmbeddings`; wire index-once /
-      search-by-meaning in librarian after a real run confirms it loads.
+- [x] UI = **nh-dw-2.0's `library.html`** (other repo — nothing to build here)
+- [x] Embeddings semantic search (`/v1/embeddings`): `embed` builds `<site>.vecs.jsonl`
+      (snowflake via `CoLoadEmbeddings`), `find --recall N` ranks by cosine, `--image`
+      runs describe→embed→recall. Real-Colab validation still rides on the interop run.
+- [x] Feasibility MVP: `.full.jsonl` rich catalog (nh-dw PR #60) + `--author/--genre/
+      --status` + hybrid funnel (offline filters → recall → rerank → vision), 46 tests.
+- [ ] Phase 2 (post-MVP, assessment §9): Qwen3-VL-Embedding-2B int8 as a separate process
+      — validate recall on ~200 labelled pairs before swapping the snowflake text tower.
 - [ ] First real-Colab interop run: index a real nh-dw-2.0 data root, confirm `library.html`
       accepts the visual-tags sidecar, validate `.pack` reading once nh-dw-2.0 Phase 8 lands.
 

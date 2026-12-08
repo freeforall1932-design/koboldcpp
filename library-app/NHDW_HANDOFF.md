@@ -43,11 +43,13 @@ of tokens, ×5 pages = dead context + KV OOM risk. The backend therefore enforce
 | No cross-request growth | index = one gallery per call · find = stateless batches · chat REPL keeps system + **last 10 turns** | `cmd_chat` trim |
 | find fan-out bound | stage-1 tag filter → `--scan` (60) → `--batch` (4) → **≤15 calls/run** | `cmd_find` |
 | Metadata rerank windows | `--rerank N` scores titles+tags in text-only windows of **≤200 items ≈ ≤14k tokens** per call | `_llm_rerank` / `RERANK_CHUNK` |
+| Vector recall | `--recall N` / `--image` add **one** text `/v1/embeddings` call per query; cosine ranking is local over the cached `<site>.vecs.jsonl` — **zero context cost**, library size only changes embed-time call count | `embed` / `cmd_find` stage 1.2 |
 
 **Library size never enters one context:** 10k titles+tags ≈ 500k tokens ≈ 15× a 32k window
 (50k ≈ 78×) — no ctx setting makes whole-library in-context reasoning possible, and the
 pipeline never attempts it. N scales the *number* of bounded calls: offline filter (0 tokens,
-all N) → rerank windows (≤200 each) → vision (≤4 imgs each).
+all N) → optional vector recall (one embeddings call; ranking local) → rerank windows
+(≤200 each) → vision (≤4 imgs each).
 
 **KV/VRAM vs context size** (Qwen3-8B-class GQA, fp16 KV — estimates):
 
@@ -77,11 +79,13 @@ loops or long `chat` sessions. The preset ships 32768 because Task mode needs it
 ## 4. Verification
 
 ```bash
-python3 library-app/tests/test_librarian.py   # 33 offline tests, incl. the ≤448 guarantee
+python3 library-app/tests/test_librarian.py   # 46 offline tests, incl. the ≤448 guarantee
 ```
 
 `test_index_resizes_pack_pages_to_448` builds 1000×1400 pack pages and asserts every image
 data-URL in the outbound request decodes to ≤448 px — that is the contract above, executable.
+The suite also covers the `.full.jsonl` companion (nh-dw PR #60), `--author/--genre/--status`,
+the `embed` cache, `--recall` ordering (embed-before-vision), and the `--image` funnel.
 
 **Open item:** default `CustomCtxSize` 16384-vs-32768 is a per-run choice for whoever presses
 play; nothing in the extension needs to change either way (requests are size-bounded, not

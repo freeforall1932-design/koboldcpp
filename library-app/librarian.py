@@ -8,15 +8,22 @@ resizing for batched find scans and the fast RGB color-layout pre-check).
 
 Two library layouts:
   nhdw    <root>/library/<site>.jsonl  (INDEX_SCHEMA = 1 positional catalog rows)
+          <root>/library/<site>.full.jsonl  optional rich companion (nh-dw-2.0
+             fullCatalogExport.ts: authors/genres/status/source_url/thumb_path;
+             additive — the positional rows stay authoritative for indexing)
           <root>/thumbs/<sha256-of-cover-url>          cached cover images
           <root>/samples/<site>/[shard/]<id>__<range>.pack   optional sample pages
           -> writes additive sidecars to <root>/library/visual-tags/<site>.jsonl
              (stage-then-promote *.tmp -> *.jsonl, keyed "<site>:<id>")
+          -> `embed` writes derived text vectors to <root>/library/<site>.vecs.jsonl
+             (deletable cache; rebuild any time with `embed --force`)
   legacy  folder of images / per-item folders with sidecars -> index.json (fallback)
 
 Commands:
   index     describe every thumbnail with the vision model -> sidecar (nhdw) or index.json (legacy)
-  find      lost-title search: tag filter -> batched vision scan of remaining thumbnails
+  find      lost-title search: tag/author/genre/status filter -> optional vector recall
+            (--recall / --image) -> bounded LLM rerank -> batched vision scan
+  embed     build/refresh the .vecs.jsonl cache that find --recall ranks over
   describe  describe a single image
   tags      list all tags in the catalog/sidecar or index (offline)
   chat      tiny chat REPL against the endpoint
@@ -33,6 +40,7 @@ import glob as globmod
 import hashlib
 import io
 import json
+import math
 import mimetypes
 import os
 import sys
@@ -52,6 +60,18 @@ RETRY_BASE_SLEEP = 3.0
 # Metadata-rerank window size (tests set this to 1). 200 candidates ≈ 10-12k tokens
 # of titles+tags + prompt + output ≈ stays inside a 16k context, never touches 32k.
 RERANK_CHUNK = 200
+
+# <site>.full.jsonl rich companion (nh-dw-2.0 fullCatalogExport.ts, PR #60).
+FULL_SUFFIX = ".full.jsonl"
+TAG_NS = {"tag", "artist", "group", "character", "parody", "language"}
+AUTHOR_NS = {"artist", "group"}
+GENRE_NS = "tag"
+
+# Vector recall (stage 1.2): /v1/embeddings cache + cosine top-K. Tests shrink EMBED_BATCH.
+DEFAULT_RECALL = 60
+EMBED_BATCH = 16
+VECS_SCHEMA = 1
+BLOB_VERSION = "v1"
 
 # Set by resolve_endpoint(); attached to every request when present.
 API_KEY = None
@@ -135,6 +155,12 @@ RERANK_PROMPT = (
     "JSON as an array with at most {k} objects, best first:\n"
     '[{{"key": "<candidate key>", "match_score": 0-10, "verdict": "one short line"}}, ...]\n'
     "Only include candidates that plausibly match; return [] if none do."
+)
+
+QUERY_IMAGE_PROMPT = (
+    "Describe this image as a semantic search query for my manga library: 2-4 sentences "
+    "of visual attributes only (hair, apparent age, clothing, pose, setting, palette, "
+    "art style, mood, notable features). Plain text, no OCR, no commentary."
 )
 
 CHAT_INSTRUCTIONS = (
@@ -334,6 +360,148 @@ def extract_json(text):
 
 
 # --------------------------------------------------------------------------- #
+# vector recall: /v1/embeddings cache (.vecs.jsonl) + cosine top-K
+# --------------------------------------------------------------------------- #
+
+def embed_texts(base, texts, batch=EMBED_BATCH, retries=2):
+    """POST /v1/embeddings -> list of raw vectors, one per text, index-ordered.
+
+    Batched (EMBED_BATCH texts per call by default) so a 10k-entry embed is
+    hundreds of cheap calls, not one giant payload. The endpoint must have the
+    embeddings model co-loaded (Colab: CoLoadEmbeddings=True).
+    """
+    out = []
+    url = base + "/v1/embeddings"
+    for start in range(0, len(texts), batch):
+        chunk = texts[start:start + batch]
+        payload = {"model": "koboldcpp", "input": chunk}
+        last = None
+        for attempt in range(retries + 1):
+            try:
+                req = urllib.request.Request(
+                    url, data=json.dumps(payload).encode("utf-8"),
+                    headers=request_headers(url))
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    body = json.loads(resp.read().decode("utf-8", "replace"))
+                data = body.get("data")
+                if not isinstance(data, list):
+                    raise ValueError("response has no data[] list")
+                data = sorted(data, key=lambda d: d.get("index", 0) or 0)
+                vecs = [d.get("embedding") for d in data]
+                if len(vecs) != len(chunk) or any(
+                        not isinstance(v, list) or not v for v in vecs):
+                    raise ValueError(f"got {len(vecs)} vectors for {len(chunk)} inputs")
+                out.extend(vecs)
+                break
+            except urllib.error.HTTPError as e:
+                body = e.read().decode("utf-8", "replace")[:300]
+                if e.code in (401, 403):
+                    die(f"API error {e.code}: {body}\n"
+                        "The endpoint requires Authorization: Bearer <api_key> — pass "
+                        "--api-key, set $KCPP_API_KEY, or use koboldcpp_endpoint.json.")
+                if e.code == 404:
+                    die("/v1/embeddings not found (404) — this endpoint has no embeddings "
+                        "route. Enable CoLoadEmbeddings / --embeddingsmodel in the Colab.")
+                last = f"HTTP {e.code}: {body}"
+            except Exception as e:
+                last = str(e)
+            if attempt < retries:
+                time.sleep(RETRY_BASE_SLEEP * (attempt + 1))
+        else:
+            die(f"embeddings call failed after retries: {last}")
+        if len(texts) > batch:
+            print(f"  embedded {min(start + batch, len(texts))}/{len(texts)}")
+    return out
+
+
+def _l2_normalize(vec):
+    s = math.sqrt(sum(float(x) * float(x) for x in vec))
+    if s <= 0:
+        return [float(x) for x in vec]
+    return [float(x) / s for x in vec]
+
+
+def _dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def load_vecs(path):
+    """-> ({key: vector}, meta) — ({}, None) when the cache file is absent."""
+    path = Path(path)
+    if not path.is_file():
+        return {}, None
+    vecs, meta = {}, None
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            v = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(v, dict):
+            continue
+        if isinstance(v.get("_meta"), dict):
+            meta = v["_meta"]
+            continue
+        k, vec = v.get("key"), v.get("vec")
+        if isinstance(k, str) and isinstance(vec, list) and vec:
+            vecs[k] = vec
+    return vecs, meta
+
+
+def save_vecs(path, meta, vecs):
+    """Stage-then-promote write: _meta line first, then entries sorted by key."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(str(path) + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"_meta": meta}, separators=(",", ":")) + "\n")
+        for k in sorted(vecs):
+            f.write(json.dumps({"key": k, "vec": vecs[k]}, separators=(",", ":")) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def entry_blob(cand):
+    """The text that gets embedded for one catalog entry (BLOB_VERSION governs
+    cache validity — bump it when the recipe changes and run `embed --force`)."""
+    parts = [cand.get("title") or ""]
+    if cand.get("authors"):
+        parts.append("by " + ", ".join(str(a) for a in cand["authors"]))
+    if cand.get("genres"):
+        parts.append(", ".join(str(g) for g in cand["genres"]))
+    tags = cand.get("tags") or []
+    if tags:
+        parts.append("tags: " + ", ".join(str(t) for t in tags[:30]))
+    if cand.get("description"):
+        parts.append(str(cand["description"]))
+    layout = cand.get("color_layout")
+    if layout and layout != "unknown":
+        parts.append(layout.replace("_", " "))
+    attrs = cand.get("attributes") or {}
+    attr_txt = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in attrs.items()
+                         if v and v != "unknown")
+    if attr_txt:
+        parts.append(attr_txt)
+    if cand.get("status"):
+        parts.append("status: " + str(cand["status"]))
+    return "\n".join(p for p in parts if p)
+
+
+def _join_desc(*parts):
+    """Non-empty, case-insensitively deduped join (catalog blurb + VLM description)."""
+    seen, out = set(), []
+    for p in parts:
+        p = str(p or "").strip()
+        if p and p.lower() not in seen:
+            seen.add(p.lower())
+            out.append(p)
+    return " ".join(out)
+
+
+# --------------------------------------------------------------------------- #
 # image encoding (+ optional Pillow resize / RGB pre-check)
 # --------------------------------------------------------------------------- #
 
@@ -497,8 +665,86 @@ def is_catalog_file(path):
     return False
 
 
+def is_full_catalog_file(path):
+    """True for a <site>.full.jsonl companion (first line _meta {schema:1, kind:"full"})."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                v = json.loads(line)
+                m = v.get("_meta") if isinstance(v, dict) else None
+                return (isinstance(m, dict) and m.get("schema") == INDEX_SCHEMA
+                        and m.get("kind") == "full")
+    except Exception:
+        return False
+    return False
+
+
+def parse_full_catalog(path):
+    """Parse a <site>.full.jsonl rich companion -> (meta, entries).
+
+    Written by nh-dw-2.0 (fullCatalogExport.ts): line 1 is the _meta header
+    ({schema:1, kind:"full", site, count}), then one JSON object per gallery
+    upsert-keyed on "key" ("<site>:<id>"). The writer stage-then-promotes, so
+    a count mismatch means a real contract break — warn and trust the entries.
+    """
+    path = Path(path)
+    meta, entries, bad = None, [], 0
+    with open(path, "r", encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                v = json.loads(line)
+            except json.JSONDecodeError:
+                bad += 1
+                continue
+            if meta is None:
+                if not (isinstance(v, dict) and isinstance(v.get("_meta"), dict)):
+                    die(f"{path.name}: first line must be the _meta header (line {lineno})")
+                m = v["_meta"]
+                if m.get("schema") != INDEX_SCHEMA or m.get("kind") != "full":
+                    die(f"{path.name}: expected _meta {{schema: 1, kind: \"full\"}} "
+                        f"(got schema={m.get('schema')!r} kind={m.get('kind')!r})")
+                meta = m
+                continue
+            if isinstance(v, dict) and isinstance(v.get("key"), str) and ":" in v["key"]:
+                entries.append(v)
+            else:
+                bad += 1
+    if meta is None:
+        die(f"{path.name}: missing _meta header")
+    if bad:
+        print(f"  ! {path.name}: skipped {bad} malformed line(s)")
+    if not meta.get("site"):
+        stem = path.stem
+        meta["site"] = stem[:-len(".full")] if stem.endswith(".full") else stem
+    declared = meta.get("count")
+    if isinstance(declared, int) and declared and declared != len(entries):
+        print(f"  ! {path.name}: _meta.count={declared} but {len(entries)} entries "
+              "— using file contents")
+    return meta, entries
+
+
+def _strip_tag_ns(t):
+    """'artist:foo' / 'tag:romance' -> bare name; plain names pass through."""
+    t = str(t)
+    ns, sep, rest = t.partition(":")
+    if sep and ns.lower() in TAG_NS and rest.strip():
+        return _norm_tag(rest)
+    return _norm_tag(t)
+
+
 def detect_nhdw(root):
-    """Return (libdir, [catalog paths]) when root is an nh-dw-2.0 data root, else (None, [])."""
+    """Return (libdir, [catalog paths]) when root is an nh-dw-2.0 data root, else (None, []).
+
+    Per site the rich <site>.full.jsonl companion wins over the positional
+    <site>.jsonl rows; *.full.jsonl never counts as a row catalog (mirrors
+    libraryStore.isFullCatalogFileName skipping on the TS side).
+    """
     root = Path(root)
     if (root / "library").is_dir():
         libdir = root / "library"
@@ -506,9 +752,16 @@ def detect_nhdw(root):
         libdir = root
     else:
         return None, []
-    catalogs = [p for p in sorted(libdir.glob("*.jsonl")) if is_catalog_file(p)]
-    if not catalogs:
+    base, full = {}, {}
+    for p in sorted(libdir.glob("*.jsonl")):
+        if p.name.lower().endswith(FULL_SUFFIX):
+            if is_full_catalog_file(p):
+                full[p.name[:-len(FULL_SUFFIX)]] = p
+        elif is_catalog_file(p):
+            base[p.stem] = p
+    if not base and not full:
         return None, []
+    catalogs = [full.get(s) or base.get(s) for s in sorted(set(base) | set(full))]
     return libdir, catalogs
 
 
@@ -875,7 +1128,13 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
     force = args.force
     total_new = skipped_no_image = failed = 0
     stop = False
-    for cpath in catalogs:
+    # Indexing consumes the positional ROW catalog only; the .full.jsonl
+    # companion is derived from these rows on the nh-dw side (never reversed).
+    row_catalogs = [p for p in sorted(Path(libdir).glob("*.jsonl"))
+                    if not p.name.lower().endswith(FULL_SUFFIX) and is_catalog_file(p)]
+    if not row_catalogs:
+        die(f"no positional <site>.jsonl catalog under {libdir}")
+    for cpath in row_catalogs:
         if stop:
             break
         meta, tags_db, rows = parse_catalog(cpath)
@@ -1023,8 +1282,80 @@ def _parse_tag_list(s):
 
 
 def candidates_from_nhdw(root, libdir, catalogs, site_filter=None):
+    """Build search candidates; per site a .full.jsonl companion (rich fields:
+    authors/genres/status/thumb_path) wins over the positional rows.
+
+    Both shapes end up with the same candidate dict — full entries add the
+    three rich keys, base rows derive authors/genres from the tag dictionary's
+    namespaces, and plain-tag lists stay compatible with --tags/--exclude-tags.
+    """
     cands = []
     for cpath in catalogs:
+        if cpath.name.lower().endswith(FULL_SUFFIX):
+            meta, entries = parse_full_catalog(cpath)
+            site = meta.get("site") or cpath.name[:-len(FULL_SUFFIX)]
+            if site_filter and site != site_filter:
+                continue
+            recs = load_sidecar(sidecar_path(libdir, site))
+            for ent in entries:
+                key = str(ent.get("key"))
+                gid = str(ent.get("id") or key.split(":", 1)[1])
+                tags, authors, genres = [], [], []
+                for t in ent.get("tags") or []:
+                    n = _strip_tag_ns(t)
+                    if n and n not in tags:
+                        tags.append(n)
+                # explicit authors[] win; namespaced tags are the fallback
+                # (older exports wrote "artist:..." only inside tags)
+                for who in ent.get("authors") or []:
+                    who = str(who).strip()
+                    if who and who not in authors:
+                        authors.append(who)
+                if not authors:
+                    for t in ent.get("tags") or []:
+                        ns, sep, rest = str(t).partition(":")
+                        if sep and ns.lower() in AUTHOR_NS and rest.strip():
+                            if rest.strip() not in authors:
+                                authors.append(rest.strip())
+                for g in ent.get("genres") or []:
+                    g = str(g).strip()
+                    if g and g not in genres:
+                        genres.append(g)
+                sidecar = recs.get(key) or {}
+                for t in sidecar.get("vtags") or []:
+                    n = _norm_tag(t)
+                    if n and n not in tags:
+                        tags.append(n)
+                # nh-dw computes thumb_path (thumbs/<sha256>) itself — prefer it,
+                # then fall back to the classic URL-hash / pack derivation.
+                image = None
+                tp = ent.get("thumb_path")
+                if tp:
+                    p = Path(root) / str(tp)
+                    if p.is_file():
+                        image = str(p)
+                if image is None:
+                    cover = resolve_cover(root, site, ent.get("media_id"),
+                                          ent.get("thumb_ext"), gid)
+                    if cover:
+                        image = cover[1] if cover[0] == "path" else ("bytes", cover[1], cover[2])
+                cands.append({
+                    "key": key,
+                    "title": str(ent.get("title") or gid),
+                    "authors": authors,
+                    "genres": genres,
+                    "status": str(ent.get("status") or ""),
+                    "tags": tags,
+                    "image": image,
+                    "site": site,
+                    "gid": gid,
+                    "description": _join_desc(ent.get("description"),
+                                              sidecar.get("description")),
+                    "attributes": sidecar.get("attributes", {}),
+                    "color_layout": sidecar.get("color_layout", "unknown"),
+                    "_root": root,
+                })
+            continue
         meta, tags_db, rows = parse_catalog(cpath)
         site = meta.get("site") or cpath.stem
         if site_filter and site != site_filter:
@@ -1034,8 +1365,20 @@ def candidates_from_nhdw(root, libdir, catalogs, site_filter=None):
             gid = str(row[ROW_ID])
             key = f"{site}:{gid}"
             tag_ids = row[ROW_TAG_IDS] if len(row) > ROW_TAG_IDS else []
-            tags = [_norm_tag(tags_db[i]["n"]) for i in tag_ids
-                    if isinstance(i, int) and i in tags_db and tags_db[i].get("n")]
+            tags, authors, genres = [], [], []
+            for i in tag_ids:
+                t = tags_db.get(i) if isinstance(i, int) else None
+                if not t or not t.get("n"):
+                    continue
+                n = _norm_tag(t["n"])
+                ns = str(t.get("ns") or GENRE_NS).lower()
+                if n and n not in tags:
+                    tags.append(n)
+                if ns in AUTHOR_NS:
+                    if n and n not in authors:
+                        authors.append(n)
+                elif ns == GENRE_NS and n and n not in genres:
+                    genres.append(n)
             sidecar = recs.get(key) or {}
             for t in sidecar.get("vtags") or []:
                 n = _norm_tag(t)
@@ -1050,6 +1393,9 @@ def candidates_from_nhdw(root, libdir, catalogs, site_filter=None):
             cands.append({
                 "key": key,
                 "title": str(row[ROW_TITLE]) if len(row) > ROW_TITLE else gid,
+                "authors": authors,
+                "genres": genres,
+                "status": "",
                 "tags": tags,
                 "image": image,
                 "site": site,
@@ -1072,6 +1418,9 @@ def candidates_from_legacy(index, root):
         cands.append({
             "key": rel,
             "title": r.get("title"),
+            "authors": [],
+            "genres": [],
+            "status": "",
             "tags": tags,
             "image": str(Path(root) / rel),
             "site": None,
@@ -1110,20 +1459,30 @@ def _rgb_exclusion_pass(cands, excluded):
     return kept
 
 
-def cmd_find(args, base):
-    cfg = load_config()
+def _load_candidates(args, cfg):
+    """Shared catalog load for find/embed -> (mode, root, cands, vecs_paths).
+
+    vecs_paths maps a candidate's site (None for legacy) to its .vecs.jsonl cache.
+    """
     mode, root, extra = resolve_layout(args, cfg, require=False)
-    index_path = args.index or cfg.get("index_path", "index.json")
+    index_path = getattr(args, "index", None) or cfg.get("index_path", "index.json")
     site_filter = getattr(args, "site", None)
     if mode == "nhdw":
         libdir, catalogs = extra
         cands = candidates_from_nhdw(root, libdir, catalogs, site_filter=site_filter)
-    else:
-        index = load_index(index_path)
-        if not index["items"]:
-            die(f"no indexed items in {index_path} — run `index` first")
-        legacy_root = Path(index.get("library_dir") or root or ".").expanduser().resolve()
-        cands = candidates_from_legacy(index, legacy_root)
+        sites = sorted({c.get("site") for c in cands if c.get("site")})
+        return mode, root, cands, {s: Path(libdir) / f"{s}.vecs.jsonl" for s in sites}
+    index = load_index(index_path)
+    if not index["items"]:
+        die(f"no indexed items in {index_path} — run `index` first")
+    legacy_root = Path(index.get("library_dir") or root or ".").expanduser().resolve()
+    cands = candidates_from_legacy(index, legacy_root)
+    return mode, root, cands, {None: Path(index_path).with_suffix(".vecs.jsonl")}
+
+
+def cmd_find(args, base):
+    cfg = load_config()
+    mode, root, cands, vecs_paths = _load_candidates(args, cfg)
 
     wanted = _parse_tag_list(args.tags)
     excluded = _parse_tag_list(getattr(args, "exclude_tags", None))
@@ -1146,6 +1505,92 @@ def cmd_find(args, base):
             cands = hits
             print(f"  text prefilter on cached descriptions -> {len(cands)} candidates")
 
+    # Rich-field filters — offline, zero tokens. authors/genres come from
+    # <site>.full.jsonl; both fall back to the plain tag list on older catalogs.
+    author = getattr(args, "author", None)
+    genre = getattr(args, "genre", None)
+    status = getattr(args, "status", None)
+    if author:
+        needle = _norm_tag(author)
+        before = len(cands)
+        cands = [c for c in cands if any(needle in _norm_tag(v) for v in
+                 (list(c.get("authors") or []) or list(c.get("tags") or [])))]
+        print(f"  author filter {author!r} -> {len(cands)} candidates "
+              f"(dropped {before - len(cands)})")
+    if genre:
+        needle = _norm_tag(genre)
+        before = len(cands)
+        cands = [c for c in cands if any(needle in _norm_tag(v) for v in
+                 (list(c.get("genres") or []) or list(c.get("tags") or [])))]
+        print(f"  genre filter {genre!r} -> {len(cands)} candidates "
+              f"(dropped {before - len(cands)})")
+    if status:
+        if any(str(c.get("status") or "").strip() for c in cands):
+            before = len(cands)
+            needle = status.strip().lower()
+            cands = [c for c in cands if needle in str(c.get("status") or "").lower()]
+            print(f"  status filter {status!r} -> {len(cands)} candidates "
+                  f"(dropped {before - len(cands)})")
+        else:
+            print("  status filter ignored: catalog carries no status data "
+                  "(needs <site>.full.jsonl)")
+
+    # Stage 1.1/1.2 — optional image query (VLM describe) + embedding recall.
+    recall_n = getattr(args, "recall", 0) or 0
+    image_q = getattr(args, "image", None)
+    if image_q:
+        if args.text_only:
+            die("--image query needs the endpoint (describe + embed); --text-only is offline")
+        if not Path(image_q).is_file():
+            die(f"query image not found: {image_q}")
+        print(f"stage 1.1: describing query image {image_q}")
+        caption = " ".join(describe_image(base, image_q, QUERY_IMAGE_PROMPT,
+                                          think=args.think).split())
+        print(f"  caption: {caption[:200]}")
+        memory_extra = (args.memory or "").strip()
+        args.memory = caption + (f" | {memory_extra}" if memory_extra else "")
+        if not recall_n:
+            recall_n = DEFAULT_RECALL
+    recalled = False
+    if recall_n:
+        if args.text_only:
+            die("--recall needs the endpoint (one /v1/embeddings call); --text-only is offline")
+        if not (args.memory or "").strip():
+            die("--recall needs a non-empty --memory (or --image)")
+        if not cands:
+            print("stage 1.2: vector recall skipped (no candidates after filters)")
+        else:
+            vecs, dim, no_file = {}, None, []
+            for site in sorted({c.get("site") for c in cands}):
+                sp = vecs_paths.get(site)
+                v, m = load_vecs(sp) if sp else ({}, None)
+                if not v:
+                    no_file.append(str(sp) if sp else "?")
+                    continue
+                if dim is None:
+                    dim = int((m or {}).get("dim") or len(next(iter(v.values()))))
+                vecs.update(v)
+            if not vecs:
+                die("no vector cache — run `librarian.py embed` first"
+                    + (f" (missing: {', '.join(sorted(set(no_file)))})" if no_file else ""))
+            by_key = {c["key"]: c for c in cands}
+            qvec = _l2_normalize(embed_texts(base, [args.memory])[0])
+            if len(qvec) != dim:
+                die(f"query vector dim {len(qvec)} != cached dim {dim} — embedding "
+                    "model changed? re-run `embed --force`")
+            ranked = sorted(((_dot(qvec, vecs[k]), k) for k in vecs if k in by_key),
+                            key=lambda t: -t[0])
+            if not ranked:
+                print("  ! vector cache shares no keys with the current candidates "
+                      "— run `embed`")
+            uncovered = len(by_key) - len(ranked)
+            cands = [by_key[k] for _, k in ranked[:recall_n]]
+            recalled = True
+            print(f"stage 1.2: vector recall top {len(cands)} of {len(ranked)} embedded "
+                  f"(dim {dim}, cosine"
+                  + (f", {uncovered} candidate(s) without vectors skipped"
+                     if uncovered else "") + ")")
+
     if args.text_only:
         cands.sort(key=lambda c: -len(set(wanted) & set(c["tags"])) if wanted else 0)
         cands = cands[:args.scan]
@@ -1159,7 +1604,9 @@ def cmd_find(args, base):
                             "match_score": score, "verdict": "text-only prefilter score",
                             "matched_attributes": [], "missing": []})
     else:
-        cands.sort(key=lambda c: -len(set(wanted) & set(c["tags"])) if wanted else 0)
+        if not recalled:
+            # vector recall already produced the ranking — don't clobber it
+            cands.sort(key=lambda c: -len(set(wanted) & set(c["tags"])) if wanted else 0)
         exclude_line = ""
         if excluded:
             exclude_line = ("Traits I do NOT want (hard exclusion — if an image shows any of these, "
@@ -1233,6 +1680,10 @@ def cmd_find(args, base):
     good = [r for r in results if r["match_score"] >= args.min_score]
     Path("find_results.json").write_text(json.dumps(
         {"memory": args.memory, "tags": wanted, "exclude_tags": excluded,
+         "filters": {"author": getattr(args, "author", None),
+                     "genre": getattr(args, "genre", None),
+                     "status": getattr(args, "status", None)},
+         "recall": recall_n if recalled else 0,
          "results": results}, indent=1, ensure_ascii=False))
     print(f"\ntop matches (score >= {args.min_score}), full list in find_results.json:")
     for r in good[:args.top]:
@@ -1316,6 +1767,52 @@ def _llm_rerank(base, cands, rerank_n, memory, exclude_line, k, cfg, think=False
     return ranked[:k]
 
 
+def cmd_embed(args, base):
+    """Build/refresh <site>.vecs.jsonl — L2-normalized entry_blob() vectors."""
+    cfg = load_config()
+    mode, root, cands, vecs_paths = _load_candidates(args, cfg)
+    force = getattr(args, "force", False)
+    batch = max(1, getattr(args, "batch", EMBED_BATCH))
+    if not cands:
+        print("no candidates to embed")
+        return
+    groups = {}
+    for c in cands:
+        sp = vecs_paths.get(c.get("site"))
+        if sp:
+            groups.setdefault(sp, []).append(c)
+    embedded = 0
+    for sp in sorted(groups, key=str):
+        group = groups[sp]
+        old, old_meta = load_vecs(sp)
+        keep = {} if force else dict(old)
+        if (old_meta and not force and keep
+                and old_meta.get("blob") not in (None, BLOB_VERSION)):
+            print(f"  ! {sp.name}: cache is blob v{old_meta.get('blob')} "
+                  f"(current {BLOB_VERSION}) — run embed --force to refresh")
+        missing = [c for c in group if c["key"] not in keep]
+        if not missing:
+            print(f"{sp.name}: {len(keep)} vectors up to date ({len(group)} entries)")
+            continue
+        print(f"{sp.name}: embedding {len(missing)}/{len(group)} entries "
+              f"({len(keep)} cached), batches of {batch}")
+        raw = embed_texts(base, [entry_blob(c) for c in missing], batch=batch)
+        dim = len(next(iter(keep.values()))) if keep else len(raw[0])
+        for c, vec in zip(missing, raw):
+            if len(vec) != dim:
+                die(f"vector dim {len(vec)} != {dim} for {c['key']} — mixed embedding "
+                    "models in one cache? re-run with --force")
+            keep[c["key"]] = [round(x, 5) for x in _l2_normalize(vec)]
+        meta = {"schema": VECS_SCHEMA, "kind": "vecs", "dim": dim,
+                "blob": BLOB_VERSION, "site": group[0].get("site") or "",
+                "count": len(keep), "updated": datetime.now(timezone.utc).isoformat()}
+        save_vecs(sp, meta, keep)
+        embedded += len(missing)
+        print(f"  wrote {len(keep)} vectors -> {sp}")
+    print(f"\nembedded {embedded} new vector(s). Use `find --recall N` "
+          "(re-run embed after re-index; --force refreshes every entry)")
+
+
 def cmd_tags(args, base=None):
     cfg = load_config()
     mode, root, extra = resolve_layout(args, cfg, require=False)
@@ -1324,6 +1821,23 @@ def cmd_tags(args, base=None):
         libdir, catalogs = extra
         n_rows = 0
         for cpath in catalogs:
+            if cpath.name.lower().endswith(FULL_SUFFIX):
+                meta, entries = parse_full_catalog(cpath)
+                site = meta.get("site") or cpath.stem
+                n_rows += len(entries)
+                for ent in entries:
+                    names = set()
+                    for t in (list(ent.get("tags") or []) + list(ent.get("authors") or [])
+                              + list(ent.get("genres") or [])):
+                        n = _strip_tag_ns(t)
+                        if n:
+                            names.add(n)
+                    for n in names:
+                        counter[n] += 1
+                for rec in load_sidecar(sidecar_path(libdir, site)).values():
+                    for v in rec.get("vtags") or []:
+                        counter[_norm_tag(v)] += 1
+                continue
             meta, tags_db, rows = parse_catalog(cpath)
             site = meta.get("site") or cpath.stem
             n_rows += len(rows)
@@ -1345,11 +1859,16 @@ def cmd_tags(args, base=None):
         print(f"  {c:>4}  {t}")
 
 
+def describe_image(base, image, question, think=False):
+    """One-off VLM caption for an image (also the find --image query path)."""
+    msg = vision_message(question, [image], think=think, resize=True)
+    return chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg], max_tokens=800)
+
+
 def cmd_describe(args, base):
-    msg = vision_message(args.question or "Describe this image in detail (visual attributes, no OCR).",
-                         [args.image], think=args.think, resize=True)
-    out = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg], max_tokens=800)
-    print(out)
+    print(describe_image(base, args.image,
+                         args.question or "Describe this image in detail (visual attributes, no OCR).",
+                         think=args.think))
 
 
 def cmd_chat(args, base):
@@ -1406,6 +1925,19 @@ def main():
     p.add_argument("--any", action="store_true", help="match ANY tag instead of ALL")
     p.add_argument("--query", help="optional text prefilter over cached descriptions")
     p.add_argument("--no-prefilter", action="store_true")
+    p.add_argument("--author", metavar="TEXT",
+                   help="case-insensitive author filter (.full.jsonl authors; falls back to tags)")
+    p.add_argument("--genre", metavar="TEXT",
+                   help="case-insensitive genre filter (.full.jsonl genres; falls back to tags)")
+    p.add_argument("--status", metavar="TEXT",
+                   help="work status filter: ongoing|completed|unknown (needs .full.jsonl)")
+    p.add_argument("--recall", type=int, default=0, metavar="N",
+                   help="stage 1.2: keep the top-N candidates by /v1/embeddings cosine "
+                        "similarity over the filtered catalog (run `embed` first; 0 = off, "
+                        "image queries default to 60)")
+    p.add_argument("--image", metavar="PATH",
+                   help="query by example image: VLM-describe it, embed the caption, then "
+                        "the same recall funnel (implies --recall 60)")
     p.add_argument("--scan", type=int, default=60, help="max candidates to vision-scan (default 60)")
     p.add_argument("--batch", type=int, default=4,
                    help="thumbnails per VLM scoring request (default 4, <=448px when Pillow installed)")
@@ -1419,6 +1951,17 @@ def main():
     p.add_argument("--top", type=int, default=10)
     p.add_argument("--index", help="legacy index file path (default index.json)")
     p.set_defaults(func=cmd_find)
+
+    p = sub.add_parser("embed", help="build/refresh the .vecs.jsonl vector cache for find --recall")
+    common(p)
+    p.add_argument("--library-dir", help="nh-dw data root or legacy library folder")
+    p.add_argument("--index", help="legacy index file path (default index.json)")
+    p.add_argument("--site", help="only embed this site slug (nhdw mode)")
+    p.add_argument("--force", action="store_true",
+                   help="re-embed every entry (also after re-index or blob recipe changes)")
+    p.add_argument("--batch", type=int, default=EMBED_BATCH,
+                   help=f"texts per /v1/embeddings call (default {EMBED_BATCH})")
+    p.set_defaults(func=cmd_embed)
 
     p = sub.add_parser("tags", help="list tags in the catalog/sidecar or index (offline, no endpoint needed)")
     p.add_argument("--library-dir", help="nh-dw data root or legacy library folder")
@@ -1439,7 +1982,7 @@ def main():
     args = ap.parse_args()
     base = None
     # tags and find --text-only are fully offline; everything else needs a live endpoint
-    needs_endpoint = args.cmd in ("index", "describe", "chat") or (
+    needs_endpoint = args.cmd in ("index", "describe", "chat", "embed") or (
         args.cmd == "find" and not getattr(args, "text_only", False))
     if needs_endpoint:
         base = resolve_endpoint(args)
