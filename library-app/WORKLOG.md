@@ -246,6 +246,21 @@ integrity check passes. Repo is shallow at `91c5c0e` (fetch-by-SHA beyond it imp
   option (preset URLs unchanged).
 - WORKLIST P1 delivery item → [x] with the issue link.
 
+### Step 18 — Dec 8, nh-dw-2.0 merged PR #60 including the issue-#61 skip
+- Checked their progress: **PR #60 MERGED into `main`** (merge `77dfab1`, Dec 8 15:37 UTC)
+  — `<site>.full.jsonl` export (UI button + `export-full.js` CLI) + Phase 12a Hitomi bridge.
+- The nh-dw agent had already read **issue #61** and landed `f3bc94f` *"Skip librarian
+  *.vecs.jsonl alongside *.full.jsonl and *.tmp (Refs #61)"* inside that PR:
+  - `fullCatalogExport.ts` gained `vecsCatalogFileNameForSite` / `isVecsCatalogFileName` /
+    `isLibrarianCompanionFileName` and **`isCatalogIndexFileName`** with an explicit truth
+    table (`<site>.jsonl` → parsed; `.full`/`.vecs`/`.tmp`/non-jsonl → skipped).
+  - `loadAllIndexes()` parses only `isCatalogIndexFileName` files; `deleteIndexFile()`
+    now cleans index `.tmp`, full (+`.tmp`), and vecs (+`.tmp`).
+  - Tests updated (+79 lines across `full-catalog-export.test.js` / `library-ui.test.js`).
+- Cross-repo contract is therefore live on BOTH sides: their `main` emits `.full.jsonl`
+  and skips `.vecs.jsonl`; koboldcpp PR #3 consumes `.full.jsonl` and owns `.vecs.jsonl`.
+  Issue #61 left open as the standing handoff reference (close on request).
+
 ### Mock-server recipe → superseded
 The ad-hoc mock recipe below is superseded by the committed suite — run
 `python3 library-app/tests/test_librarian.py` (mock server + fixtures included).
