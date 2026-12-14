@@ -133,7 +133,7 @@ dry_seq_break_max = 128
 extra_images_max = 4 # for kontext/qwen img
 
 # global vars
-KcppVersion = "1.126.1"
+KcppVersion = "1.126.2"
 showdebug = True
 kcpp_instance = None #global running instance
 global_memory = {"tunnel_url": "", "restart_target":"", "input_to_exit":False, "load_complete":False, "restart_override_base_config":"", "last_active_timestamp":datetime.now(), "triggered_sleeping":False, "current_model":"initial_model", "base_config":"", "swapReqType": None, "loadedReqTypes": [], "autoswapmode": False}
@@ -273,6 +273,7 @@ tool_call_pairs = [ #third element is optional str to match in chat template bef
     ("<tool_calls>", "</tool_calls>", "[BEGIN FINAL RESPONSE]", True), #apriel
     ("<|START_ACTION|>", "<|END_ACTION|>", "<|START_OF_TURN_TOKEN|>", True), #cohere
     ("<atem:function_calls>", "</atem:function_calls>", "<|eom|>", True), #muse glimmer
+    ("<|content_invoke_tool_json|>", "<|end_message|>", None, True), #inkling
     ("[TOOL_CALLS]", "", None, True), #devstral, mistral
 ]
 
@@ -287,6 +288,10 @@ address_header_formats = [
     {
         "required": ["<|message_model|>"],
         "markers": ["<|message_model|>", "<|content_text|>", "<|end_message|>"],
+        "pattern": r'<\|message_model\|>[^<]*(?=<\|content_invoke_tool_json\|>)',
+        "tail_start_pattern": r'<\|message_model\|>[^<]*$',
+        "tail_message_pattern": r'<\|message_model\|>[^<]*',
+        "tail_message_tag": "<|content_invoke_tool_json|>",
     },
 ]
 
@@ -5529,9 +5534,9 @@ ws ::= | " " | "\n" [ \t]{0,20}
     #api format 1=basic,2=kai,3=oai,4=oai-chat,5=interrogate,6=ollama,7=ollamachat,8=oai-responses,9=anthropic-messages
     apply_forced_sysprompt(genparams, api_format)
     #alias all nonstandard alternative names for rep pen.
-    rp1 = float(genparams.get('repeat_penalty', 1.0))
-    rp2 = float(genparams.get('repetition_penalty', 1.0))
-    rp3 = float(genparams.get('rep_pen', 1.0))
+    rp1 = tryparsefloat(genparams.get('repeat_penalty', 1.0), 1.0)
+    rp2 = tryparsefloat(genparams.get('repetition_penalty', 1.0), 1.0)
+    rp3 = tryparsefloat(genparams.get('rep_pen', 1.0), 1.0)
     rp_max = max(rp1,rp2,rp3)
     genparams["rep_pen"] = rp_max
     if "use_default_badwordsids" in genparams and "ban_eos_token" not in genparams:
@@ -5539,8 +5544,8 @@ ws ::= | " " | "\n" [ \t]{0,20}
 
     if api_format==1:
         genparams["prompt"] = genparams.get('text', "")
-        genparams["top_k"] = int(genparams.get('top_k', 100))
-        genparams["max_length"] = int(genparams.get('max', args.defaultgenamt))
+        genparams["top_k"] = tryparseint(genparams.get('top_k', 100), 100)
+        genparams["max_length"] = tryparseint(genparams.get('max', args.defaultgenamt), args.defaultgenamt)
 
     elif api_format==2: #note: kobold api does not support tool calling
         adapter_obj = {} if chatcompl_adapter is None else chatcompl_adapter
@@ -5551,7 +5556,7 @@ ws ::= | " " | "\n" [ \t]{0,20}
         default_adapter = {} if chatcompl_adapter is None else chatcompl_adapter
         adapter_obj = genparams.get('adapter', default_adapter)
         default_max_tok = (genparams.get("max_length", args.defaultgenamt) if (api_format==4 or api_format==7) else args.defaultgenamt)
-        oaiml = tryparseint(genparams.get('max_tokens', genparams.get('max_completion_tokens', default_max_tok)),default_max_tok)
+        oaiml = tryparseint(genparams.get('max_tokens'), tryparseint(genparams.get('max_completion_tokens'), default_max_tok))
         genparams["max_length"] = genparams.get('max_length', oaiml)
         if genparams["max_length"] <= 0:
             genparams["max_length"] = default_max_tok
@@ -6735,7 +6740,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                         tc["id"] = f"call_{random.randint(1000000, 9999999)}"
                         if tcarg is not None and not isinstance(tcarg, str):
                             tc["function"]["arguments"] = json.dumps(tcarg)
-                    recvtxt = extract_toolcall_prose_prefix_content(recvtxt)
+                    recvtxt = extract_toolcall_prose_prefix_content(strip_address_headers(recvtxt))
                     currfinishreason = "tool_calls"
                     utfprint(f"\nExecute Toolcall: {json.dumps(tool_calls)}",1)
         if recvtxt:
@@ -7128,8 +7133,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                             # Tool boundary detection for tool-capable chat completions.
                             # if triggered, stop real streaming, and let the buffered fakestreaming take over
                             if (api_format == 4 or api_format == 7 or api_format == 9) and using_openai_tools:
-                                tokenStr = tokenReserve + tokenStr
-                                tokenReserve = ""
+                                # Keep partial markers reserved until the next chunk completes them.
                                 if tool_segment_tag in tokenStr:
                                     if not genparams.get("sync_toolcall_potential_triggered",False):
                                         sync_potential_toolcall_splitmatch = tool_segment_tag
@@ -7237,7 +7241,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                     await asyncio.sleep(async_sleep_short)
                                     return
 
-                            if api_format in (4, 9) and genparams.get('sync_toolcall_potential_triggered', False):
+                            if api_format in (4, 7, 9) and genparams.get('sync_toolcall_potential_triggered', False):
                                 need_split_final_msg = False # the fake-stream path owns the final chunk
                             if need_split_final_msg: #we need to send one message without the finish reason, then send a finish reason with no msg to follow standards
                                 if api_format == 4:  # if oai chat, set format to expected openai streaming response
@@ -7309,7 +7313,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                     else:
                                         event_str = json.dumps({"model":modelNameToReturn,"created_at":created_at,"message":{"role":"assistant","content":ollama_content},"done":False})
                                     await self.send_ollama_stream_event(event_str)
-                                if streamDone:
+                                if streamDone and not genparams.get('sync_toolcall_potential_triggered', False):
                                     prompttokens = batch_final_result.prompt_tokens if using_batch_stream else handle.get_last_input_count()
                                     completion_tokens = current_token
                                     final_chunk = {"model":modelNameToReturn,"created_at":created_at,"done":True,"done_reason":currfinishreason,"total_duration":1,"load_duration":1,"prompt_eval_count":prompttokens,"prompt_eval_duration":1,"eval_count":completion_tokens,"eval_duration":1}
@@ -7417,7 +7421,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                     await asyncio.sleep(async_sleep_short) #this should keep things responsive
 
                 if streamDone:
-                    if api_format in (4, 9) and genparams.get('sync_toolcall_potential_triggered', False):
+                    if api_format in (4, 7, 9) and genparams.get('sync_toolcall_potential_triggered', False):
                         return # finish and usage follow after the buffered tool calls are parsed
                     if api_format == 4 or api_format == 3:  # if oai chat, send last [DONE] message consistent with openai format
                         strop = genparams.get("stream_options",None)
