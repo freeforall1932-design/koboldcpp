@@ -5,9 +5,9 @@ extension/app:
 
 | Slot | What it's for | Where |
 |---|---|---|
-| **Librarian** | *Find* — "which title was that? white hair, kid in a sundress…" — browse/search the indexed library by thumbnail + tags. **Its URL is what you paste into nh-dw-2.0.** | `../library-app/` + `webui.py --librarian` |
-| **Translator** | *Read* — translate an **entire title/series** (every page, not just the cover), or any arbitrary files | `webui.py` (default slot) / `translate.py` |
-| **Standalone** | Everything outside nh-dw-2.0 — the same web UI is a drive-thru: files in → files out | same file, run anywhere |
+| **Librarian** | **SEARCH ONLY** — find titles by thumbnail/tags (`/api/library/search`, `/api/library`). No translation. **This URL is what you paste into nh-dw-2.0.** | `webui.py --librarian` |
+| **Translator** | **The translation job** — a separate URL that translates: uploaded files, or whole series picked from the library | `webui.py` (default) / `translate.py` |
+| **Standalone** | Everything outside nh-dw-2.0 — the same Translator UI is a drive-thru: files in → files out | same file, run anywhere |
 
 Companion to `../library-app/`. Where the librarian *indexes*, this tool *translates*:
 drop a folder of images and/or PDFs (manga pages, doujin, scanned PDFs), get translations out.
@@ -30,21 +30,37 @@ target language (default English).
      in `index.json`.
 2. **CLI** — `python3 translate.py ./my_pages -o ./out --to en` (batch folders, scriptable).
 
-## Librarian API (for nh-dw-2.0)
+## The two APIs (each slot has its own URL)
 
-Run the librarian slot on Colab (or anywhere), and paste its public URL into the extension/app.
-It exposes this small API (all JSON, CORS-open like KoboldCpp itself):
+### Librarian URL — search-only (paste into nh-dw-2.0)
+
+Start with `python3 webui.py --librarian`. Translation endpoints are **refused** here (400) by
+design — this slot only finds things:
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/extra/version` | health check (KoboldCpp-standard, proxied through the same server) |
-| `GET /api/library` | `{items:[{key,title,tags,thumb,nsfw,has_translation}], library_dir}` |
+| `GET /api/extra/version` | health check |
+| `GET /api/library` | all indexed items `{items:[{key,title,tags,thumb,nsfw,has_translation}]}` |
+| `GET /api/library/search?q=<text>&tag=<tag>&nsfw=<level>` | filtered search (substring in title/key/tags; exact tag) |
 | `GET /api/library/thumb?key=<key>` | thumbnail image bytes |
+
+### Translator URL — does the translation job (separate URL)
+
+Start with `python3 webui.py` (the default slot, no flag). UI: Studio (drop files) + Library
+tab (pick items → translate cover or whole series):
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/start` | upload images/PDFs → job id (multipart) |
 | `POST /api/library/translate` | body `{keys:[...], to, scope:"cover"\|"full", endpoint?, staff?, render?}` → `{id}` |
 | `GET /api/status?id=<id>` | job state: files, per-file outputs/errors, log |
 | `GET /api/file?id=<id>&name=<name>` | fetch one output file (txt/json/png/pdf) |
 
-`translate.py` / `webui.py` = the engine; nh-dw-2.0 only ever needs the URLs above.
+Both slots read the same `webui_config.json` (library_dir/index_path) and KoboldCpp endpoint
+resolution; run them as two instances on different ports when you need both URLs at once
+(the Colab cell can do this — tick *AlsoStartLibrarian*).
+
+`translate.py` / `webui.py` = the engine; nh-dw-2.0 only ever needs the two URLs above.
 
 ## The Colab flow (template → link → files in → files out)
 

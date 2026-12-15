@@ -26,15 +26,15 @@ Three things live on one branch:
 3. **`manga-translator/`** — sibling batch tool ("go in, go out"): images + PDFs in, translations
    out as **image batch / PDF** (page + translation panel) plus txt/json (JA/KO/ZH → any target,
    NSFW-tolerant). Reuses the SAME Colab preset — no extra notebook setup. Ships a web UI
-   (`webui.py`) with **two slots**: **Translator** (default — pure go-in/go-out upload→files-back;
-   two endpoint slots: vision + optional dedicated "the Translator" model URL) and
-   **--librarian** (adds the Library slot: browse index items, translate **cover+samples or the
-   whole series**, write sidecars + index updates). No batch-zip — outputs download per file.
-   **The librarian slot's URL is what gets pasted into the user's
-   [nh-dw-2.0](https://github.com/freeforall1932-design/nh-dw-2.0) extension/app** (find/browse
-   titles; its API surface is documented in `manga-translator/README.md` → "Librarian API").
-   The Translator slot covers whole-series reading; the standalone slot covers everything else.
-   See its README + MODEL.md.
+   (`webui.py`) with **two slots, two URLs, strictly separated**:
+   - **Librarian** (`--librarian`): **SEARCH ONLY** — browse/find items by thumbnail+tags
+     (refuses all translation endpoints). **This URL is what gets pasted into the user's
+     [nh-dw-2.0](https://github.com/freeforall1932-design/nh-dw-2.0) extension/app.**
+   - **Translator** (default): **the translation job** — separate URL; uploads via Studio, or
+     whole-series translation picked from the library (scope cover|full, cap 400 pages/item),
+     writes sidecars + index updates.
+   No batch-zip — outputs download per file. API surface for both slots documented in
+   `manga-translator/README.md`. See its README + MODEL.md.
 
 **Direction in one sentence:** index an offline manga library (thumbnail → description,
 attributes, auto-tags, nsfw level into `index.json`), then find lost titles from fuzzy memory

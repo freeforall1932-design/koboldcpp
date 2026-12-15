@@ -293,11 +293,13 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _html_page(self):
-        tabs = '<button class="on" data-v="translator">Translator</button>'
         if self.args.librarian:
-            tabs += '<button data-v="library">Library</button>'
-            return PAGE_HTML.replace("/*MODE_TABS*/", tabs).replace("/*LIBJS*/", LIB_JS)
-        return PAGE_HTML.replace("/*MODE_TABS*/", tabs).replace("/*LIBJS*/", "")
+            tabs = '<button class="on" data-v="library">Library</button>'
+        else:
+            tabs = '<button class="on" data-v="translator">Translator</button><button data-v="library">Library</button>'
+        return (PAGE_HTML.replace("/*MODE_TABS*/", tabs)
+                .replace("/*LIBJS*/", LIB_JS)
+                .replace("/*SLOT*/", "librarian" if self.args.librarian else "translator"))
 
     # ---- GET ----
     def do_GET(self):
@@ -351,6 +353,22 @@ class Handler(BaseHTTPRequestHandler):
                 else "text/plain; charset=utf-8" if fp.suffix == ".txt" else \
                 "application/json" if fp.suffix == ".json" else "application/octet-stream"
             self._file_bytes(fp.read_bytes(), ctype, inline=True)
+        elif path == "/api/library/search":
+            # read-only search for nh-dw-2.0: ?q=<substring in title/key/tags>&tag=<exact tag>
+            from urllib.parse import unquote
+            items = library_items().get("items", [])
+            q = unquote(qs.get("q", "")).lower().strip()
+            tag = unquote(qs.get("tag", "")).lower().strip()
+            nsfw = qs.get("nsfw", "")
+            if q:
+                items = [it for it in items if q in it["title"].lower()
+                         or q in it["key"].lower()
+                         or any(q in t.lower() for t in it["tags"])]
+            if tag:
+                items = [it for it in items if tag in [t.lower() for t in it["tags"]]]
+            if nsfw:
+                items = [it for it in items if it.get("nsfw") == nsfw]
+            self._json({"count": len(items), "items": items})
         elif path == "/api/library":
             if not a.librarian:
                 self._json({"error": "not in librarian mode"}, 400)
@@ -391,6 +409,11 @@ class Handler(BaseHTTPRequestHandler):
                 fields[name] = payload.decode("utf-8", "replace")
 
         if path == "/api/start":
+            if a.librarian:
+                self._json({"error": "this is the LIBRARIAN slot (search-only). Translation "
+                                     "jobs run on the TRANSLATOR slot — start webui.py without "
+                                     "--librarian and use its URL."}, 400)
+                return
             if not files:
                 self._json({"error": "no files uploaded"}, 400)
                 return
@@ -425,8 +448,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"id": job["id"]})
 
         elif path == "/api/library/translate":
-            if not a.librarian:
-                self._json({"error": "not in librarian mode"}, 400)
+            if a.librarian:
+                self._json({"error": "this is the LIBRARIAN slot (search-only). Translation "
+                                     "jobs run on the TRANSLATOR slot — start webui.py without "
+                                     "--librarian and use its URL."}, 400)
                 return
             try:
                 body = json.loads(fields.get("json") or "{}")
@@ -598,22 +623,23 @@ footer{border-top:1px solid var(--line);padding:14px;text-align:center;font-size
   <div class="panel">
     <h3>Library · <span id="licount">0</span> indexed items
       <span style="float:right">
-        <label style="font-size:11px;color:var(--mut);margin-right:12px;vertical-align:middle">
+        <label id="libfullwrap" style="font-size:11px;color:var(--mut);margin-right:12px;vertical-align:middle">
           <input id="libfull" type="checkbox" style="accent-color:var(--acc);vertical-align:middle"> whole series (all pages)
         </label>
         <button class="acc" id="libgo" disabled>Translate selected → sidecars</button>
       </span></h3>
-    <p class="note">Pick items, then translate. <b>Default:</b> cover + sample pages.
+    <input id="libsearch" type="text" placeholder="search title or tag… (e.g. sundress, white hair)" style="width:100%;background:#0c0c0e;border:1px solid var(--line);border-radius:8px;color:var(--txt);padding:8px 11px;font-size:13px;margin-bottom:8px">
+    <p class="note" id="libnote">Pick items, then translate. <b>Default:</b> cover + sample pages.
       <b>Whole series:</b> every page in the item folder (capped at 400/item) — for reading a full
       title, not just identifying it. Translations are written next to each item as
-      <b>&lt;item&gt;.&lt;lang&gt;.txt</b> and recorded in index.json. The librarian URL/API is what
-      you paste into the nh-dw-2.0 extension/app.</p>
+      <b>&lt;item&gt;.&lt;lang&gt;.txt</b> and recorded in index.json.</p>
     <div id="lib"></div>
   </div>
 </main></div>
 <footer>go in · go out — files processed on this VM · nothing is stored after download · translator slot of the koboldcpp library project</footer>
 <script>
 const $=id=>document.getElementById(id);
+const SLOT='/*SLOT*/';
 let queue=[],jobId=null,timer=null;
 const fmt=n=>n>1048576?(n/1048576).toFixed(1)+' MB':n>1024?(n/1024).toFixed(0)+' KB':n+' B';
 fetch('/api/info').then(r=>r.json()).then(info=>{
@@ -686,13 +712,30 @@ LIB_SETTINGS = '''<div class="panel" style="margin-top:12px">
 </div>'''
 
 LIB_JS = r"""
-document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{
-  document.querySelectorAll('#tabs button').forEach(x=>x.classList.remove('on'));
-  b.classList.add('on');
-  const lib=b.dataset.v==='library';
+let libItems=[], sel=new Set();
+function applyView(lib){
   $('librarywrap').style.display=lib?'block':'none';
   document.querySelectorAll('main')[0].style.display=lib?'none':'grid';
   if(lib)loadLib();
+}
+document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('#tabs button').forEach(x=>x.classList.remove('on'));
+  b.classList.add('on');
+  applyView(b.dataset.v==='library');
+});
+if(SLOT==='librarian'){
+  // search-only slot: no translation controls, Library view on load
+  applyView(true);
+  $('libgo').style.display='none';
+  $('libfullwrap').style.display='none';
+  $('libnote').innerHTML='<b>Search-only librarian slot.</b> This URL is what you paste into the '+
+    'nh-dw-2.0 extension/app (find titles by thumbnail/tags). Translation jobs run on the '+
+    '<b>Translator slot</b> — a separate webui.py instance started WITHOUT --librarian.';
+}
+$('libsearch') && ($('libsearch').oninput=()=>{
+  const q=$('libsearch').value.toLowerCase().trim();
+  renderLib(!q?libItems:libItems.filter(it=>q in (it.title.toLowerCase()+it.key.toLowerCase())||
+    it.tags.some(t=>t.toLowerCase().includes(q))));
 });
 $('libsave').onclick=()=>{
   const fd=new FormData();
@@ -700,20 +743,23 @@ $('libsave').onclick=()=>{
   fd.append('index_path',$('libidx').value.trim());
   fetch('/api/config',{method:'POST',body:fd}).then(()=>loadLib());
 };
-let sel=new Set();
+function renderLib(items){
+  $('licount').textContent=items.length;
+  $('lib').innerHTML=items.map(it=>`<div class="card" data-k="${it.key}">
+    <img loading="lazy" src="/api/library/thumb?key=${encodeURIComponent(it.thumb)}" onerror="this.style.background='#3f3f46'">
+    <div class="t"><p>${it.title}</p><div class="tags">${it.tags.slice(0,6).join(' · ')}</div></div></div>`).join('');
+  document.querySelectorAll('.card').forEach(c=>c.onclick=()=>{
+    c.classList.toggle('sel');
+    sel.has(c.dataset.k)?sel.delete(c.dataset.k):sel.add(c.dataset.k);
+    $('libgo').disabled=!sel.size;
+  });
+}
 function loadLib(){
   fetch('/api/library').then(r=>r.json()).then(d=>{
     if(d.error){$('lib').textContent=d.error;return}
     if(d.library_dir&&!$('libdir').value)$('libdir').value=d.library_dir;
-    $('licount').textContent=d.items.length;
-    $('lib').innerHTML=d.items.map(it=>`<div class="card" data-k="${it.key}">
-      <img loading="lazy" src="/api/library/thumb?key=${encodeURIComponent(it.thumb)}" onerror="this.style.background='#3f3f46'">
-      <div class="t"><p>${it.title}</p><div class="tags">${it.tags.slice(0,6).join(' · ')}</div></div></div>`).join('');
-    document.querySelectorAll('.card').forEach(c=>c.onclick=()=>{
-      c.classList.toggle('sel');
-      sel.has(c.dataset.k)?sel.delete(c.dataset.k):sel.add(c.dataset.k);
-      $('libgo').disabled=!sel.size;
-    });
+    libItems=d.items;sel.clear();
+    renderLib(libItems);
   });
 }
 $('libgo').onclick=()=>{
@@ -758,7 +804,9 @@ def main():
                     help="enable the Library tab (needs library_dir + index.json via Settings)")
     a = ap.parse_args()
     Handler.args = a
-    PAGE_HTML = globals()["PAGE"].replace("/*MODE_SETTINGS*/", LIB_SETTINGS if a.librarian else "")
+    # library config panel is needed in BOTH slots (translator browses+translates,
+    # librarian points at the index it serves for search)
+    PAGE_HTML = globals()["PAGE"].replace("/*MODE_SETTINGS*/", LIB_SETTINGS)
     globals()["PAGE_HTML"] = PAGE_HTML
     globals()["LIB_JS"] = LIB_JS
     ep = resolve_endpoint(a.url)

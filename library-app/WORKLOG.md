@@ -147,6 +147,23 @@ review pass + PR + docs on 2026-12-05. Branch: `arena/e3c891f5-koboldcpp` (fork 
 - README: three-tier table (Librarian=find/nh-dw-2.0, Translator=whole series, Standalone=drive-thru)
   + "Librarian API" endpoint table for the nh-dw-2.0 integration. HANDOFF §1.3 updated.
 
+### Step 16 — Dec 5, slot separation enforced: librarian=search-only, translator=jobs (PR #4 update)
+- User corrected the model: librarian is for SEARCHING; the translator is a SEPARATE URL that
+  does the translation job. Previously translation was wired into the librarian API — wrong.
+- Enforced: librarian slot now REFUSES /api/start and /api/library/translate (400 with hint);
+  librarian UI shows only the Library tab (search box + browse, no translate controls,
+  "Search-only" note). Translator slot (default) owns ALL translation endpoints: /api/start,
+  /api/library/translate (cover|full scope), /api/status, /api/file — plus its own Library tab
+  for whole-series jobs. New GET /api/library/search?q&tag&nsfw for nh-dw-2.0.
+- colab cell 6 rewritten: starts the Translator on 5002 (+ tunnel, link) and optionally the
+  Librarian on 5005 (+ tunnel, link) via AlsoStartLibrarian param — two URLs from one run.
+- README: split API tables (Librarian=search-only / Translator=jobs). HANDOFF §1.3 rewritten.
+- NOTE: one edit_file reported success but did not persist (_html_page tabs); caught by the
+  served-page test (both tabs on librarian page), re-applied and verified. Servers must be
+  restarted after editing webui.py (module caching).
+- Tested: API matrix (librarian 400/400/200/200; translator 200/200), tab layout per slot,
+  search (?q=sundress → Moonlit Garden; ?tag=wholesome → 2), whole-series job on translator.
+
 ---
 
 ### Mock-server recipe (recreate for tests)
