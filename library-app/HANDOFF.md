@@ -7,7 +7,7 @@ are picking this up, everything important is here.
 
 ## 1. What this project is
 
-Two things live on one branch:
+Three things live on one branch:
 
 1. **`colab.ipynb` (repo root)** — the official KoboldCpp Colab notebook, kept in sync with
    upstream `lostruins/koboldcpp@concedo`, plus two modifications:
@@ -22,6 +22,11 @@ Two things live on one branch:
 2. **`library-app/`** — the seed of the user's *other* repo: a manga-library indexer / lost-title
    finder that uses the Colab endpoint. Vision-based (looks at thumbnails, NOT OCR).
    See `library-app/README.md` for usage, `library-app/MODEL.md` for model choice & alternatives.
+
+3. **`manga-translator/`** — sibling batch tool ("go in, go out"): images + PDFs in, translations
+   out (JA/KO/ZH → any target, NSFW-tolerant). Reuses the SAME Colab preset — no extra notebook
+   setup. Supports an optional "second staff" (`--text-url`) running a dedicated translation
+   model (SakuraLLM/GalTransl). See `manga-translator/README.md` + `MODEL.md`.
 
 **Direction in one sentence:** index an offline manga library (thumbnail → description,
 attributes, auto-tags, nsfw level into `index.json`), then find lost titles from fuzzy memory

@@ -93,6 +93,18 @@ review pass + PR + docs on 2026-12-05. Branch: `arena/e3c891f5-koboldcpp` (fork 
   authoritative copy (PR #1 .patch / merge commit 48696c6), per-session alignment notes, and
   a 10-second post-sync integrity check script. HANDOFF §2 rows refreshed to post-merge state.
 
+### Step 12 — Dec 5, manga-translator/ variant added (post manual sync)
+- User synced the fork manually (`37d258b` = upstream + project work); §1b integrity check
+  confirmed all colab custom pieces survived. Upstream HEAD now `bc74893` (fork slightly behind
+  again — normal drift).
+- New folder `manga-translator/` (PR #3): `translate.py` (batch images+PDFs → translated
+  .txt/.json; pdf text-layer fast path via pdftotext, scan path via pdftoppm+vision; optional
+  --text-url "second staff" translation endpoint), README, MODEL.md (CJK uncensored picks:
+  default = same Qwen3-VL-8B preset; orcarouter 27B / soyaakinohara Qwen4-35B-A3B-ja-fixed as
+  upgrades; SakuraLLM Sakura/GalTransl as JA→ZH text staff, CC-BY-NC-SA caveat).
+- Mock-tested: image/pdf-text/pdf-scan paths, resume, --force, staff array + per-segment
+  fallback, zero-page guard. No colab.ipynb changes (deliberate — keeps sync surface unchanged).
+
 ---
 
 ### Mock-server recipe (recreate for tests)
