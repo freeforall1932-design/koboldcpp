@@ -99,6 +99,7 @@ EOF
 | Fork default branch | `concedo` at `48696c6` = upstream `69dedbe` + all 5 project commits |
 | Upstream status | upstream `lostruins/koboldcpp@concedo` moved to `0704171` (Dec 5) — **455 commits ahead** of our sync point `69dedbe`, incl. `colab.ipynb` edits. **Manual sync via GitHub "Sync fork" pending** (user handles it right after PR #2 merges); expect a possible conflict in `colab.ipynb` only — follow §1b to re-align. |
 | Verification | `librarian.py` tested end-to-end against a mock KoboldCpp HTTP server. **Real-model run not done yet.** |
+| nh-dw-2.0 contract | **Bilaterally confirmed** on issue #62 (Chromium agent, 1,063 tests passed): Translator 5002 = jobs, Librarian = search-only, CORS + optional token + /api/extra/version. No further backend change requested for that handoff. Remaining gate: first real Colab run (live tunnel + token E2E, both sides). |
 
 ## 3. How to get the diff / patches (multiple ways)
 

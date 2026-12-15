@@ -177,6 +177,19 @@ review pass + PR + docs on 2026-12-05. Branch: `arena/e3c891f5-koboldcpp` (fork 
 - Verified: version route 9ms; preflight 204 w/ chrome-extension origin echoed; both body styles
   create jobs; token 401/200 matrix; page reachable without token.
 
+### Step 18 — Dec 5, nh-dw-2.0 contract CONFIRMED bilaterally (issue #62 loop closed)
+- The nh-dw-2.0 Chromium agent (branch arena/0e216a57-nh-dw-2-0) replied on issue #62 confirming
+  every contract point: Translator 5002 owns jobs incl. series; Librarian 5005 search-only (400s);
+  staff URL only in Translator Settings Slot 2; /api/extra/version = fast health (fallback to
+  /api/info on 404); CORS ok for chrome-extension:// + X-Translator-Token; raw JSON AND multipart
+  json= accepted. Chromium side: Settings saves URL+optional token locally, token sent only as
+  X-Translator-Token to the Translator URL, Librarian URLs reported as search-only, no auto
+  uploads/host permissions. 1,063 tests passed (4 pending), smoke/E2E/packaging passed.
+- **No further backend change requested** — koboldcpp side holds at 94147f9 for this handoff.
+- Remaining gate (both sides): first REAL Colab run — live tunnel URL + real token E2E; the
+  4 pending Chromium tests presumably ride on that too. Merge PR #4 first, then nh-dw-2.0
+  can pin its Translator URL flow against concedo.
+
 ---
 
 ### Mock-server recipe (recreate for tests)
