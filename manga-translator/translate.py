@@ -352,7 +352,6 @@ def translate_job(base, text_base, job, to, think, force_scan, dpi):
                             TRANSLATE_PROMPT.format(to=to), img, think)
             pages.append({"page": i, **p})
             print(f"    page {i}/{len(imgs)}: {len(p.get('segments', []))} segments")
-        shutil.rmtree(os.path.dirname(imgs[0]), ignore_errors=True)
 
     # second staff pass (translations replaced by the dedicated text model)
     if text_base:
@@ -362,11 +361,16 @@ def translate_job(base, text_base, job, to, think, force_scan, dpi):
                 translations = staff_translate(text_base, to, p.get("language"), segs)
                 for s, t in zip(segs, translations):
                     s["translation"] = t
-    return {"source": Path(src).name, "translated_to": to, "pages": pages}
+    result = {"source": Path(src).name, "translated_to": to, "pages": pages, "_type": job["type"]}
+    if job["type"] == "pdf-scan":
+        result["_rasters"] = imgs            # internal: kept for panel rendering
+        result["_raster_dir"] = os.path.dirname(imgs[0])  # internal: temp dir to clean up
+    return result
 
 
 def write_outputs(outdir, stem, result):
     outdir.mkdir(parents=True, exist_ok=True)
+    clean = {k: v for k, v in result.items() if not k.startswith("_")}
     lines = []
     for p in result["pages"]:
         lines.append(f"== page {p.get('page', '?')} ==")
@@ -384,7 +388,146 @@ def write_outputs(outdir, stem, result):
             lines.append(f"(layout: {p['reading_note']})")
     (outdir / f"{stem}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (outdir / f"{stem}.json").write_text(
-        json.dumps(result, indent=1, ensure_ascii=False), encoding="utf-8")
+        json.dumps(clean, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# rendering: translated output back as image batch / PDF (Pillow optional)
+# --------------------------------------------------------------------------- #
+
+def _load_font(size):
+    try:
+        from PIL import ImageFont
+        try:
+            return ImageFont.load_default(size=size)
+        except TypeError:  # older Pillow: fixed bitmap font
+            return ImageFont.load_default()
+    except ImportError:
+        return None
+
+
+def _wrap(draw, text, font, width):
+    if not text:
+        return [""]
+    lines, cur = [], ""
+    for word in str(text).split(" "):
+        t = (cur + " " + word).strip()
+        if draw.textlength(t, font=font) <= width:
+            cur = t
+        else:
+            if cur:
+                lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _panel_height(page, to, font, font_s, width, margin=14):
+    from PIL import Image, ImageDraw
+    probe = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+    h = margin * 2 + 26
+    for s in page.get("segments") or []:
+        head = f"[{s.get('kind') or 'text'}{'/' + s['speaker'] if s.get('speaker') else ''}]"
+        h += len(_wrap(probe, f"{head} {s.get('original', '')}", font_s, width - margin * 2)) * 17
+        h += len(_wrap(probe, f"→ {s.get('translation') or ''}", font, width - margin * 2)) * 20 + 8
+    if page.get("reading_note"):
+        h += 18
+    return max(120, h)
+
+
+def _draw_panel(draw, page, to, font, font_s, width, height, margin=14):
+    y = margin
+    draw.text((margin, y), f"── TRANSLATION ({to}) ──", fill=(163, 230, 53), font=font_s)
+    y += 26
+    for s in page.get("segments") or []:
+        head = f"[{s.get('kind') or 'text'}{'/' + s['speaker'] if s.get('speaker') else ''}]"
+        for ln in _wrap(draw, f"{head} {s.get('original', '')}", font_s, width - margin * 2):
+            draw.text((margin, y), ln, fill=(150, 150, 155), font=font_s)
+            y += 17
+        for ln in _wrap(draw, f"→ {s.get('translation') or '(untranslated)'}", font, width - margin * 2):
+            draw.text((margin, y), ln, fill=(235, 235, 240), font=font)
+            y += 20
+        y += 8
+    if page.get("reading_note"):
+        draw.text((margin, y), f"(layout: {page['reading_note']})", fill=(110, 110, 115), font=font_s)
+
+
+def _compose_page(img, page, to, font, font_s):
+    from PIL import Image, ImageDraw
+    w, h = img.size
+    ph = _panel_height(page, to, font, font_s, w)
+    canvas = Image.new("RGB", (w, h + ph), (16, 16, 18))
+    canvas.paste(img, (0, 0))
+    draw = ImageDraw.Draw(canvas)
+    _draw_panel(draw, page, to, font, font_s, w, ph)
+    return canvas
+
+
+def _text_page(page, to, font, font_s, size=(1240, 1754)):
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", size, (250, 250, 248))
+    draw = ImageDraw.Draw(img)
+    y = 60
+    draw.text((60, y), f"── TRANSLATION ({to}) ──", fill=(90, 120, 30), font=font_s)
+    y += 34
+    for s in page.get("segments") or []:
+        if s.get("speaker"):
+            draw.text((60, y), str(s["speaker"]), fill=(120, 120, 120), font=font_s)
+            y += 18
+        for ln in _wrap(draw, s.get("original", ""), font_s, size[0] - 120):
+            draw.text((60, y), ln, fill=(150, 150, 150), font=font_s)
+            y += 17
+        for ln in _wrap(draw, f"→ {s.get('translation') or ''}", font, size[0] - 120):
+            draw.text((60, y), ln, fill=(25, 25, 28), font=font)
+            y += 22
+        y += 6
+        if y > size[1] - 100:
+            break
+    return img
+
+
+def render_translated(result, src_path, outdir, dpi=150):
+    """Render translation panels back onto pages: <stem>_translated.pdf (PDFs) or
+    <stem>_translated.png (images). Returns list of Paths; [] when Pillow is missing."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return []
+    font, font_s = _load_font(15), _load_font(12)
+    outdir = Path(outdir)
+    out = []
+    stem = Path(src_path).stem
+    ptype = result.get("_type", "image")
+    if ptype in ("pdf-scan", "pdf-text"):
+        pages = []
+        if ptype == "pdf-scan":
+            rasters = result.get("_rasters") or []
+            for i, p in enumerate(result["pages"]):
+                img = (Image.open(rasters[i]) if i < len(rasters)
+                       else Image.new("RGB", (1240, 1754), (245, 245, 245)))
+                pages.append(_compose_page(img, p, result.get("translated_to", "en"), font, font_s))
+        else:
+            for p in result["pages"]:
+                pages.append(_text_page(p, result.get("translated_to", "en"), font, font_s))
+        if pages:
+            pdfp = outdir / f"{stem}_translated.pdf"
+            pages[0].save(pdfp, save_all=True, append_images=pages[1:], resolution=dpi)
+            out.append(pdfp)
+    else:
+        img = Image.open(src_path)
+        page = (result["pages"][0] if result.get("pages") else {"segments": []})
+        outp = outdir / f"{stem}_translated.png"
+        _compose_page(img.convert("RGB"), page, result.get("translated_to", "en"), font, font_s).save(outp)
+        out.append(outp)
+    return out
+
+
+def cleanup_result(result):
+    """Remove temp raster dirs referenced by internal keys (_raster_dir)."""
+    rd = result.get("_raster_dir")
+    if rd:
+        shutil.rmtree(rd, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -402,6 +545,8 @@ def main():
     ap.add_argument("--dpi", type=int, default=150, help="rasterization DPI for scanned PDFs (default 150)")
     ap.add_argument("--force", action="store_true", help="re-translate files that already have outputs")
     ap.add_argument("--force-scan", action="store_true", help="ignore PDF text layers, always OCR pages")
+    ap.add_argument("--no-render", action="store_true",
+                    help="skip rendering output images/PDF (text outputs only)")
     ap.add_argument("--think", action="store_true", help="enable model thinking per page (slower, deeper)")
     args = ap.parse_args()
 
@@ -423,18 +568,28 @@ def main():
             skipped += 1
             continue
         print(f"[{n}/{len(jobs)}] {job['type']}: {src.name}")
+        result = None
         try:
             result = translate_job(base, text_base, job, args.to, args.think,
                                    args.force_scan, args.dpi)
             write_outputs(outdir, stem, result)
             segcount = sum(len(p.get("segments") or []) for p in result["pages"])
             print(f"    -> {stem}.txt/.json ({len(result['pages'])} page(s), {segcount} segments)")
+            if not args.no_render:
+                rendered = render_translated(result, src, outdir, args.dpi)
+                for r in rendered:
+                    print(f"    -> {r.name} (rendered)")
+                if not rendered:
+                    print("    (install Pillow for image/PDF output: pip install pillow)")
             ok += 1
         except SystemExit:
             raise
         except Exception as e:
             print(f"    ! FAILED: {e}")
             failed += 1
+        finally:
+            if result:
+                cleanup_result(result)
     print(f"\ndone: {ok} translated, {skipped} skipped, {failed} failed -> {outdir}/")
     if failed:
         sys.exit(2)

@@ -24,9 +24,11 @@ Three things live on one branch:
    See `library-app/README.md` for usage, `library-app/MODEL.md` for model choice & alternatives.
 
 3. **`manga-translator/`** — sibling batch tool ("go in, go out"): images + PDFs in, translations
-   out (JA/KO/ZH → any target, NSFW-tolerant). Reuses the SAME Colab preset — no extra notebook
-   setup. Supports an optional "second staff" (`--text-url`) running a dedicated translation
-   model (SakuraLLM/GalTransl). See `manga-translator/README.md` + `MODEL.md`.
+   out as **image batch / PDF** (page + translation panel) plus txt/json (JA/KO/ZH → any target,
+   NSFW-tolerant). Reuses the SAME Colab preset — no extra notebook setup. Ships a GIFScythe-styled
+   web UI (`webui.py`) in two versions: **standalone** and **--librarian** (Library tab: browse
+   index items, translate covers/pages, write sidecars + index updates). Optional "second staff"
+   (`--text-url`) for dedicated translation models (SakuraLLM/GalTransl). See its README + MODEL.md.
 
 **Direction in one sentence:** index an offline manga library (thumbnail → description,
 attributes, auto-tags, nsfw level into `index.json`), then find lost titles from fuzzy memory
@@ -53,6 +55,10 @@ On conflict, keep upstream's new content **and** re-apply/preserve these pieces:
 3. **Integration doc cell** — markdown cell starting `## 🔗 Connect your Library app / Chrome
    extension (integration notes)` (cell index 4, after upstream's 4 cells).
 4. **Health-check cell** — code cell titled `Show current endpoint / health check` (cell index 5).
+5. **Translator Web UI cell** (added later, cell index 6) — optional 🌐 cell that downloads
+   `manga-translator/webui.py` + `translate.py` to the VM, serves the go-in/go-out translation UI
+   on port 5002, tunnels it, and prints a **`🔗 TRANSLATOR WEB UI`** link. Additive — run after
+   KoboldCpp is up; does not touch cells 0–5. See `../manga-translator/README.md`.
 
 Authoritative copy of our customized notebook if ever lost: **PR #1 history** —
 `https://github.com/freeforall1932-design/koboldcpp/pull/1.patch` (or the `colab.ipynb` blob in

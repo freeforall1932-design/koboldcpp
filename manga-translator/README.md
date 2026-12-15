@@ -5,7 +5,32 @@ drop a folder of images and/or PDFs (manga pages, doujin, scanned PDFs), get tra
 Built for Japanese / Korean / Chinese sources — including explicit (NSFW) content — into any
 target language (default English).
 
-## The deal (simple in → out)
+**Two ways to use it (same engine, `translate.py`):**
+
+1. **Web UI (recommended)** — `webui.py`, styled after the user's GIFScythe studio
+   (dark zinc + lime, queue/preview/settings panes). Drop files in the browser,
+   download one zip with everything back. Two modes:
+   - **Standalone** (`python3 webui.py`): generic go-in/go-out — upload images/PDFs,
+     get translations. Works on Colab *and* locally.
+   - **Librarian** (`python3 webui.py --librarian`): adds a **Library** tab backed by
+     `../library-app/index.json` — browse indexed items (thumbnail + tags), select items,
+     translate their covers/sample pages, and the translations are written back into the
+     library as `<item>.<lang>.txt` sidecars + recorded in `index.json`.
+2. **CLI** — `python3 translate.py ./my_pages -o ./out --to en` (batch folders, scriptable).
+
+## The Colab flow (template → link → files in → files out)
+
+1. Open `colab.ipynb` → pick **`Library Vision 8B (Library)`** → run the launch cell (🔗 link).
+2. Run the last cell: **🌐 (Optional) Start the Translator Web UI** — it downloads
+   `webui.py` + `translate.py` to the VM, starts it on port 5002, opens a second cloudflare
+   tunnel, and prints a **`🔗 TRANSLATOR WEB UI`** link.
+3. Open that link → drop images/PDFs → press **Translate** → **Download all (.zip)**.
+
+No changes to the KoboldCpp cells; the UI cell is optional and self-contained. (It fetches the
+tool files from `github.com/freeforall1932-design/koboldcpp` — set `GitRef` to `concedo` after
+the translator PR merges, or to the arena branch name before that.)
+
+## The deal (CLI simple in → out)
 
 ```bash
 # 1. start the model (same Colab preset as the library tool — no extra setup):
@@ -24,7 +49,21 @@ python3 translate.py ./my_pages -o ./out --to en
 - **Batch-safe**: outputs are written per file as they complete; existing outputs are skipped on
   re-run (`--force` to redo). Interrupted runs just pick up where they stopped.
 
-## Output format
+## Output format — always files back (image batch or PDF)
+
+Every translated file produces:
+
+- `<name>.txt` / `<name>.json` — readable + structured segments
+- **`<name>_translated.png`** (image inputs) or **`<name>_translated.pdf`** (PDF inputs,
+  one multi-page PDF) — the original page(s) with a **translation panel attached below**
+  (original lines in grey, translations in white). Requires Pillow (preinstalled on Colab;
+  `pip install pillow` locally; `--no-render` to skip).
+
+> v1 honest limitation: the panel is attached below the page — it is not bubble-by-bubble
+> typesetting (that needs text-position data the vision API doesn't return). The web UI shows
+> the same files for preview before download.
+
+
 
 `out/<name>.txt` — readable:
 

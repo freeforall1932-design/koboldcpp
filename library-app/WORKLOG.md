@@ -105,6 +105,25 @@ review pass + PR + docs on 2026-12-05. Branch: `arena/e3c891f5-koboldcpp` (fork 
 - Mock-tested: image/pdf-text/pdf-scan paths, resume, --force, staff array + per-segment
   fallback, zero-page guard. No colab.ipynb changes (deliberate — keeps sync surface unchanged).
 
+### Step 13 — Dec 5, web UI + rendered outputs for manga-translator (PR #4 update)
+- User provided GIFScythe browser prototypes (from Google Drive: kimi + sonnet zips) as the UI
+  reference — design language: zinc-950 dark, lime-400 accent, 3-pane studio (queue | preview |
+  settings), segmented mode pills, results list + Download-all-zip, run log.
+- `manga-translator/webui.py` built: single-file stdlib server + embedded UI, two versions —
+  standalone (drop files → translated zip) and `--librarian` (Library tab from ../library-app
+  index.json: browse items by thumbnail/tags, translate covers/sample pages, write
+  `<item>.<lang>.txt` sidecars + annotate index.json).
+- Output-back-as-files: `translate.py` now renders `<name>_translated.png` (images) /
+  `<name>_translated.pdf` (PDFs) — original page + translation panel (Pillow optional,
+  --no-render to skip). v1 limitation documented: panel below page, not bubble typesetting.
+- colab.ipynb: new optional cell 6 (🌐 Translator Web UI) — downloads webui.py+translate.py from
+  the fork (GitRef param), serves port 5002, second cloudflared tunnel, prints the UI link.
+  Additive only; 1b integrity check still passes. HANDOFF §1b got a 5th custom piece.
+- Mock-tested E2E: standalone (image→png panel, scan-pdf→pdf, text-pdf→pdf, zip), librarian
+  (browse, translate, sidecars written for flat + folder items, index annotated). Bugs caught &
+  fixed: PIL Image name missing in _panel_height, librarian keys basename-stripped ("a b/thumb.jpg"
+  → "thumb.jpg"), sidecar filename mapping (out_stem), run_translation_job indentation rewrite.
+
 ---
 
 ### Mock-server recipe (recreate for tests)
