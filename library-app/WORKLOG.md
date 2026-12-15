@@ -437,3 +437,30 @@ Post-merge review results:
   still exactly as verified in steps 16–18. Boot smoke re-run: librarian slot refuses
   translation endpoints (400 + hint), translator slot serves them; `/api/extra/version`
   instant on both slots with correct `slot=` field.
+
+### Step 19 — Dec 15, committed offline test suite for manga-translator (PR #4 update)
+
+The librarian side shipped `library-app/tests/test_librarian.py` (46 tests) with PR #3, but
+the translator half's verification still lived in the ephemeral `/tmp/mtest` rig. Added
+`manga-translator/tests/test_webui.py` — **52 offline tests** (`unittest`, mirrors the
+librarian suite's conventions: mock endpoints on ephemeral ports, temp-dir fixtures, fake
+poppler shims, Pillow-gated rendered-output tests that skip cleanly). Covers slot
+separation refusals, CORS/preflight, token matrix, the instant version route, raw-JSON vs
+multipart bodies on `/api/library/translate` (issue-#62 contract), whole-series scope +
+sidecars, upload→job→status→file flow, staff second pass, think flag, Pillow fallbacks.
+
+Result: all 52 pass with Pillow (1 inverted skip) and without Pillow (2 skips + the
+render-fallback test runs). To enable that, `webui.py` got a testability hoist: `PAGE_HTML`
+is now rendered at module import instead of inside `main()` (behavior identical).
+
+**The suite caught two real webui.py bugs on its first run — both fixed:**
+1. `/api/library/thumb` used `os.path.basename(key)`, so nested keys like
+   `Series X/thumb.jpg` collapsed to `thumb.jpg` → foldered items' thumbnails 404'd in the
+   real UI (grey boxes via onerror). Replaced with a resolve-based containment check
+   (nested keys resolve; `../` traversal still blocked).
+2. The same route never URL-decoded the key — the UI sends `encodeURIComponent` output, so
+   any key with a space or slash 404'd even when flat. Added `unquote(key)` (mirroring the
+   search route).
+
+README gained an "Offline test suite" section; HANDOFF §2's manga-translator verification
+row points at it. The `/tmp/mtest` rig is superseded for webui verification.

@@ -400,14 +400,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(library_items())
         elif path == "/api/library/thumb":
+            from urllib.parse import unquote
             cfg = load_config()
             lib = Path(cfg.get("library_dir") or "")
-            key = os.path.basename(qs.get("key", ""))
-            for cand in (lib / key, lib / key / "thumb.jpg"):
-                if cand.is_file() and lib.resolve() in cand.resolve().parents:
-                    ctype = "image/jpeg" if cand.suffix.lower() in (".jpg", ".jpeg") else "image/png"
-                    self._file_bytes(cand.read_bytes(), ctype, inline=True)
-                    return
+            key = unquote(qs.get("key", ""))
+            cand = (lib / key).resolve() if key else None
+            # containment check (not basename) so nested keys like
+            # "Series X/thumb.jpg" resolve while ../ traversal stays blocked
+            if cand is not None and cand.is_file() and lib.resolve() in cand.parents:
+                ctype = "image/jpeg" if cand.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+                self._file_bytes(cand.read_bytes(), ctype, inline=True)
+                return
             self._json({"error": "thumb not found"}, 404)
         else:
             self._json({"error": "not found"}, 404)
@@ -843,6 +846,11 @@ $('libgo').onclick=()=>{
 """
 
 
+# rendered once at import (not in main()) so the module is importable/testable
+# without booting the server
+PAGE_HTML = PAGE.replace("/*MODE_SETTINGS*/", LIB_SETTINGS)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -855,11 +863,6 @@ def main():
                     help="enable the Library tab (needs library_dir + index.json via Settings)")
     a = ap.parse_args()
     Handler.args = a
-    # library config panel is needed in BOTH slots (translator browses+translates,
-    # librarian points at the index it serves for search)
-    PAGE_HTML = globals()["PAGE"].replace("/*MODE_SETTINGS*/", LIB_SETTINGS)
-    globals()["PAGE_HTML"] = PAGE_HTML
-    globals()["LIB_JS"] = LIB_JS
     ep = resolve_endpoint(a.url)
     print(f"Manga Translator on http://{a.bind}:{a.port}  slot={a.librarian and 'librarian' or 'translator'}", flush=True)
     print(f"  koboldcpp endpoint: {ep or 'NOT FOUND — paste it in the UI settings'}", flush=True)

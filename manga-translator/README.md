@@ -152,6 +152,20 @@ Stage 1 then only extracts the original text (vision), stage 2 translates it (te
 See `MODEL.md` for which models make good "second staff" (SakuraLLM / GalTransl — galgame
 translation specialists, adult-content tolerant by training domain).
 
+## Offline test suite
+
+`python3 manga-translator/tests/test_webui.py` — 52 offline tests, no network, no model
+(plain `unittest`; mirrors `library-app/tests/test_librarian.py`). Two local mock servers
+stand in for the vision endpoint and the optional staff endpoint; temp-dir fixtures provide
+the library/index.json and uploaded images/PDFs (fake `pdftotext`/`pdftoppm` shims stand in
+for poppler). Covers: slot separation (librarian = search-only refusals), CORS/preflight,
+`--token` auth matrix, the instant `/api/extra/version` health route, raw-JSON AND multipart
+bodies on `/api/library/translate` (the nh-dw-2.0 issue-#62 contract), whole-series scope +
+sidecar writing, the upload → job → status → file-download flow, staff second pass, the
+think flag, and Pillow-missing fallbacks (rendered-output tests skip cleanly without Pillow).
+Run it after any change to `webui.py` / `translate.py` — the ephemeral `/tmp` mock rig from
+early rounds is fully superseded for webui (the librarian side has its own committed suite).
+
 ## Notes
 
 - Same endpoint resolution as `librarian.py`: `--url` > `$KCPP_URL` >
