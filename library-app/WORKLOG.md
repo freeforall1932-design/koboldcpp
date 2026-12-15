@@ -164,6 +164,19 @@ review pass + PR + docs on 2026-12-05. Branch: `arena/e3c891f5-koboldcpp` (fork 
 - Tested: API matrix (librarian 400/400/200/200; translator 200/200), tab layout per slot,
   search (?q=sundress → Moonlit Garden; ?tag=wholesome → 2), whole-series job on translator.
 
+### Step 17 — Dec 5, nh-dw-2.0 issue #62 contract implemented (PR #4 update)
+- The nh-dw-2.0 Chromium agent opened issue #62 (handoff): asked to confirm the extension-facing
+  URL and implement CORS/health/auth/JSON-body support in webui.py.
+- Implemented + tested: (1) confirmed Translator URL = extension-facing, staff URL stays in the
+  Translator Web UI (it routes per job); (2) CORS on every response (origin echo, GET/POST/OPTIONS,
+  X-Translator-Token allowed) + OPTIONS 204 preflight + instant GET /api/extra/version
+  (KoboldCpp-shaped, no probing) alongside the slower /api/info; (3) /api/library/translate now
+  accepts raw application/json AND multipart json= field; response schemas documented in README;
+  (4) optional --token auth → X-Translator-Token header or ?token= on /api/*, 401 otherwise,
+  UI prompts + stores in localStorage (afetch wrapper on all 7 fetch calls).
+- Verified: version route 9ms; preflight 204 w/ chrome-extension origin echoed; both body styles
+  create jobs; token 401/200 matrix; page reachable without token.
+
 ---
 
 ### Mock-server recipe (recreate for tests)

@@ -32,6 +32,18 @@ target language (default English).
 
 ## The two APIs (each slot has its own URL)
 
+**Cross-origin & health (both slots):**
+- Every response carries CORS headers (origin echoed, methods `GET/POST/OPTIONS`, headers
+  `Content-Type, X-Translator-Token, Authorization`) and `OPTIONS` preflight returns 204 —
+  so `chrome-extension://` origins and any web page can call the API directly, no proxy needed.
+- `GET /api/extra/version` → instant health check (no endpoint probing):
+  `{"result":"MangaTranslator","version":"1.0.0","slot":"translator|librarian"}`.
+  (`GET /api/info` is the richer variant but probes the KoboldCpp endpoint, so it can take seconds.)
+- **Optional auth** (recommended for public tunnels): start with `--token <secret>` → all `/api/*`
+  requests then require header `X-Translator-Token: <secret>` (or `?token=<secret>`); anything
+  else gets **401**. The UI page prompts for the token once and stores it in localStorage.
+  Never commit/post real tokens.
+
 ### Librarian URL — search-only (paste into nh-dw-2.0)
 
 Start with `python3 webui.py --librarian`. Translation endpoints are **refused** here (400) by
@@ -39,7 +51,7 @@ design — this slot only finds things:
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/extra/version` | health check |
+| `GET /api/extra/version` | instant health check (see above) |
 | `GET /api/library` | all indexed items `{items:[{key,title,tags,thumb,nsfw,has_translation}]}` |
 | `GET /api/library/search?q=<text>&tag=<tag>&nsfw=<level>` | filtered search (substring in title/key/tags; exact tag) |
 | `GET /api/library/thumb?key=<key>` | thumbnail image bytes |
@@ -49,12 +61,12 @@ design — this slot only finds things:
 Start with `python3 webui.py` (the default slot, no flag). UI: Studio (drop files) + Library
 tab (pick items → translate cover or whole series):
 
-| Endpoint | Purpose |
-|---|---|
-| `POST /api/start` | upload images/PDFs → job id (multipart) |
-| `POST /api/library/translate` | body `{keys:[...], to, scope:"cover"\|"full", endpoint?, staff?, render?}` → `{id}` |
-| `GET /api/status?id=<id>` | job state: files, per-file outputs/errors, log |
-| `GET /api/file?id=<id>&name=<name>` | fetch one output file (txt/json/png/pdf) |
+| Endpoint | Request | Response |
+|---|---|---|
+| `POST /api/start` | multipart: `files[]`, `to`, `endpoint`, `staff`, `dpi`, `think`, `render`, `force_scan` | `200 {"id"}` / `400 {"error"}` |
+| `POST /api/library/translate` | **raw JSON** (`Content-Type: application/json`) **or** multipart field `json=` — body `{keys:[...], to, scope:"cover"\|"full", endpoint?, staff?, render?}` | `200 {"id"}` / `400 {"error"}` |
+| `GET /api/status?id=<id>` | — | `{"id","state":"queued\|running\|done\|done-errors\|error","to","files":[{"name","state":"running\|done\|error","pages","segments","error","outputs":[file names]}],"log":[...]}` |
+| `GET /api/file?id=<id>&name=<name>` | — | file bytes (inline; txt/json/png/pdf) |
 
 Both slots read the same `webui_config.json` (library_dir/index_path) and KoboldCpp endpoint
 resolution; run them as two instances on different ports when you need both URLs at once

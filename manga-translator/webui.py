@@ -275,6 +275,24 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     # ---- helpers ----
+    def end_headers(self):
+        # CORS: echo the caller's origin (works for chrome-extension:// origins and pages)
+        self.send_header("access-control-allow-origin", self.headers.get("Origin") or "*")
+        self.send_header("access-control-allow-methods", "GET, POST, OPTIONS")
+        self.send_header("access-control-allow-headers",
+                         "Content-Type, X-Translator-Token, Authorization")
+        self.send_header("access-control-max-age", "600")
+        super().end_headers()
+
+    def _auth_ok(self, qs):
+        """Optional token auth (--token): /api/* requires X-Translator-Token header or ?token=."""
+        tok = getattr(self.args, "token", None)
+        if not tok:
+            return True
+        if self.headers.get("X-Translator-Token") == tok:
+            return True
+        return qs.get("token") == tok
+
     def _json(self, obj, code=200):
         b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -310,9 +328,16 @@ class Handler(BaseHTTPRequestHandler):
             for kv in self.path.split("?")[1].split("&"):
                 k, _, v = kv.partition("=")
                 qs[k] = v
+        if path.startswith("/api/") and not self._auth_ok(qs):
+            self._json({"error": "unauthorized — send header X-Translator-Token (or ?token=)"}, 401)
+            return
         if path == "/":
             b = self._html_page().encode("utf-8")
             self._file_bytes(b, "text/html; charset=utf-8", inline=True)
+        elif path == "/api/extra/version":
+            # fast, stable health route (no endpoint probing) — KoboldCpp-compatible shape
+            self._json({"result": "MangaTranslator", "version": "1.0.0",
+                        "slot": "librarian" if a.librarian else "translator"})
         elif path == "/api/info":
             ep = resolve_endpoint(a.url)
             info = {"mode": "librarian" if a.librarian else "translator",
@@ -388,15 +413,27 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     # ---- POST ----
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.end_headers()
+
     def do_POST(self):
         a = self.args
         path = self.path.split("?")[0]
+        qs = {}
+        if "?" in self.path:
+            for kv in self.path.split("?")[1].split("&"):
+                k, _, v = kv.partition("=")
+                qs[k] = v
+        if path.startswith("/api/") and not self._auth_ok(qs):
+            self._json({"error": "unauthorized — send header X-Translator-Token (or ?token=)"}, 401)
+            return
         try:
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             msg = BytesParser(policy=EMAIL_POLICY).parsebytes(
-                b"Content-Type: " + self.headers.get("Content-Type", "").encode() + b"\r\n\r\n"
-                + self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                b"Content-Type: " + self.headers.get("Content-Type", "").encode() + b"\r\n\r\n" + raw)
         except Exception as e:
-            self._json({"error": f"bad multipart: {e}"}, 400)
+            self._json({"error": f"bad request body: {e}"}, 400)
             return
 
         fields, files = {}, []
@@ -453,8 +490,13 @@ class Handler(BaseHTTPRequestHandler):
                                      "jobs run on the TRANSLATOR slot — start webui.py without "
                                      "--librarian and use its URL."}, 400)
                 return
+            # accept BOTH raw application/json and multipart field json= (extension-friendly)
+            ctype = (self.headers.get("Content-Type") or "").lower()
             try:
-                body = json.loads(fields.get("json") or "{}")
+                if ctype.startswith("application/json"):
+                    body = json.loads(raw.decode("utf-8", "replace"))
+                else:
+                    body = json.loads(fields.get("json") or "{}")
             except Exception:
                 self._json({"error": "bad json body"}, 400)
                 return
@@ -641,8 +683,15 @@ footer{border-top:1px solid var(--line);padding:14px;text-align:center;font-size
 const $=id=>document.getElementById(id);
 const SLOT='/*SLOT*/';
 let queue=[],jobId=null,timer=null;
+// optional token auth: server started with --token → send header on every API call
+const tok=()=>localStorage.getItem('mt_token')||'';
+async function afetch(u,opt){
+  const r=await fetch(u,{...opt,headers:{...(opt&&opt.headers||{}),...(tok()?{'X-Translator-Token':tok()}:{})}});
+  if(r.status===401){const t=prompt('Translator API token:');if(t){localStorage.setItem('mt_token',t);return afetch(u,opt)}}
+  return r;
+}
 const fmt=n=>n>1048576?(n/1048576).toFixed(1)+' MB':n>1024?(n/1024).toFixed(0)+' KB':n+' B';
-fetch('/api/info').then(r=>r.json()).then(info=>{
+afetch('/api/info').then(r=>r.json()).then(info=>{
   $('mode').textContent=info.mode;
   if(info.endpoint){$('ep').textContent='endpoint: '+info.endpoint.replace(/^https?:\/\//,'').slice(0,34);$('ep').classList.add('on');}
   else $('ep').textContent='endpoint: NOT SET — paste URL in settings';
@@ -674,7 +723,7 @@ $('run').onclick=()=>{
   fd.append('render',$('render').checked);
   fd.append('force_scan',$('fscan').checked);
   $('run').disabled=true;$('run').textContent='Working…';
-  fetch('/api/start',{method:'POST',body:fd}).then(r=>r.json()).then(j=>{
+  afetch('/api/start',{method:'POST',body:fd}).then(r=>r.json()).then(j=>{
     if(j.error){showErr(j.error);reset();return}
     jobId=j.id;timer=setInterval(poll,1500);
   }).catch(e=>{showErr(e);reset()});
@@ -682,7 +731,7 @@ $('run').onclick=()=>{
 function showErr(m){const e=$('err');e.textContent=m;e.style.display='block'}
 function reset(){$('run').disabled=false;$('run').textContent='▶ Translate'}
 function poll(){
-  fetch('/api/status?id='+jobId).then(r=>r.json()).then(s=>{
+  afetch('/api/status?id='+jobId).then(r=>r.json()).then(s=>{
     $('log').textContent=s.log.join('\n')||'…';$('log').scrollTop=9e9;
     const done=s.files.filter(f=>f.state==='done'||f.state==='error').length;
     const tot=s.files.length||1;
@@ -741,7 +790,7 @@ $('libsave').onclick=()=>{
   const fd=new FormData();
   fd.append('library_dir',$('libdir').value.trim());
   fd.append('index_path',$('libidx').value.trim());
-  fetch('/api/config',{method:'POST',body:fd}).then(()=>loadLib());
+  afetch('/api/config',{method:'POST',body:fd}).then(()=>loadLib());
 };
 function renderLib(items){
   $('licount').textContent=items.length;
@@ -755,7 +804,7 @@ function renderLib(items){
   });
 }
 function loadLib(){
-  fetch('/api/library').then(r=>r.json()).then(d=>{
+  afetch('/api/library').then(r=>r.json()).then(d=>{
     if(d.error){$('lib').textContent=d.error;return}
     if(d.library_dir&&!$('libdir').value)$('libdir').value=d.library_dir;
     libItems=d.items;sel.clear();
@@ -768,12 +817,12 @@ $('libgo').onclick=()=>{
     scope:$('libfull').checked?'full':'cover',
     endpoint:$('endpoint').value.trim(),staff:$('staff').value.trim()}));
   $('libgo').disabled=true;$('libgo').textContent='Working…';
-  fetch('/api/library/translate',{method:'POST',body:fd}).then(r=>r.json()).then(j=>{
+  afetch('/api/library/translate',{method:'POST',body:fd}).then(r=>r.json()).then(j=>{
     if(j.error){showErr(j.error);$('libgo').textContent='Translate selected → sidecars';return}
     jobId=j.id;sel.clear();
     document.querySelectorAll('#tabs button')[0].click();
     timer=setInterval(()=>{
-      fetch('/api/status?id='+jobId).then(r=>r.json()).then(s=>{
+      afetch('/api/status?id='+jobId).then(r=>r.json()).then(s=>{
         $('log').textContent=s.log.join('\n');$('log').scrollTop=9e9;
         const done=s.files.filter(f=>f.state!=='running').length,tot=s.files.length||1;
         $('bar').firstElementChild.style.width=Math.round(done/tot*100)+'%';
@@ -800,6 +849,8 @@ def main():
     ap.add_argument("--port", type=int, default=5002)
     ap.add_argument("--bind", default="0.0.0.0")
     ap.add_argument("--url", help="KoboldCpp endpoint (blank = auto-detect localhost:5001 / env / json)")
+    ap.add_argument("--token", help="require X-Translator-Token header (or ?token=) on /api/* "
+                                    "requests — recommended for public tunnels")
     ap.add_argument("--librarian", action="store_true",
                     help="enable the Library tab (needs library_dir + index.json via Settings)")
     a = ap.parse_args()
