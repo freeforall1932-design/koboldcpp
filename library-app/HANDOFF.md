@@ -106,46 +106,46 @@ EOF
 
 | Thing | Value |
 |---|---|
-| Working branch | `arena/8ce23fba-koboldcpp` (branched from `91c5c0e8`). Earlier PR branches (`arena/e3c891f5`, `arena/4ff7e0b2`) are merged/closed. |
+| Working branch | `arena/8ce23fba-koboldcpp` → **PR #3** (https://github.com/freeforall1932-design/koboldcpp/pull/3), 8 commits `32e38af…99c3746` on base `concedo`. Earlier PR branches (`arena/e3c891f5` #1, `arena/4ff7e0b2` #2) already merged. |
 | Fork default branch | `concedo` at `91c5c0e8` = **upstream sync complete**: `LostRuins:concedo` `0704171` merged cleanly at `91c5c0e8` with **all 4 custom colab.ipynb hooks intact** (verified via the §1b integrity check). |
 | Upstream status | Synced through `0704171` (Dec 5). No pending manual Sync fork. Repo is shallow (`91c5c0e` is the shallow boundary) — fetch-by-SHA beyond it fails; use `git cat-file -p` on known commits instead. |
-| Task 1 (colab hardening) | DONE, uncommitted: cell 3 readiness poller + capability JSON + `CoLoadEmbeddings` + `--jinja` + `ApiPassword`; cell 4 = nh-dw-2.0 integration notes; cell 5 = health check with capability pills. Integrity check passes. |
-| Task 2 (librarian) | DONE, uncommitted: `librarian.py` rewritten for nh-dw-2.0 schemas (nhdw auto-detect, sidecar stage-then-promote, RGB pre-check, SSE `stream:true` chat, `--exclude-tags`, `--batch 4` ≤448px find, `--api-key`/`--mode`/`--site`/`--limit`). |
-| Task 3 (docs + tests) | DONE (pushed): README/WORKLIST/HANDOFF/WORKLOG updated to the cross-repo contract (old "Chrome extension scaffold" P1 removed); `library-app/tests/test_librarian.py` = 33 offline tests (mock SSE server + version probe + sidecar resume/staging + bad-JSON resilience + offline text-only), all green — suite now at 46 after the Feasibility MVP below. A post-push review pass fixed cell-5 raw-`api_key` printing, nhdw per-item error isolation, and offline `find --text-only`. |
-| Feasibility MVP | DONE, pushed: `.full.jsonl` rich catalog adapter (nh-dw-2.0 PR #60 contract — `detect_nhdw` prefers it, authors/genres/status/thumb_path), offline `find --author/--genre/--status` filters, `embed` → `<site>.vecs.jsonl` (L2-normalized `entry_blob`, resumable, `--force`), stage 1.2 `find --recall N` cosine top-K + `--image` describe→embed→recall (implies 60), guards for offline/missing-cache/dim-mismatch. Phase 2 (Qwen3-VL-Embedding-2B int8) explicitly deferred. |
+| Landed in PR #3 (`32e38af`…`cf8a172`) | Tasks 1–3 (colab hardening / librarian nhdw alignment / docs+tests), review pass (`cbd7332`: cell-5 api_key mask, per-item index errors, offline `--text-only`), ≤448 px context budget + `NHDW_HANDOFF.md` (`3242dfd`), `--rerank` stage 1.5 (`cf8a172`) — WORKLOG steps 1–15. |
+| Feasibility MVP (`2959548`) | `.full.jsonl` rich catalog adapter (nh-dw-2.0 PR #60 contract — `detect_nhdw` prefers it, authors/genres/status/thumb_path), offline `find --author/--genre/--status` filters, `embed` → `<site>.vecs.jsonl` (L2-normalized `entry_blob`, resumable, `--force`), stage 1.2 `find --recall N` cosine top-K + `--image` describe→embed→recall (implies 60), guards for offline/missing-cache/dim-mismatch. Phase 2 (Qwen3-VL-Embedding-2B int8) explicitly deferred. |
+| Cross-repo delivery (live both sides) | `NHDW_HANDOFF.md` filed as **nh-dw-2.0 issue #61** (`caf7023`); their **PR #60 merged to `main` at `77dfab1`** including `f3bc94f` *"Skip librarian \*.vecs.jsonl (Refs #61)"* — their main emits `.full.jsonl` + skips `.vecs.jsonl`; this branch consumes `.full.jsonl` + owns `.vecs.jsonl`. Issue #61 left open as the standing handoff reference. |
 | Verification | 46/46 offline tests pass (`python3 library-app/tests/test_librarian.py`, 0 skips with Pillow installed; the 7 Pillow-dependent tests skip cleanly otherwise). **Real-model run not done yet.** |
 
 ## 3. How to get the diff / patches (multiple ways)
 
 The web UI shows the diff on the PR page under the **"Files changed" tab**
-(https://github.com/freeforall1932-design/koboldcpp/pull/1/files). Direct downloads:
+(https://github.com/freeforall1932-design/koboldcpp/pull/3/files). Direct downloads:
 
 ```
-https://github.com/freeforall1932-design/koboldcpp/pull/1.diff
-https://github.com/freeforall1932-design/koboldcpp/pull/1.patch
-https://github.com/freeforall1932-design/koboldcpp/compare/concedo...arena/e3c891f5-koboldcpp.diff
+https://github.com/freeforall1932-design/koboldcpp/pull/3.diff
+https://github.com/freeforall1932-design/koboldcpp/pull/3.patch
+https://github.com/freeforall1932-design/koboldcpp/compare/concedo...arena/8ce23fba-koboldcpp.diff
 ```
 
-CLI: `gh pr diff 1 -R freeforall1932-design/koboldcpp > changes.diff`
+CLI: `gh pr diff 3 -R freeforall1932-design/koboldcpp > changes.diff`
 
-Offline copies are committed in **`library-app/patches/`** (covers the 4 project commits on top of
-the upstream sync `69dedbe`; the sync itself is plain upstream `concedo` content — re-fetchable):
-- `0001…0004-*.patch` — one `git format-patch` file per commit (apply with `git am *.patch`)
-- `full-changes.diff` — single combined diff of all project changes vs `69dedbe`
-  (apply with `git apply full-changes.diff`)
+(The older `library-app/patches/` offline copies predate this branch and cover the PR-#1-era
+commits only — PR #3's diff above is authoritative for everything current.)
 
 ## 4. CRITICAL: the sandbox resets itself
 
-The Arena sandbox has **wiped and reverted this working copy to base commit `f41f621` three
-times** mid-session (fresh checkout). If files look missing:
+The Arena sandbox has **wiped this working copy back to the base commit several times**
+mid-session — 4+ across branches, **twice on `arena/8ce23fba-koboldcpp`** (the Dec 9 reset hit
+after `caf7023`; recovered the same way). The remote always holds the truth. Recovery:
 
 ```bash
-git fetch origin arena/e3c891f5-koboldcpp
-git reset --hard origin/arena/e3c891f5-koboldcpp   # only if you have no local edits!
+git fetch origin arena/8ce23fba-koboldcpp
+git diff FETCH_HEAD --stat     # working tree vs the remote truth (inspect BEFORE resetting)
+git reset FETCH_HEAD           # moves the branch to the remote tip, keeps your working tree
+git status                     # verify only expected files differ, then commit + push
 ```
 
-Everything pushed to `origin/arena/e3c891f5-koboldcpp` is permanent; only the local sandbox is
-volatile. Commit + push early, push often.
+Use `git reset --hard FETCH_HEAD` only when you have NO local edits worth keeping (it
+discards them). Everything pushed to the arena branch is permanent; only the local sandbox
+is volatile. Commit + push early, push often.
 
 ## 5. Key files
 

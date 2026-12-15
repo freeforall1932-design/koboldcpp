@@ -261,6 +261,48 @@ integrity check passes. Repo is shallow at `91c5c0e` (fetch-by-SHA beyond it imp
   and skips `.vecs.jsonl`; koboldcpp PR #3 consumes `.full.jsonl` and owns `.vecs.jsonl`.
   Issue #61 left open as the standing handoff reference (close on request).
 
+### Step 19 — Dec 9, wrap-up: what mattered (final state)
+Everything below is the durable distillation of this branch — read this before WORKLOG's
+step-by-step detail (steps 1–18) or WORKLIST's task lists.
+
+**Delivered (PR #3, 8 commits `32e38af`…`99c3746`):**
+- Hardened `colab.ipynb` (readiness poller, capability JSON + masked `api_key`,
+  `CoLoadEmbeddings`, `--jinja`, `ApiPassword`) — 4 custom hooks that must survive every
+  upstream sync (HANDOFF §1b integrity check).
+- `library-app/librarian.py` — stdlib-only sidecar reading/writing nh-dw-2.0's exact
+  schemas: `index` (vision sidecar, stage-then-promote, RGB pre-check), hybrid
+  `find` (offline filters → optional `embed`/`--recall`/`--image` cosine → `--rerank`
+  windows → ≤448 px batched vision), `embed`, `tags`, `describe`, `chat`.
+- Docs as the cross-repo contract: README (paths/schemas/quickstart), NHDW_HANDOFF
+  (delivered as nh-dw-2.0 issue #61), WORKLIST/WORKLOG/HANDOFF.
+
+**Standing rules (from the user — do not regress):**
+1. **Vision only, NEVER OCR** (system prompts say so; nh-dw side owns the same rule).
+2. **No duplicate extension in this repo** — UI lives in nh-dw-2.0 `library.html`, plain CORS.
+3. **Scale correction:** libraries are thousands–tens of thousands; *context is per-request
+   working memory and never holds the library*. All N flows through bounded stages:
+   offline filters (0 tok) → optional recall (1 embeddings call, ranking local) →
+   `--rerank` ≤200-item windows → vision ≤4 imgs. Size changes CALL COUNTS, never context.
+4. **Metadata (`.full.jsonl`) is the authoritative index**; the VLM never names from memory —
+   retrieval-augmented only. Recall may be approximate; rerank/vision/the human clean up.
+5. **Builds were assessment-gated** — code only after explicit go-ahead ("build the MVP").
+
+**Key numbers:** suite **46/46** offline tests · every image **≤448 px** · `RERANK_CHUNK=200`
+(≈ ≤14k tok) · default `--recall` 60 · KV: 16k ≈ 2.4 GB (index/find) vs 32k ≈ 4.8 GB
+(Task mode) · 8B Q6_K primary, Q5_K_M ≈ −1 GB headroom option · snowflake co-load ~33 MB.
+
+**Cross-repo state:** their PR #60 merged (`77dfab1`) incl. `f3bc94f` `.vecs.jsonl` skip
+(Refs #61); contract live on both sides. Issue #61 = standing handoff reference (close on
+request).
+
+**What remains (WORKLIST):** P0 real-Colab run (only blocker to "make it real"), real
+interop run against a data root, Phase-8 `.pack` writer reconciliation, Phase-2
+Qwen3-VL-Embedding-2B (validate on ~200 labelled pairs first), prompt tuning against the
+real model.
+
+**Recovery:** sandbox resets happened twice — `git fetch` + `git reset FETCH_HEAD`
+(HANDOFF §4). Remote is truth; push early.
+
 ### Mock-server recipe → superseded
 The ad-hoc mock recipe below is superseded by the committed suite — run
 `python3 library-app/tests/test_librarian.py` (mock server + fixtures included).
