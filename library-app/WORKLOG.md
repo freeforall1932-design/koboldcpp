@@ -124,6 +124,17 @@ review pass + PR + docs on 2026-12-05. Branch: `arena/e3c891f5-koboldcpp` (fork 
   fixed: PIL Image name missing in _panel_height, librarian keys basename-stripped ("a b/thumb.jpg"
   → "thumb.jpg"), sidecar filename mapping (out_stem), run_translation_job indentation rewrite.
 
+### Step 14 — Dec 5, UI rework: two slots (Translator/Librarian), zip removed (PR #4 update)
+- Per user: removed the GIFScythe-inherited "Download all (.zip)" button + /api/download route —
+  outputs now download per file from the Results list (txt/json/png/pdf links via /api/file).
+- Renamed all UI text: title MANGA<TRANSLATOR>, header pill shows slot, panels renamed
+  ("Endpoints" with slot 1 vision / slot 2 "the Translator" dedicated model URL, "Outputs").
+- Formalized two slots: **translator** (default launch — pure go-in/go-out, own settings panels)
+  and **librarian** (--librarian — adds Library tab + Library-config panel). README/docstring
+  updated; GIFScythe kept as design-attribution line in docs only.
+- Re-tested E2E: zero zip refs in page, button wiring verified, /api/download → 404,
+  /api/file serves txt + rendered png (200 image/png), librarian flow intact.
+
 ---
 
 ### Mock-server recipe (recreate for tests)

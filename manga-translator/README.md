@@ -7,14 +7,16 @@ target language (default English).
 
 **Two ways to use it (same engine, `translate.py`):**
 
-1. **Web UI (recommended)** — `webui.py`, styled after the user's GIFScythe studio
+1. **Web UI (recommended)** — `webui.py`, design adapted from the GIFScythe prototype
    (dark zinc + lime, queue/preview/settings panes). Drop files in the browser,
-   download one zip with everything back. Two modes:
-   - **Standalone** (`python3 webui.py`): generic go-in/go-out — upload images/PDFs,
-     get translations. Works on Colab *and* locally.
-   - **Librarian** (`python3 webui.py --librarian`): adds a **Library** tab backed by
+   download each output file from the Results list. **Two slots:**
+   - **Translator** (`python3 webui.py`, default): pure go-in/go-out — upload images/PDFs,
+     get the translation files back. Works on Colab *and* locally. Two endpoint slots:
+     slot 1 = vision (KoboldCpp), slot 2 = **the Translator** — an optional dedicated
+     translation-model URL (Sakura/GalTransl) that does the translating.
+   - **Librarian** (`python3 webui.py --librarian`): adds the **Library** slot/tab backed by
      `../library-app/index.json` — browse indexed items (thumbnail + tags), select items,
-     translate their covers/sample pages, and the translations are written back into the
+     translate their covers/sample pages; translations are written back into the
      library as `<item>.<lang>.txt` sidecars + recorded in `index.json`.
 2. **CLI** — `python3 translate.py ./my_pages -o ./out --to en` (batch folders, scriptable).
 
@@ -24,7 +26,8 @@ target language (default English).
 2. Run the last cell: **🌐 (Optional) Start the Translator Web UI** — it downloads
    `webui.py` + `translate.py` to the VM, starts it on port 5002, opens a second cloudflare
    tunnel, and prints a **`🔗 TRANSLATOR WEB UI`** link.
-3. Open that link → drop images/PDFs → press **Translate** → **Download all (.zip)**.
+3. Open that link → drop images/PDFs → press **Translate** → download each file from the
+   Results list (`.txt` / `.json` / `_translated.png` / `_translated.pdf`).
 
 No changes to the KoboldCpp cells; the UI cell is optional and self-contained. (It fetches the
 tool files from `github.com/freeforall1932-design/koboldcpp` — set `GitRef` to `concedo` after

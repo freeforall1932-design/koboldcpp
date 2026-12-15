@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
-"""webui.py — Manga Translator Studio: a go-in/go-out web UI over translate.py.
+"""webui.py — Manga Translator web UI: the go-in/go-out workflow over translate.py.
 
-Design language borrowed from the user's GIFScythe browser prototype (dark zinc theme,
-lime accent, 3-pane studio: queue | preview+results | settings).
+Design language adapted from the GIFScythe browser prototype (dark zinc theme, lime
+accent, 3-pane layout: queue | preview+results | settings). The app has TWO SLOTS:
 
-Two modes, one file:
-  standalone (default): drop images/PDFs in the browser, get translated
-                        image-batch/PDF/txt/json back as a zip. Works anywhere:
-                        on Colab (next to KoboldCpp, auto-detects localhost:5001)
-                        or on your own PC (paste the trycloudflare endpoint).
-  --librarian         : adds a Library tab backed by ../library-app/index.json —
+  translator (default): pure go-in/go-out — drop images/PDFs in the browser, get the
+                        translation files back per file (txt/json + rendered
+                        _translated.png / _translated.pdf). Works anywhere: on Colab
+                        (next to KoboldCpp, auto-detects localhost:5001) or on your own
+                        PC (paste the trycloudflare endpoint). Two endpoint slots:
+                        slot 1 = vision (KoboldCpp), slot 2 = the Translator, an
+                        optional dedicated translation model URL (Sakura/GalTransl).
+  --librarian         : adds the Library slot/tab backed by ../library-app/index.json —
                         browse indexed items (thumbnail+tags), translate covers/pages,
                         writes <item>.<lang>.txt sidecars + updates the index.
 
-Run:  python3 webui.py [--port 5002] [--url KCPP_ENDPOINT] [--librarian --library-dir DIR]
+Run:  python3 webui.py [--port 5002] [--url KCPP_ENDPOINT] [--librarian]
 Requires: Python 3.9+, and translate.py in the same folder. Pillow optional (for
 rendered image/PDF outputs; preinstalled on Colab).
 """
 
 import argparse
 import base64
-import io
 import json
 import os
 import re
@@ -31,7 +32,6 @@ import threading
 import time
 import urllib.request
 import uuid
-import zipfile
 from email.parser import BytesParser
 from email.policy import default as EMAIL_POLICY
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -270,9 +270,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _html_page(self):
+        tabs = '<button class="on" data-v="translator">Translator</button>'
         if self.args.librarian:
-            return PAGE_HTML.replace("/*MODE_TABS*/", LIB_TAB).replace("/*LIBJS*/", LIB_JS)
-        return PAGE_HTML.replace("/*MODE_TABS*/", "").replace("/*LIBJS*/", "")
+            tabs += '<button data-v="library">Library</button>'
+            return PAGE_HTML.replace("/*MODE_TABS*/", tabs).replace("/*LIBJS*/", LIB_JS)
+        return PAGE_HTML.replace("/*MODE_TABS*/", tabs).replace("/*LIBJS*/", "")
 
     # ---- GET ----
     def do_GET(self):
@@ -288,7 +290,7 @@ class Handler(BaseHTTPRequestHandler):
             self._file_bytes(b, "text/html; charset=utf-8", inline=True)
         elif path == "/api/info":
             ep = resolve_endpoint(a.url)
-            info = {"mode": "librarian" if a.librarian else "standalone",
+            info = {"mode": "librarian" if a.librarian else "translator",
                     "endpoint": ep, "render": T.__dict__.get("render_translated") is not None,
                     "pillow": _pillow_available()}
             if a.librarian:
@@ -312,17 +314,6 @@ class Handler(BaseHTTPRequestHandler):
                         "files": [{k: f[k] for k in ("name", "state", "pages", "segments",
                                                     "error", "outputs")} for f in job["files"]],
                         "log": job["log"][-80:]})
-        elif path == "/api/download":
-            job = JOBS.get(qs.get("id", ""))
-            if not job:
-                self._json({"error": "unknown job"}, 404)
-                return
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-                for p in sorted(job["outdir"].glob("*")):
-                    if p.is_file() and "in" != p.name:
-                        z.write(p, arcname=p.name)
-            self._file_bytes(buf.getvalue(), "application/zip", f"translations-{job['id']}.zip")
         elif path == "/api/file":
             job = JOBS.get(qs.get("id", ""))
             name = os.path.basename(qs.get("name", ""))
@@ -528,11 +519,11 @@ footer{border-top:1px solid var(--line);padding:14px;text-align:center;font-size
 .errbox{border:1px solid #f8717155;background:#f8717112;color:#fca5a5;border-radius:9px;padding:9px;font-size:12px;margin-bottom:10px;display:none}
 </style></head><body>
 <header>
-  <h1>SCYTHE<b>TRANSLATE</b></h1>
-  <div class="tabs" id="tabs"><button class="on" data-v="studio">Studio</button>/*MODE_TABS*/</div>
+  <h1>MANGA<b>TRANSLATOR</b></h1>
+  <div class="tabs" id="tabs">/*MODE_TABS*/</div>
   <span style="flex:1"></span>
   <span class="pill" id="ep">endpoint: checking…</span>
-  <span class="pill" id="mode">standalone</span>
+  <span class="pill" id="mode">translator</span>
 </header>
 <main>
   <aside>
@@ -554,16 +545,17 @@ footer{border-top:1px solid var(--line);padding:14px;text-align:center;font-size
     </div>
     <div class="errbox" id="err"></div>
     <div class="panel" style="margin-top:12px">
-      <h3>Results · <span id="rn">0</span> <a id="zip" class="dl" style="display:none;float:right;margin-right:2px">⬇ Download all (.zip)</a></h3>
+      <h3>Results · <span id="rn">0</span></h3>
       <ul id="results"></ul>
     </div>
     <div class="panel" style="margin-top:12px"><h3>Run log</h3><div id="log">waiting…</div></div>
   </section>
   <aside>
     <div class="panel">
-      <h3>Endpoint</h3>
-      <div class="set"><label>KoboldCpp URL (blank = auto-detect)</label><input id="endpoint" type="text" placeholder="https://….trycloudflare.com"></div>
-      <div class="set"><label>Second staff — translation specialist URL (optional)</label><input id="staff" type="text" placeholder="http://localhost:5002 (Sakura/GalTransl)"></div>
+      <h3>Endpoints</h3>
+      <div class="set"><label>Slot 1 — vision endpoint (KoboldCpp, blank = auto-detect)</label><input id="endpoint" type="text" placeholder="https://….trycloudflare.com"></div>
+      <div class="set"><label>Slot 2 — the Translator (optional dedicated translation model URL)</label><input id="staff" type="text" placeholder="http://localhost:5002 (Sakura / GalTransl)"></div>
+      <p class="note">Slot 1 reads pages (vision OCR). Slot 2, if set, does the translating — a text-only specialist like Sakura/GalTransl served anywhere.</p>
       <div class="set"><label>Raster DPI (scanned PDFs)</label><input id="dpi" type="number" value="150" min="72" max="400"></div>
       <div class="set row"><input id="think" type="checkbox" style="accent-color:var(--acc)"><label style="margin:0">thinking mode (slower, denser pages)</label></div>
       <div class="set row"><input id="render" type="checkbox" checked style="accent-color:var(--acc)"><label style="margin:0">render output images / PDF (Pillow)</label></div>
@@ -571,8 +563,8 @@ footer{border-top:1px solid var(--line);padding:14px;text-align:center;font-size
       <p class="note" id="pillownote"></p>
     </div>
     <div class="panel" style="margin-top:12px">
-      <h3>Output</h3>
-      <p class="note" style="margin:0">Every file returns <b>&lt;name&gt;.txt/.json</b> plus a rendered <b>_translated.png</b> (images) or <b>_translated.pdf</b> (PDFs) — original page with the translation panel attached. Download all as one zip.</p>
+      <h3>Outputs (files come back to you)</h3>
+      <p class="note" style="margin:0">Every file returns <b>&lt;name&gt;.txt/.json</b> plus a rendered <b>_translated.png</b> (images) or <b>_translated.pdf</b> (PDFs) — original page with the translation panel attached. Download each file from the Results list.</p>
     </div>
     /*MODE_SETTINGS*/
   </aside>
@@ -584,7 +576,7 @@ footer{border-top:1px solid var(--line);padding:14px;text-align:center;font-size
     <div id="lib"></div>
   </div>
 </main></div>
-<footer>go in · go out — files processed on this VM · nothing is stored after download · part of the koboldcpp library project</footer>
+<footer>go in · go out — files processed on this VM · nothing is stored after download · translator slot of the koboldcpp library project</footer>
 <script>
 const $=id=>document.getElementById(id);
 let queue=[],jobId=null,timer=null;
@@ -638,20 +630,18 @@ function poll(){
     $('rn').textContent=s.files.length;
     $('results').innerHTML=s.files.map((f,i)=>`<li>
       <span class="st ${f.state==='done'?'ok':f.state==='error'?'err':'run'}">${f.state==='done'?'✓':f.state==='error'?'✗':'⟳'}</span>
-      <div class="nm">${f.name}<br><span style="color:#71717a">${f.state==='done'?f.pages+'p · '+f.segments+' seg · '+f.outputs.filter(o=>o.includes('translated')).join(' '):''}${f.error?'<br>'+f.error:''}</span></div>
-      ${f.state==='done'?`<a class="dl" href="/api/file?id=${jobId}&name=${encodeURIComponent(f.outputs[0])}">txt</a>`:''}
+      <div class="nm">${f.name}<br><span style="color:#71717a">${f.state==='done'?f.pages+'p · '+f.segments+' seg':''}${f.error?'<br>'+f.error:''}</span></div>
+      ${f.state==='done'?f.outputs.map(o=>`<a class="dl" href="/api/file?id=${jobId}&name=${encodeURIComponent(o)}">${o.split('.').pop()}</a>`).join(' '):''}
     </li>`).join('');
     if(s.state==='done'||s.state==='done-errors'||s.state==='error'){
       clearInterval(timer);timer=null;reset();
-      if(s.state!=='error')$('zip').href='/api/download?id='+jobId,$('zip').style.display='inline';
+      $('prog').textContent=s.state+' · done — files above are ready';
     }
   }).catch(()=>{});
 }
-$('zip').onclick=()=>setTimeout(()=>{queue=[];renderQueue();$('results').innerHTML='';$('rn').textContent=0;$('zip').style.display='none'},800);
 /*LIBJS*/
 </script></body></html>"""
 
-LIB_TAB = '<button data-v="library">Library</button>'
 LIB_SETTINGS = '''<div class="panel" style="margin-top:12px">
   <h3>Library config</h3>
   <div class="set"><label>library_dir (folder with your manga)</label><input id="libdir" type="text" placeholder="/path/to/library"></div>
@@ -709,11 +699,11 @@ $('libgo').onclick=()=>{
         $('rn').textContent=s.files.length;
         $('results').innerHTML=s.files.map(f=>`<li>
           <span class="st ${f.state==='done'?'ok':f.state==='error'?'err':'run'}">${f.state==='done'?'✓':f.state==='error'?'✗':'⟳'}</span>
-          <div class="nm">${f.name}<br><span style="color:#71717a">${f.error||''}</span></div></li>`).join('');
+          <div class="nm">${f.name}<br><span style="color:#71717a">${f.error||(f.state==='done'&&f.outputs?f.outputs.join(' '):'')}</span></div>
+          ${f.state==='done'?(f.outputs||[]).map(o=>`<a class="dl" href="/api/file?id=${jobId}&name=${encodeURIComponent(o)}">${o.split('.').pop()}</a>`).join(' '):''}</li>`).join('');
         if(s.state.startsWith('done')||s.state==='error'){
           clearInterval(timer);timer=null;
           $('libgo').disabled=false;$('libgo').textContent='Translate selected → sidecars';
-          $('zip').href='/api/download?id='+jobId;$('zip').style.display='inline';
         }
       }).catch(()=>{});
     },1500);
@@ -736,7 +726,7 @@ def main():
     globals()["PAGE_HTML"] = PAGE_HTML
     globals()["LIB_JS"] = LIB_JS
     ep = resolve_endpoint(a.url)
-    print(f"Manga Translator Studio on http://{a.bind}:{a.port}  mode={a.librarian and 'librarian' or 'standalone'}", flush=True)
+    print(f"Manga Translator on http://{a.bind}:{a.port}  slot={a.librarian and 'librarian' or 'translator'}", flush=True)
     print(f"  koboldcpp endpoint: {ep or 'NOT FOUND — paste it in the UI settings'}", flush=True)
     if a.librarian:
         cfg = load_config()

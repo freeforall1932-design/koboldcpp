@@ -25,10 +25,11 @@ Three things live on one branch:
 
 3. **`manga-translator/`** — sibling batch tool ("go in, go out"): images + PDFs in, translations
    out as **image batch / PDF** (page + translation panel) plus txt/json (JA/KO/ZH → any target,
-   NSFW-tolerant). Reuses the SAME Colab preset — no extra notebook setup. Ships a GIFScythe-styled
-   web UI (`webui.py`) in two versions: **standalone** and **--librarian** (Library tab: browse
-   index items, translate covers/pages, write sidecars + index updates). Optional "second staff"
-   (`--text-url`) for dedicated translation models (SakuraLLM/GalTransl). See its README + MODEL.md.
+   NSFW-tolerant). Reuses the SAME Colab preset — no extra notebook setup. Ships a web UI
+   (`webui.py`) with **two slots**: **Translator** (default — pure go-in/go-out upload→files-back;
+   two endpoint slots: vision + optional dedicated "the Translator" model URL) and
+   **--librarian** (adds the Library slot: browse index items, translate covers/pages, write
+   sidecars + index updates). No batch-zip — outputs download per file. See its README + MODEL.md.
 
 **Direction in one sentence:** index an offline manga library (thumbnail → description,
 attributes, auto-tags, nsfw level into `index.json`), then find lost titles from fuzzy memory
