@@ -135,6 +135,18 @@ review pass + PR + docs on 2026-12-05. Branch: `arena/e3c891f5-koboldcpp` (fork 
 - Re-tested E2E: zero zip refs in page, button wiring verified, /api/download → 404,
   /api/file serves txt + rendered png (200 image/png), librarian flow intact.
 
+### Step 15 — Dec 5, whole-series translation + nh-dw-2.0 coordination documented (PR #4 update)
+- User clarified the architecture: "nh dw" = their other repo
+  github.com/freeforall1932-design/nh-dw-2.0 — the extension/app the librarian slot's URL gets
+  pasted into (find title/thumbnail). Translator slot = translate an ENTIRE title/series;
+  standalone = the drive-thru UI for everything else.
+- Added scope="cover"|"full" to POST /api/library/translate + "whole series" checkbox in the
+  Library tab: full walks EVERY image under the item folder (capped MAX_PAGES_PER_ITEM=400),
+  out_stem flattened from relpath, sidecar aggregation unchanged. render defaults false for
+  library jobs (pass render:true in the body to get page PNGs too).
+- README: three-tier table (Librarian=find/nh-dw-2.0, Translator=whole series, Standalone=drive-thru)
+  + "Librarian API" endpoint table for the nh-dw-2.0 integration. HANDOFF §1.3 updated.
+
 ---
 
 ### Mock-server recipe (recreate for tests)

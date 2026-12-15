@@ -42,6 +42,8 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 import translate as T  # noqa: E402  (same folder)
 
+MAX_PAGES_PER_ITEM = 400  # whole-series safety cap per item
+
 JOBS = {}          # job_id -> dict(state, files[], log[], thread, outdir, ...)
 JOBS_LOCK = threading.Lock()
 CONFIG_FILE = SCRIPT_DIR / "webui_config.json"
@@ -173,7 +175,11 @@ def run_translation_job(job, items, endpoint, staff):
 
 
 def run_library_job(job, keys, endpoint, staff):
-    """Librarian mode: translate item thumbnails (+samples) and write sidecars + index updates."""
+    """Librarian mode: translate library items and write sidecars + index updates.
+
+    scope "cover" (default): cover thumbnail + registered samples per item.
+    scope "full": walk EVERY image under the item's folder — the whole title/series.
+    """
     cfg = load_config()
     library_dir = Path(cfg.get("library_dir") or "")
     index_path = Path(cfg.get("index_path") or (library_dir.parent / "index.json") if library_dir else "")
@@ -182,6 +188,7 @@ def run_library_job(job, keys, endpoint, staff):
         job_log(job, "library not configured — set library_dir/index_path in Settings")
         return
     index = json.loads(index_path.read_text(encoding="utf-8"))
+    scope = job.get("scope", "cover")
     items, item_names = [], {}  # out_stem -> library item name (for sidecar aggregation)
     for k in keys:
         rec = index["items"].get(k)
@@ -194,16 +201,32 @@ def run_library_job(job, keys, endpoint, staff):
         if not thumb_abs.is_file():
             job_log(job, f"missing thumbnail for {k}")
             continue
-        for sample in (rec.get("samples") or []):
-            sp = library_dir / sample
-            if sp.is_file():
-                stem = f"{item_name}__{Path(sample).stem}"
+        if scope == "full" and p.parent != Path("."):
+            item_dir = library_dir / p.parent
+            imgs = sorted(q for q in item_dir.rglob("*")
+                          if q.is_file() and q.suffix.lower() in T.IMAGE_EXTS
+                          and not q.name.startswith("."))
+            if len(imgs) > MAX_PAGES_PER_ITEM:
+                job_log(job, f"{item_name}: {len(imgs)} pages found, capping at {MAX_PAGES_PER_ITEM}")
+                imgs = imgs[:MAX_PAGES_PER_ITEM]
+            job_log(job, f"{item_name}: whole series — {len(imgs)} page(s) queued")
+            for q in imgs:
+                rel = q.relative_to(item_dir).with_suffix("").as_posix().replace("/", "_")
+                stem = f"{item_name}__{rel}"
                 item_names[stem] = item_name
-                items.append({"src": sp, "label": f"{item_name}/{Path(sample).name}",
+                items.append({"src": q, "label": f"{item_name}/{q.relative_to(item_dir).as_posix()}",
                               "out_stem": stem})
-        stem = f"{item_name}__cover"
-        item_names[stem] = item_name
-        items.append({"src": thumb_abs, "label": f"{item_name}/cover", "out_stem": stem})
+        else:
+            for sample in (rec.get("samples") or []):
+                sp = library_dir / sample
+                if sp.is_file():
+                    stem = f"{item_name}__{Path(sample).stem}"
+                    item_names[stem] = item_name
+                    items.append({"src": sp, "label": f"{item_name}/{Path(sample).name}",
+                                  "out_stem": stem})
+            stem = f"{item_name}__cover"
+            item_names[stem] = item_name
+            items.append({"src": thumb_abs, "label": f"{item_name}/cover", "out_stem": stem})
     if not items:
         job["state"], job["files"] = "error", []
         job_log(job, "no translatable images found for the selection")
@@ -417,9 +440,11 @@ class Handler(BaseHTTPRequestHandler):
             staff_raw = (body.get("staff") or "").strip()
             staff = probe_endpoint(staff_raw) if staff_raw else None
             keys = [str(k) for k in (body.get("keys") or [])][:200]  # index keys, not raw paths
+            scope = body.get("scope") if body.get("scope") in ("cover", "full") else "cover"
             job = new_job(tempfile.mkdtemp(prefix="mtlib_"))
             job.update({"endpoint": endpoint, "staff": staff,
-                        "to": body.get("to") or "en", "render": False})
+                        "to": body.get("to") or "en", "render": body.get("render") is True,
+                        "scope": scope})
             threading.Thread(target=run_library_job, args=(job, keys, endpoint, staff),
                              daemon=True).start()
             job_log(job, f"queued library translation for {len(keys)} item(s)")
@@ -571,8 +596,18 @@ footer{border-top:1px solid var(--line);padding:14px;text-align:center;font-size
 </main>
 <div id="librarywrap" style="display:none"><main style="grid-template-columns:1fr">
   <div class="panel">
-    <h3>Library · <span id="licount">0</span> indexed items <span style="float:right"><button class="acc" id="libgo" disabled>Translate selected → sidecars</button></span></h3>
-    <p class="note">Pick items to translate their cover + sample pages. Translations are written next to each item as <b>&lt;item&gt;.&lt;lang&gt;.txt</b> and recorded in index.json.</p>
+    <h3>Library · <span id="licount">0</span> indexed items
+      <span style="float:right">
+        <label style="font-size:11px;color:var(--mut);margin-right:12px;vertical-align:middle">
+          <input id="libfull" type="checkbox" style="accent-color:var(--acc);vertical-align:middle"> whole series (all pages)
+        </label>
+        <button class="acc" id="libgo" disabled>Translate selected → sidecars</button>
+      </span></h3>
+    <p class="note">Pick items, then translate. <b>Default:</b> cover + sample pages.
+      <b>Whole series:</b> every page in the item folder (capped at 400/item) — for reading a full
+      title, not just identifying it. Translations are written next to each item as
+      <b>&lt;item&gt;.&lt;lang&gt;.txt</b> and recorded in index.json. The librarian URL/API is what
+      you paste into the nh-dw-2.0 extension/app.</p>
     <div id="lib"></div>
   </div>
 </main></div>
@@ -684,6 +719,7 @@ function loadLib(){
 $('libgo').onclick=()=>{
   const fd=new FormData();fd.append('json',JSON.stringify({
     keys:[...sel],to:$('to').value.trim()||'en',
+    scope:$('libfull').checked?'full':'cover',
     endpoint:$('endpoint').value.trim(),staff:$('staff').value.trim()}));
   $('libgo').disabled=true;$('libgo').textContent='Working…';
   fetch('/api/library/translate',{method:'POST',body:fd}).then(r=>r.json()).then(j=>{

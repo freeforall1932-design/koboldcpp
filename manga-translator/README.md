@@ -1,5 +1,14 @@
 # Manga Translator — batch image/PDF translation ("go in, go out")
 
+Part of a three-tier setup with the [nh-dw-2.0](https://github.com/freeforall1932-design/nh-dw-2.0)
+extension/app:
+
+| Slot | What it's for | Where |
+|---|---|---|
+| **Librarian** | *Find* — "which title was that? white hair, kid in a sundress…" — browse/search the indexed library by thumbnail + tags. **Its URL is what you paste into nh-dw-2.0.** | `../library-app/` + `webui.py --librarian` |
+| **Translator** | *Read* — translate an **entire title/series** (every page, not just the cover), or any arbitrary files | `webui.py` (default slot) / `translate.py` |
+| **Standalone** | Everything outside nh-dw-2.0 — the same web UI is a drive-thru: files in → files out | same file, run anywhere |
+
 Companion to `../library-app/`. Where the librarian *indexes*, this tool *translates*:
 drop a folder of images and/or PDFs (manga pages, doujin, scanned PDFs), get translations out.
 Built for Japanese / Korean / Chinese sources — including explicit (NSFW) content — into any
@@ -16,9 +25,26 @@ target language (default English).
      translation-model URL (Sakura/GalTransl) that does the translating.
    - **Librarian** (`python3 webui.py --librarian`): adds the **Library** slot/tab backed by
      `../library-app/index.json` — browse indexed items (thumbnail + tags), select items,
-     translate their covers/sample pages; translations are written back into the
-     library as `<item>.<lang>.txt` sidecars + recorded in `index.json`.
+     translate **cover+samples** or the **whole series** (toggle; capped at 400 pages/item);
+     translations are written back into the library as `<item>.<lang>.txt` sidecars + recorded
+     in `index.json`.
 2. **CLI** — `python3 translate.py ./my_pages -o ./out --to en` (batch folders, scriptable).
+
+## Librarian API (for nh-dw-2.0)
+
+Run the librarian slot on Colab (or anywhere), and paste its public URL into the extension/app.
+It exposes this small API (all JSON, CORS-open like KoboldCpp itself):
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/extra/version` | health check (KoboldCpp-standard, proxied through the same server) |
+| `GET /api/library` | `{items:[{key,title,tags,thumb,nsfw,has_translation}], library_dir}` |
+| `GET /api/library/thumb?key=<key>` | thumbnail image bytes |
+| `POST /api/library/translate` | body `{keys:[...], to, scope:"cover"\|"full", endpoint?, staff?, render?}` → `{id}` |
+| `GET /api/status?id=<id>` | job state: files, per-file outputs/errors, log |
+| `GET /api/file?id=<id>&name=<name>` | fetch one output file (txt/json/png/pdf) |
+
+`translate.py` / `webui.py` = the engine; nh-dw-2.0 only ever needs the URLs above.
 
 ## The Colab flow (template → link → files in → files out)
 

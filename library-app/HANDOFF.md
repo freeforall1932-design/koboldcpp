@@ -28,8 +28,13 @@ Three things live on one branch:
    NSFW-tolerant). Reuses the SAME Colab preset — no extra notebook setup. Ships a web UI
    (`webui.py`) with **two slots**: **Translator** (default — pure go-in/go-out upload→files-back;
    two endpoint slots: vision + optional dedicated "the Translator" model URL) and
-   **--librarian** (adds the Library slot: browse index items, translate covers/pages, write
-   sidecars + index updates). No batch-zip — outputs download per file. See its README + MODEL.md.
+   **--librarian** (adds the Library slot: browse index items, translate **cover+samples or the
+   whole series**, write sidecars + index updates). No batch-zip — outputs download per file.
+   **The librarian slot's URL is what gets pasted into the user's
+   [nh-dw-2.0](https://github.com/freeforall1932-design/nh-dw-2.0) extension/app** (find/browse
+   titles; its API surface is documented in `manga-translator/README.md` → "Librarian API").
+   The Translator slot covers whole-series reading; the standalone slot covers everything else.
+   See its README + MODEL.md.
 
 **Direction in one sentence:** index an offline manga library (thumbnail → description,
 attributes, auto-tags, nsfw level into `index.json`), then find lost titles from fuzzy memory
