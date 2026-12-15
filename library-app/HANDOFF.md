@@ -106,7 +106,7 @@ EOF
 
 | Thing | Value |
 |---|---|
-| Working branch | `arena/8ce23fba-koboldcpp` → **PR #3** (https://github.com/freeforall1932-design/koboldcpp/pull/3), 8 commits `32e38af…99c3746` on base `concedo`. Earlier PR branches (`arena/e3c891f5` #1, `arena/4ff7e0b2` #2) already merged. |
+| Working branch | `arena/8ce23fba-koboldcpp` → **PR #3** (https://github.com/freeforall1932-design/koboldcpp/pull/3), commits `32e38af` onward (9+) on base `concedo`. Earlier PR branches (`arena/e3c891f5` #1, `arena/4ff7e0b2` #2) already merged. |
 | Fork default branch | `concedo` at `91c5c0e8` = **upstream sync complete**: `LostRuins:concedo` `0704171` merged cleanly at `91c5c0e8` with **all 4 custom colab.ipynb hooks intact** (verified via the §1b integrity check). |
 | Upstream status | Synced through `0704171` (Dec 5). No pending manual Sync fork. Repo is shallow (`91c5c0e` is the shallow boundary) — fetch-by-SHA beyond it fails; use `git cat-file -p` on known commits instead. |
 | Landed in PR #3 (`32e38af`…`cf8a172`) | Tasks 1–3 (colab hardening / librarian nhdw alignment / docs+tests), review pass (`cbd7332`: cell-5 api_key mask, per-item index errors, offline `--text-only`), ≤448 px context budget + `NHDW_HANDOFF.md` (`3242dfd`), `--rerank` stage 1.5 (`cf8a172`) — WORKLOG steps 1–15. |

@@ -265,7 +265,7 @@ integrity check passes. Repo is shallow at `91c5c0e` (fetch-by-SHA beyond it imp
 Everything below is the durable distillation of this branch — read this before WORKLOG's
 step-by-step detail (steps 1–18) or WORKLIST's task lists.
 
-**Delivered (PR #3, 8 commits `32e38af`…`99c3746`):**
+**Delivered (PR #3, commits `32e38af` onward):**
 - Hardened `colab.ipynb` (readiness poller, capability JSON + masked `api_key`,
   `CoLoadEmbeddings`, `--jinja`, `ApiPassword`) — 4 custom hooks that must survive every
   upstream sync (HANDOFF §1b integrity check).
