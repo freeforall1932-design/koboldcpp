@@ -93,6 +93,103 @@ review pass + PR + docs on 2026-12-05. Branch: `arena/e3c891f5-koboldcpp` (fork 
   authoritative copy (PR #1 .patch / merge commit 48696c6), per-session alignment notes, and
   a 10-second post-sync integrity check script. HANDOFF §2 rows refreshed to post-merge state.
 
+### Step 12 — Dec 5, manga-translator/ variant added (post manual sync)
+- User synced the fork manually (`37d258b` = upstream + project work); §1b integrity check
+  confirmed all colab custom pieces survived. Upstream HEAD now `bc74893` (fork slightly behind
+  again — normal drift).
+- New folder `manga-translator/` (PR #3): `translate.py` (batch images+PDFs → translated
+  .txt/.json; pdf text-layer fast path via pdftotext, scan path via pdftoppm+vision; optional
+  --text-url "second staff" translation endpoint), README, MODEL.md (CJK uncensored picks:
+  default = same Qwen3-VL-8B preset; orcarouter 27B / soyaakinohara Qwen4-35B-A3B-ja-fixed as
+  upgrades; SakuraLLM Sakura/GalTransl as JA→ZH text staff, CC-BY-NC-SA caveat).
+- Mock-tested: image/pdf-text/pdf-scan paths, resume, --force, staff array + per-segment
+  fallback, zero-page guard. No colab.ipynb changes (deliberate — keeps sync surface unchanged).
+
+### Step 13 — Dec 5, web UI + rendered outputs for manga-translator (PR #4 update)
+- User provided GIFScythe browser prototypes (from Google Drive: kimi + sonnet zips) as the UI
+  reference — design language: zinc-950 dark, lime-400 accent, 3-pane studio (queue | preview |
+  settings), segmented mode pills, results list + Download-all-zip, run log.
+- `manga-translator/webui.py` built: single-file stdlib server + embedded UI, two versions —
+  standalone (drop files → translated zip) and `--librarian` (Library tab from ../library-app
+  index.json: browse items by thumbnail/tags, translate covers/sample pages, write
+  `<item>.<lang>.txt` sidecars + annotate index.json).
+- Output-back-as-files: `translate.py` now renders `<name>_translated.png` (images) /
+  `<name>_translated.pdf` (PDFs) — original page + translation panel (Pillow optional,
+  --no-render to skip). v1 limitation documented: panel below page, not bubble typesetting.
+- colab.ipynb: new optional cell 6 (🌐 Translator Web UI) — downloads webui.py+translate.py from
+  the fork (GitRef param), serves port 5002, second cloudflared tunnel, prints the UI link.
+  Additive only; 1b integrity check still passes. HANDOFF §1b got a 5th custom piece.
+- Mock-tested E2E: standalone (image→png panel, scan-pdf→pdf, text-pdf→pdf, zip), librarian
+  (browse, translate, sidecars written for flat + folder items, index annotated). Bugs caught &
+  fixed: PIL Image name missing in _panel_height, librarian keys basename-stripped ("a b/thumb.jpg"
+  → "thumb.jpg"), sidecar filename mapping (out_stem), run_translation_job indentation rewrite.
+
+### Step 14 — Dec 5, UI rework: two slots (Translator/Librarian), zip removed (PR #4 update)
+- Per user: removed the GIFScythe-inherited "Download all (.zip)" button + /api/download route —
+  outputs now download per file from the Results list (txt/json/png/pdf links via /api/file).
+- Renamed all UI text: title MANGA<TRANSLATOR>, header pill shows slot, panels renamed
+  ("Endpoints" with slot 1 vision / slot 2 "the Translator" dedicated model URL, "Outputs").
+- Formalized two slots: **translator** (default launch — pure go-in/go-out, own settings panels)
+  and **librarian** (--librarian — adds Library tab + Library-config panel). README/docstring
+  updated; GIFScythe kept as design-attribution line in docs only.
+- Re-tested E2E: zero zip refs in page, button wiring verified, /api/download → 404,
+  /api/file serves txt + rendered png (200 image/png), librarian flow intact.
+
+### Step 15 — Dec 5, whole-series translation + nh-dw-2.0 coordination documented (PR #4 update)
+- User clarified the architecture: "nh dw" = their other repo
+  github.com/freeforall1932-design/nh-dw-2.0 — the extension/app the librarian slot's URL gets
+  pasted into (find title/thumbnail). Translator slot = translate an ENTIRE title/series;
+  standalone = the drive-thru UI for everything else.
+- Added scope="cover"|"full" to POST /api/library/translate + "whole series" checkbox in the
+  Library tab: full walks EVERY image under the item folder (capped MAX_PAGES_PER_ITEM=400),
+  out_stem flattened from relpath, sidecar aggregation unchanged. render defaults false for
+  library jobs (pass render:true in the body to get page PNGs too).
+- README: three-tier table (Librarian=find/nh-dw-2.0, Translator=whole series, Standalone=drive-thru)
+  + "Librarian API" endpoint table for the nh-dw-2.0 integration. HANDOFF §1.3 updated.
+
+### Step 16 — Dec 5, slot separation enforced: librarian=search-only, translator=jobs (PR #4 update)
+- User corrected the model: librarian is for SEARCHING; the translator is a SEPARATE URL that
+  does the translation job. Previously translation was wired into the librarian API — wrong.
+- Enforced: librarian slot now REFUSES /api/start and /api/library/translate (400 with hint);
+  librarian UI shows only the Library tab (search box + browse, no translate controls,
+  "Search-only" note). Translator slot (default) owns ALL translation endpoints: /api/start,
+  /api/library/translate (cover|full scope), /api/status, /api/file — plus its own Library tab
+  for whole-series jobs. New GET /api/library/search?q&tag&nsfw for nh-dw-2.0.
+- colab cell 6 rewritten: starts the Translator on 5002 (+ tunnel, link) and optionally the
+  Librarian on 5005 (+ tunnel, link) via AlsoStartLibrarian param — two URLs from one run.
+- README: split API tables (Librarian=search-only / Translator=jobs). HANDOFF §1.3 rewritten.
+- NOTE: one edit_file reported success but did not persist (_html_page tabs); caught by the
+  served-page test (both tabs on librarian page), re-applied and verified. Servers must be
+  restarted after editing webui.py (module caching).
+- Tested: API matrix (librarian 400/400/200/200; translator 200/200), tab layout per slot,
+  search (?q=sundress → Moonlit Garden; ?tag=wholesome → 2), whole-series job on translator.
+
+### Step 17 — Dec 5, nh-dw-2.0 issue #62 contract implemented (PR #4 update)
+- The nh-dw-2.0 Chromium agent opened issue #62 (handoff): asked to confirm the extension-facing
+  URL and implement CORS/health/auth/JSON-body support in webui.py.
+- Implemented + tested: (1) confirmed Translator URL = extension-facing, staff URL stays in the
+  Translator Web UI (it routes per job); (2) CORS on every response (origin echo, GET/POST/OPTIONS,
+  X-Translator-Token allowed) + OPTIONS 204 preflight + instant GET /api/extra/version
+  (KoboldCpp-shaped, no probing) alongside the slower /api/info; (3) /api/library/translate now
+  accepts raw application/json AND multipart json= field; response schemas documented in README;
+  (4) optional --token auth → X-Translator-Token header or ?token= on /api/*, 401 otherwise,
+  UI prompts + stores in localStorage (afetch wrapper on all 7 fetch calls).
+- Verified: version route 9ms; preflight 204 w/ chrome-extension origin echoed; both body styles
+  create jobs; token 401/200 matrix; page reachable without token.
+
+### Step 18 — Dec 5, nh-dw-2.0 contract CONFIRMED bilaterally (issue #62 loop closed)
+- The nh-dw-2.0 Chromium agent (branch arena/0e216a57-nh-dw-2-0) replied on issue #62 confirming
+  every contract point: Translator 5002 owns jobs incl. series; Librarian 5005 search-only (400s);
+  staff URL only in Translator Settings Slot 2; /api/extra/version = fast health (fallback to
+  /api/info on 404); CORS ok for chrome-extension:// + X-Translator-Token; raw JSON AND multipart
+  json= accepted. Chromium side: Settings saves URL+optional token locally, token sent only as
+  X-Translator-Token to the Translator URL, Librarian URLs reported as search-only, no auto
+  uploads/host permissions. 1,063 tests passed (4 pending), smoke/E2E/packaging passed.
+- **No further backend change requested** — koboldcpp side holds at 94147f9 for this handoff.
+- Remaining gate (both sides): first REAL Colab run — live tunnel URL + real token E2E; the
+  4 pending Chromium tests presumably ride on that too. Merge PR #4 first, then nh-dw-2.0
+  can pin its Translator URL flow against concedo.
+
 ---
 
 ### Step 12 — Dec 7, three-task session (branch `arena/8ce23fba-koboldcpp`, from `91c5c0e8`)
@@ -313,3 +410,57 @@ think-stripping); if "ONE specific item" → canned match_score JSON; else "gene
 Fixtures: 2 flat images (one with `.json` sidecar, one with `.txt` sidecar) + 1 folder item with
 `thumb.jpg`, `item.json` sidecar, and `samples/p01.jpg`. Then run: `index`, `index --samples`,
 resume, `tags`, `find --tags wholesome,vanilla --scan …`, `find --text-only`, `describe`, `chat`.
+
+### — PR #3 MERGED into this branch (Dec 15) — integration round
+
+`concedo` advanced to `a94c793` (PR #3 — the parallel librarian-hardening session,
+`arena/8ce23fba`). This branch merged the updated `concedo` in. Conflict surface was exactly
+as predicted: `colab.ipynb` auto-merged (their Task-1 launch hardening + this session's cell 6
+— verified intact below) and `library-app/HANDOFF.md` (resolved by hand: their cross-repo
+text as base, manga-translator/slot content re-applied, §2 table unified).
+`WORKLOG.md` auto-merged. Note it now holds TWO parallel step sequences: steps 12–18 above in
+the PR #4 sequence are manga-translator work; the `arena/8ce23fba` sequence further down
+(their steps 12–19, Dec 7–9) is the librarian session's independent numbering.
+
+Post-merge review results:
+- Their `librarian.py` (1,993 ln) landed cleanly — this branch never touched it; HANDOFF §1
+  item 2 + the MVP rows describe it. `NHDW_HANDOFF.md` (= nh-dw-2.0 issue #61) and
+  `library-app/tests/test_librarian.py` (46 offline tests) are now part of the tree.
+- `python3 library-app/tests/test_librarian.py` passes 46/46 on the merged tree — the
+  canonical librarian verification (the librarian mock recipe above stays superseded by it;
+  the `/tmp/mtest` mock rig remains the webui/translator rig).
+- colab.ipynb integrity re-checked post-merge: 7 cells; `Library Vision 8B (Library)` preset +
+  hardened launch block (`_poll_local_ready`, `CoLoadEmbeddings`, `ApiPassword` masking) +
+  nh-dw-2.0 doc cell + health-check cell + 🌐 slot cell (Translator 5002 / Librarian 5005)
+  all present; JSON valid; all code cells compile (%%html cell skipped).
+- `webui.py` / `translate.py` untouched by the merge — slot separation + issue-#62 contract
+  still exactly as verified in steps 16–18. Boot smoke re-run: librarian slot refuses
+  translation endpoints (400 + hint), translator slot serves them; `/api/extra/version`
+  instant on both slots with correct `slot=` field.
+
+### Step 19 — Dec 15, committed offline test suite for manga-translator (PR #4 update)
+
+The librarian side shipped `library-app/tests/test_librarian.py` (46 tests) with PR #3, but
+the translator half's verification still lived in the ephemeral `/tmp/mtest` rig. Added
+`manga-translator/tests/test_webui.py` — **52 offline tests** (`unittest`, mirrors the
+librarian suite's conventions: mock endpoints on ephemeral ports, temp-dir fixtures, fake
+poppler shims, Pillow-gated rendered-output tests that skip cleanly). Covers slot
+separation refusals, CORS/preflight, token matrix, the instant version route, raw-JSON vs
+multipart bodies on `/api/library/translate` (issue-#62 contract), whole-series scope +
+sidecars, upload→job→status→file flow, staff second pass, think flag, Pillow fallbacks.
+
+Result: all 52 pass with Pillow (1 inverted skip) and without Pillow (2 skips + the
+render-fallback test runs). To enable that, `webui.py` got a testability hoist: `PAGE_HTML`
+is now rendered at module import instead of inside `main()` (behavior identical).
+
+**The suite caught two real webui.py bugs on its first run — both fixed:**
+1. `/api/library/thumb` used `os.path.basename(key)`, so nested keys like
+   `Series X/thumb.jpg` collapsed to `thumb.jpg` → foldered items' thumbnails 404'd in the
+   real UI (grey boxes via onerror). Replaced with a resolve-based containment check
+   (nested keys resolve; `../` traversal still blocked).
+2. The same route never URL-decoded the key — the UI sends `encodeURIComponent` output, so
+   any key with a space or slash 404'd even when flat. Added `unquote(key)` (mirroring the
+   search route).
+
+README gained an "Offline test suite" section; HANDOFF §2's manga-translator verification
+row points at it. The `/tmp/mtest` rig is superseded for webui verification.

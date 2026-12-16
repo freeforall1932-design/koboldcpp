@@ -11,7 +11,7 @@ Cross-repo contract with **`freeforall1932-design/nh-dw-2.0`** — this fork sup
 backend, nh-dw-2.0 supplies the UI. **Do NOT build a duplicate Chrome extension here**; the
 production MV3 extension (`NHDW_Extension_v3.0.0/library.html`) lives in nh-dw-2.0 and
 connects to the Colab `*.trycloudflare.com` URL via standard browser CORS — no manifest
-`host_permissions` wildcards are wanted. Two things live on one branch:
+`host_permissions` wildcards are wanted. Three things live on one branch:
 
 1. **`colab.ipynb` (repo root)** — the official KoboldCpp Colab notebook, kept in sync with
    upstream `lostruins/koboldcpp@concedo`, plus the hardened-launch modifications:
@@ -41,17 +41,31 @@ connects to the Colab `*.trycloudflare.com` URL via standard browser CORS — no
    See `library-app/README.md` for the full cross-repo data contract,
    `library-app/MODEL.md` for model choice & alternatives.
 
+3. **`manga-translator/`** — sibling batch tool ("go in, go out"): images + PDFs in, translations
+   out as **image batch / PDF** (page + translation panel) plus txt/json (JA/KO/ZH → any target,
+   NSFW-tolerant). Reuses the SAME Colab preset — no extra notebook setup. Ships a web UI
+   (`webui.py`) with **two slots, two URLs, strictly separated**:
+   - **Librarian** (`--librarian`): **SEARCH ONLY** — browse/find items by thumbnail+tags
+     (refuses all translation endpoints). **This URL is what gets pasted into the user's
+     [nh-dw-2.0](https://github.com/freeforall1932-design/nh-dw-2.0) extension/app.**
+   - **Translator** (default): **the translation job** — separate URL; uploads via Studio, or
+     whole-series translation picked from the library (scope cover|full, cap 400 pages/item),
+     writes sidecars + index updates.
+   No batch-zip — outputs download per file. API surface for both slots documented in
+   `manga-translator/README.md`. See its README + MODEL.md.
+
 **Direction in one sentence:** index an offline manga library through nh-dw-2.0's exact
 `.jsonl` schemas (thumbnail → vtags / color_layout / attributes / description sidecar), then
 find lost titles from fuzzy memory ("English, wholesome + vanilla, white-haired kid in a
 sundress", negative tag `full color`) by tag-filtering then batched vision-scanning remaining
-thumbnails — UI stays in nh-dw-2.0.
+thumbnails — UI stays in nh-dw-2.0 (the `manga-translator/` slots in item 3 provide the
+translation + search fallback UIs).
 
 ### 1b. `colab.ipynb` maintenance contract — expect to re-align it after EVERY upstream sync
 
 Upstream edits `colab.ipynb` **constantly** (model presets come and go — proven twice already:
 the Nov sync swapped the music-model UI, the pending Dec sync touches the notebook again).
-Our fork carries **4 custom pieces** upstream doesn't know about, so every Sync fork will
+Our fork carries **5 custom pieces** upstream doesn't know about, so every Sync fork will
 conflict in exactly this file (`library-app/` can never conflict — upstream doesn't have it).
 On conflict, keep upstream's new content **and** re-apply/preserve these pieces:
 
@@ -73,6 +87,12 @@ On conflict, keep upstream's new content **and** re-apply/preserve these pieces:
    nh-dw-2.0 (integration notes)` (cell index 4, after upstream's 4 cells).
 4. **Health-check cell** — code cell titled `Show current endpoint / health check` (cell index 5;
    prints capability pills + auth note).
+5. **Translator/Librarian slots cell** (added later, cell index 6) — optional 🌐 cell that
+   downloads `manga-translator/webui.py` + `translate.py` to the VM, starts the **Translator**
+   slot (port 5002, own tunnel, prints `🔗 TRANSLATOR slot` link) and — via the
+   `AlsoStartLibrarian` param — the search-only **Librarian** slot (port 5005, own tunnel +
+   "paste into nh-dw-2.0" link). Additive — run after KoboldCpp is up; does not touch cells
+   0–5. See `../manga-translator/README.md`.
 
 Authoritative copy of our customized notebook if ever lost: **PR #1 history** —
 `https://github.com/freeforall1932-design/koboldcpp/pull/1.patch` (or the `colab.ipynb` blob in
@@ -106,13 +126,16 @@ EOF
 
 | Thing | Value |
 |---|---|
-| Working branch | `arena/8ce23fba-koboldcpp` → **PR #3** (https://github.com/freeforall1932-design/koboldcpp/pull/3), commits `32e38af` onward (9+) on base `concedo`. Earlier PR branches (`arena/e3c891f5` #1, `arena/4ff7e0b2` #2) already merged. |
-| Fork default branch | `concedo` at `91c5c0e8` = **upstream sync complete**: `LostRuins:concedo` `0704171` merged cleanly at `91c5c0e8` with **all 4 custom colab.ipynb hooks intact** (verified via the §1b integrity check). |
-| Upstream status | Synced through `0704171` (Dec 5). No pending manual Sync fork. Repo is shallow (`91c5c0e` is the shallow boundary) — fetch-by-SHA beyond it fails; use `git cat-file -p` on known commits instead. |
-| Landed in PR #3 (`32e38af`…`cf8a172`) | Tasks 1–3 (colab hardening / librarian nhdw alignment / docs+tests), review pass (`cbd7332`: cell-5 api_key mask, per-item index errors, offline `--text-only`), ≤448 px context budget + `NHDW_HANDOFF.md` (`3242dfd`), `--rerank` stage 1.5 (`cf8a172`) — WORKLOG steps 1–15. |
+| Working branch | `arena/a9d15bb6-koboldcpp` → **PR #4** (https://github.com/freeforall1932-design/koboldcpp/pull/4) — manga-translator + two-slot web UI; **based on post-#3 `concedo`** (`a94c793`, PR #3 merged Dec 15). |
+| PR #3 branch (merged) | `arena/8ce23fba-koboldcpp` — librarian hardening session, **merged into `concedo` at `a94c793`**. Earlier PR branches (`arena/e3c891f5` #1, `arena/4ff7e0b2` #2) also merged. |
+| Fork default branch | `concedo` at `a94c793` = PR #3 merge on top of the user's manual sync `37d258b` (upstream `bc74893`). All 5 custom colab.ipynb hooks intact (§1b integrity check re-run post-merge). |
+| Upstream status | Synced through `0704171`/`bc74893` (Dec 5). Heavy syncs stay **manual** (user, GitHub "Sync fork"); expect a `colab.ipynb` conflict every time — follow §1b to re-align. Repo is shallow — fetch-by-SHA beyond the boundary fails; use targeted `git fetch --depth=N origin <branch>`. |
+| Landed in PR #3 (`32e38af`…`cf8a172`) | Tasks 1–3 (colab hardening / librarian nhdw alignment / docs+tests), review pass (`cbd7332`: cell-5 api_key mask, per-item index errors, offline `--text-only`), ≤448 px context budget + `NHDW_HANDOFF.md` (`3242dfd`), `--rerank` stage 1.5 (`cf8a172`) — WORKLOG steps 1–15 (librarian sequence). |
 | Feasibility MVP (`2959548`) | `.full.jsonl` rich catalog adapter (nh-dw-2.0 PR #60 contract — `detect_nhdw` prefers it, authors/genres/status/thumb_path), offline `find --author/--genre/--status` filters, `embed` → `<site>.vecs.jsonl` (L2-normalized `entry_blob`, resumable, `--force`), stage 1.2 `find --recall N` cosine top-K + `--image` describe→embed→recall (implies 60), guards for offline/missing-cache/dim-mismatch. Phase 2 (Qwen3-VL-Embedding-2B int8) explicitly deferred. |
 | Cross-repo delivery (live both sides) | `NHDW_HANDOFF.md` filed as **nh-dw-2.0 issue #61** (`caf7023`); their **PR #60 merged to `main` at `77dfab1`** including `f3bc94f` *"Skip librarian \*.vecs.jsonl (Refs #61)"* — their main emits `.full.jsonl` + skips `.vecs.jsonl`; this branch consumes `.full.jsonl` + owns `.vecs.jsonl`. Issue #61 left open as the standing handoff reference. |
-| Verification | 46/46 offline tests pass (`python3 library-app/tests/test_librarian.py`, 0 skips with Pillow installed; the 7 Pillow-dependent tests skip cleanly otherwise). **Real-model run not done yet.** |
+| Verification (librarian) | 46/46 offline tests pass (`python3 library-app/tests/test_librarian.py`, 0 skips with Pillow installed; the 7 Pillow-dependent tests skip cleanly otherwise). **Real-model run not done yet.** |
+| Verification (manga-translator) | Committed offline suite `manga-translator/tests/test_webui.py` — 52 tests, all pass (mock vision + staff endpoints, slot refusals, CORS, token matrix, issue-#62 raw-JSON + multipart contract, whole-series, staff pass; Pillow-render tests skip cleanly without Pillow) — WORKLOG steps 13–18 + 19 (PR #4 sequence). It caught+fixed two `/api/library/thumb` bugs (basename collapse, missing URL-decode). Real-model run still pending (both halves). |
+| nh-dw-2.0 contract | **Bilaterally confirmed** on issue #62 (Chromium agent, 1,063 tests passed): Translator 5002 = jobs, Librarian = search-only, CORS + optional token + /api/extra/version. No further backend change requested for that handoff. Remaining gate: first real Colab run (live tunnel + token E2E, both sides). |
 
 ## 3. How to get the diff / patches (multiple ways)
 
@@ -127,8 +150,12 @@ https://github.com/freeforall1932-design/koboldcpp/compare/concedo...arena/8ce23
 
 CLI: `gh pr diff 3 -R freeforall1932-design/koboldcpp > changes.diff`
 
-(The older `library-app/patches/` offline copies predate this branch and cover the PR-#1-era
-commits only — PR #3's diff above is authoritative for everything current.)
+Same for PR #4: `https://github.com/freeforall1932-design/koboldcpp/pull/4.diff` /
+`.../pull/4.patch` / `gh pr diff 4`.
+
+(PR #3's diff above is authoritative for the library-app half; PR #4's diff is authoritative
+for `manga-translator/` + colab cell 6. The older `library-app/patches/` offline copies predate
+both and cover the PR-#1-era commits only.)
 
 ## 4. CRITICAL: the sandbox resets itself
 

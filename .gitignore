@@ -175,3 +175,6 @@ conda/
 
 # Jetbrains idea folder
 .idea/
+
+# personal files downloaded from connectors (not part of the repo)
+google_drive/
