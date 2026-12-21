@@ -1,0 +1,14 @@
+# Keep private artwork, generated outputs, and model weights out of Git.
+.env
+.venv/
+__pycache__/
+models/
+outputs/
+fixtures/private/
+*.safetensors
+*.gguf
+*.ckpt
+# pip build/install artifacts (B-5: `pip install -e .` egg-info, wheels)
+*.egg-info/
+build/
+dist/
