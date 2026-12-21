@@ -22,7 +22,12 @@ this folder now lives in `freeforall1932-design/koboldcpp` at
 `.github/workflows/redraw-harness.yml` in that repo. No `koboldcpp.py`
 changes were needed — the pinned inpaint contract still matches
 `sd_build_gen_payload` at line 3310. The nh-dw-2.0 call site (I-3, "For the
-nh-dw session" below) is unchanged and still lives in the nh-dw repo.
+nh-dw session" below) also landed on 2026-12-21 in that repo
+(`freeforall1932-design/nh-dw-2.0` PR #64 @ `9747646`: health-gated,
+explicit-upload-only client with status-specific error fallbacks and
+user-supplied masks; spot-verified from here, live E2E still pending
+owner GPU). It still lives only in the nh-dw repo — nothing extension-side
+was migrated into this repo.
 
 **Snapshot:** branch `arena/40185e02-dionysus`, latest checkpoint `9029de9`
 (CP-0…CP-4 done; CP-3 slot + CP-5 benchmark prepared; 127/127 unit tests,
