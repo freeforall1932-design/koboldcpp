@@ -1,0 +1,65 @@
+# redraw-harness's own CI — fresh-environment pip install of the package,
+# the offline unit suite (fake local HTTP servers only; no model, no GPU),
+# entry-point smoke tests, and config/example parse.
+# Migrated 2026-12-21 from freeforall1932-design/dionysus
+# (workbench/projects/redraw-harness/, workflow there); paths adapted to
+# this repo's redraw-harness/ folder. Matrix covers the declared
+# requires-python floor (3.11, tomllib) upward.
+
+name: redraw-harness
+
+on:
+  push:
+    paths:
+      - "redraw-harness/**"
+      - ".github/workflows/redraw-harness.yml"
+  pull_request:
+    paths:
+      - "redraw-harness/**"
+      - ".github/workflows/redraw-harness.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install the package (pip, fresh environment)
+        working-directory: redraw-harness
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+
+      - name: Unit tests (offline, fake local servers only)
+        working-directory: redraw-harness
+        run: python -m unittest discover -s tests -t .
+
+      - name: Console entry points respond
+        working-directory: redraw-harness
+        run: |
+          redraw --help
+          redraw-slot --help
+          redraw-review --help
+
+      - name: Example config parses and loads through the real loader
+        working-directory: redraw-harness
+        run: |
+          python -m json.tool config.example.json > /dev/null
+          python -c "from redraw_harness.config import load_cli_defaults, load_slot_defaults; load_cli_defaults('config.example.json'); load_slot_defaults('config.example.json'); print('config ok')"

@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>redraw review</title>
+<style>
+  :root { --bg:#14161a; --panel:#1d2026; --line:#2c313a; --fg:#e6e9ef;
+          --dim:#8b93a3; --accent:#ff4d6d; --ok:#3ddc84; --warn:#ffb020; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:13px/1.4 system-ui, sans-serif; display:flex;
+         flex-direction:column; height:100vh; overflow:hidden; }
+  header { background:var(--panel); border-bottom:1px solid var(--line);
+           padding:6px 10px; display:flex; flex-wrap:wrap; gap:8px;
+           align-items:center; position:sticky; top:0; z-index:5; }
+  button, select, input { background:#262b33; color:var(--fg);
+    border:1px solid var(--line); border-radius:6px; padding:4px 9px;
+    font:inherit; }
+  button:hover { border-color:#4a5262; cursor:pointer; }
+  button.active { background:var(--accent); border-color:var(--accent);
+                  color:#fff; }
+  button:disabled { opacity:.45; cursor:default; }
+  input[type=range] { width:110px; padding:0; }
+  input[type=text] { width:220px; }
+  #strip { display:flex; gap:3px; flex-wrap:wrap; max-width:46vw; }
+  #strip .pg { width:16px; height:16px; border-radius:4px; border:1px solid var(--line);
+               background:#2a2f38; cursor:pointer; padding:0; }
+  #strip .pg.ok { background:var(--ok); }
+  #strip .pg.failed, #strip .pg.no_mask { background:#5a3038; }
+  #strip .pg.skipped { background:#35507a; }
+  #strip .pg.flag-ok { outline:2px solid var(--ok); }
+  #strip .pg.flag-wrong { outline:2px solid var(--accent); }
+  #strip .pg.cur { border-color:#fff; border-width:2px; }
+  main { flex:1; display:flex; min-height:0; }
+  #wrap { flex:1; position:relative; min-width:0; }
+  canvas { position:absolute; inset:0; width:100%; height:100%;
+           cursor:crosshair; }
+  #status { background:var(--panel); border-top:1px solid var(--line);
+            padding:5px 10px; color:var(--dim); white-space:nowrap;
+            overflow:hidden; text-overflow:ellipsis; }
+  #status b { color:var(--fg); }
+  .lbl { color:var(--dim); }
+  #dirty { color:var(--warn); font-weight:bold; }
+</style>
+</head>
+<body>
+<header>
+  <button id="prev" title="previous page (←)">◀</button>
+  <span id="pageinfo">–</span>
+  <button id="next" title="next page (→)">▶</button>
+  <div id="strip"></div>
+  <button id="flagok" title="mark page correct">✓ ok</button>
+  <button id="flagbad" title="mark page wrong">✗ wrong</button>
+  <span class="lbl">|</span>
+  <label class="lbl"><input type="checkbox" id="showres"> result</label>
+  <label class="lbl"><input type="checkbox" id="showmask" checked> mask</label>
+  <span class="lbl">|</span>
+  <select id="tool">
+    <option value="brush">🖍 brush</option>
+    <option value="eraser">eraser</option>
+    <option value="lasso">lasso +</option>
+    <option value="lasso_eraser">lasso −</option>
+  </select>
+  <input type="range" id="size" min="2" max="160" value="24"
+         title="brush size">
+  <span id="sizelbl" class="lbl">24px</span>
+  <button id="undo" title="ctrl+z">undo</button>
+  <button id="reset">reset mask</button>
+  <button id="save">save mask<span id="dirty"></span></button>
+  <button id="automask" title="vision suggests a mask (needs --vision-url)">
+    ✨ auto-mask</button>
+  <span class="lbl">|</span>
+  <input type="text" id="prompt" placeholder="inpaint prompt (optional)">
+  <button id="runpage">▶ run page</button>
+  <button id="runall">▶▶ run all</button>
+</header>
+<main>
+  <div id="wrap"><canvas id="cv"></canvas></div>
+</main>
+<div id="status">loading…</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const cv = $("cv"), ctx = cv.getContext("2d");
+const tmp = document.createElement("canvas");
+const tctx = tmp.getContext("2d");
+
+let state = null;          // /api/state
+let detail = null;         // /api/page
+let img = new Image();     // source
+let resImg = null;         // result (or null)
+let maskImg = null;        // current server mask
+let view = {scale: 1, ox: 0, oy: 0};
+let strokePts = [];        // points being dragged (image coords)
+let lassoPts = [];         // committed lasso clicks (image coords)
+let mouseDown = false;
+let showRes = false, showMask = true;
+
+function statusMsg(html) { $("status").innerHTML = html; }
+
+async function api(path, body) {
+  const opt = body === undefined ? {} :
+    {method: "POST", headers: {"Content-Type": "application/json"},
+     body: JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  let data = null;
+  try { data = await r.json(); } catch (e) {}
+  if (!r.ok) {
+    const msg = (data && data.error) ? data.error : ("HTTP " + r.status);
+    statusMsg("<b>error:</b> " + msg);
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function setMaskFromB64(b64) {
+  return new Promise(resolve => {
+    const im = new Image();
+    im.onload = () => { maskImg = im; draw(); resolve(); };
+    im.src = "data:image/png;base64," + b64;
+  });
+}
+
+function loadImage(target, src) {
+  return new Promise(resolve => {
+    target.onload = () => resolve(true);
+    target.onerror = () => resolve(false);
+    target.src = src;
+  });
+}
+
+// ------------------------------------------------------------- rendering
+
+function fit() {
+  const wrap = $("wrap");
+  cv.width = wrap.clientWidth; cv.height = wrap.clientHeight;
+  tmp.width = cv.width; tmp.height = cv.height;
+  draw();
+}
+
+function toImage(cx, cy) {
+  return [(cx - view.ox) / view.scale, (cy - view.oy) / view.scale];
+}
+
+function draw() {
+  const cw = cv.width, ch = cv.height;
+  ctx.fillStyle = "#101216"; ctx.fillRect(0, 0, cw, ch);
+  if (!img.src || !img.width) return;
+  view.scale = Math.min(cw / img.width, ch / img.height);
+  view.ox = (cw - img.width * view.scale) / 2;
+  view.oy = (ch - img.height * view.scale) / 2;
+  const shown = (showRes && resImg && resImg.width) ? resImg : img;
+  ctx.drawImage(shown, view.ox, view.oy,
+                img.width * view.scale, img.height * view.scale);
+  if (showMask && maskImg && maskImg.width) {
+    tctx.clearRect(0, 0, tmp.width, tmp.height);
+    tctx.drawImage(maskImg, view.ox, view.oy,
+                   img.width * view.scale, img.height * view.scale);
+    tctx.globalCompositeOperation = "source-in";
+    tctx.fillStyle = "#ff2d55";
+    tctx.fillRect(0, 0, tmp.width, tmp.height);
+    tctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 0.35;
+    ctx.drawImage(tmp, 0, 0);
+    ctx.globalAlpha = 1;
+  }
+  // provisional brush stroke
+  if (strokePts.length) {
+    ctx.strokeStyle = $("tool").value === "eraser" ? "#4da3ff" : "#ff4d6d";
+    ctx.lineWidth = Math.max(2, +$("size").value * view.scale);
+    ctx.lineCap = ctx.lineJoin = "round";
+    ctx.beginPath();
+    strokePts.forEach(([x, y], k) => {
+      const px = view.ox + x * view.scale, py = view.oy + y * view.scale;
+      k ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+    });
+    if (strokePts.length === 1) {
+      const [x, y] = strokePts[0];
+      ctx.lineTo(view.ox + x * view.scale + .01, view.oy + y * view.scale);
+    }
+    ctx.stroke();
+  }
+  // lasso preview
+  if (lassoPts.length) {
+    ctx.strokeStyle = "#ffd54a"; ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    lassoPts.forEach(([x, y], k) => {
+      const px = view.ox + x * view.scale, py = view.oy + y * view.scale;
+      k ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+    });
+    ctx.stroke(); ctx.setLineDash([]);
+    const [hx, hy] = lassoPts[lassoPts.length - 1];
+    ctx.fillStyle = "#ffd54a";
+    ctx.fillRect(view.ox + hx * view.scale - 3,
+                 view.oy + hy * view.scale - 3, 6, 6);
+  }
+}
+
+// ------------------------------------------------------------- navigation
+
+function renderStrip() {
+  const strip = $("strip");
+  strip.innerHTML = "";
+  state.pages.forEach(p => {
+    const b = document.createElement("button");
+    b.className = "pg " + p.status +
+      (p.flag ? " flag-" + p.flag : "") +
+      (p.i === state.current ? " cur" : "");
+    b.title = `${p.i + 1}. ${p.source} — ${p.status}` +
+              (p.flag ? " (" + p.flag + ")" : "");
+    b.onclick = () => select(p.i);
+    strip.appendChild(b);
+  });
+}
+
+function renderInfo() {
+  const p = state.pages[state.current];
+  if (!p) { $("pageinfo").textContent = "no pages"; return; }
+  $("pageinfo").innerHTML =
+    `<b>${p.i + 1}/${state.pages.length}</b> ${p.source} ` +
+    `<span class="lbl">[${p.status}${p.has_result ? " → result" : ""}]</span>` +
+    (p.dirty ? ` <span id="dirty">●</span>` : "") +
+    (p.mask_source ? ` <span class="lbl">mask:${p.mask_source}</span>` : "");
+  $("flagok").classList.toggle("active", p.flag === "ok");
+  $("flagbad").classList.toggle("active", p.flag === "wrong");
+}
+
+async function select(i) {
+  await api("/api/select", {i});
+  state.current = i;
+  await loadPage(i);
+}
+
+async function loadPage(i) {
+  lassoPts = []; strokePts = [];
+  detail = await api("/api/page?i=" + i);
+  await loadImage(img, "/img/source?i=" + i);
+  resImg = new Image();
+  const ok = await loadImage(resImg, "/img/result?i=" + i);
+  if (!ok) resImg = null;
+  const m = await fetch("/img/mask?i=" + i);
+  if (m.ok) {
+    const blob = await m.blob();
+    maskImg = await createImageBitmap(blob);
+  } else maskImg = null;
+  renderStrip(); renderInfo(); draw();
+  statusMsg(`page <b>${i + 1}</b> ${detail.source} — ` +
+            `draw the mask over what's wrong, then <b>run page</b>. ` +
+            `Keys: ← → page · o peek · m mask · ctrl+z undo · dbl-click closes lasso`);
+}
+
+// ------------------------------------------------------------- mask tools
+
+async function pushOp(tool, points, radius) {
+  try {
+    const r = await api("/api/mask/op",
+      {i: state.current, tool, points, radius});
+    await setMaskFromB64(r.mask);
+    state.pages[state.current].dirty = true;
+    renderInfo();
+  } catch (e) { /* status already shown */ }
+}
+
+cv.addEventListener("mousedown", ev => {
+  if (ev.button !== 0 || !detail) return;
+  const rect = cv.getBoundingClientRect();
+  const p = toImage(ev.clientX - rect.left, ev.clientY - rect.top);
+  const tool = $("tool").value;
+  if (tool === "lasso" || tool === "lasso_eraser") {
+    lassoPts.push(p); draw(); return;
+  }
+  mouseDown = true; strokePts = [p]; draw();
+});
+cv.addEventListener("mousemove", ev => {
+  if (!mouseDown) return;
+  const rect = cv.getBoundingClientRect();
+  strokePts.push(toImage(ev.clientX - rect.left, ev.clientY - rect.top));
+  draw();
+});
+window.addEventListener("mouseup", async () => {
+  if (!mouseDown) return;
+  mouseDown = false;
+  const pts = strokePts; strokePts = [];
+  if (pts.length) await pushOp($("tool").value, pts, +$("size").value);
+  else draw();
+});
+cv.addEventListener("dblclick", async () => {
+  const tool = $("tool").value;
+  if ((tool === "lasso" || tool === "lasso_eraser") && lassoPts.length >= 3) {
+    const pts = lassoPts; lassoPts = [];
+    await pushOp(tool, pts, 1);
+  }
+});
+
+// ------------------------------------------------------------- actions
+
+async function reloadState() {
+  state = await api("/api/state");
+  if (state.current >= state.pages.length)
+    state.current = Math.max(0, state.pages.length - 1);
+  renderStrip(); renderInfo();
+  return state;
+}
+
+$("prev").onclick = () => select(Math.max(0, state.current - 1));
+$("next").onclick = () =>
+  select(Math.min(state.pages.length - 1, state.current + 1));
+$("flagok").onclick = () => flag("ok");
+$("flagbad").onclick = () => flag("wrong");
+async function flag(f) {
+  const p = state.pages[state.current];
+  const next = p.flag === f ? null : f;
+  const updated = await api("/api/flag", {i: p.i, flag: next});
+  state.pages[state.current] = updated;
+  renderStrip(); renderInfo();
+}
+$("showres").onchange = e => { showRes = e.target.checked; draw(); };
+$("showmask").onchange = e => { showMask = e.target.checked; draw(); };
+$("size").oninput = e => { $("sizelbl").textContent = e.target.value + "px"; };
+
+$("undo").onclick = doUndo;
+async function doUndo() {
+  const r = await api("/api/mask/undo", {i: state.current});
+  await setMaskFromB64(r.mask);
+  state.pages[state.current].dirty = r.dirty;
+  renderInfo();
+}
+$("reset").onclick = async () => {
+  const r = await api("/api/mask/reset", {i: state.current});
+  await setMaskFromB64(r.mask);
+  state.pages[state.current].dirty = false;
+  state.pages[state.current].mask_source = r.source;
+  renderInfo();
+};
+$("save").onclick = async () => {
+  const r = await api("/api/mask/save", {i: state.current});
+  state.pages[state.current].dirty = false;
+  state.pages[state.current].mask_source = r.mask_source;
+  state.pages[state.current].has_mask = true;
+  renderInfo();
+  statusMsg(`saved mask → <b>${r.path}</b> ` +
+            `(bbox ${r.bbox ? r.bbox.join(",") : "empty"})`);
+};
+$("automask").onclick = async () => {
+  statusMsg("asking vision…");
+  const r = await api("/api/automask", {i: state.current});
+  await setMaskFromB64(r.mask);
+  state.pages[state.current].dirty = true;
+  renderInfo();
+  const n = r.suggestion.regions.length;
+  statusMsg(`<b>auto-mask:</b> ${n} region(s) suggested — review the red ` +
+            `overlay, adjust, then <b>save mask</b> / <b>run page</b>`);
+};
+$("runpage").onclick = async () => {
+  statusMsg("running page…");
+  const r = await api("/api/run/page",
+    {i: state.current, prompt: $("prompt").value || null});
+  await loadPage(state.current);
+  await reloadState();
+  if (r.status === "ok")
+    statusMsg(`<b>ok</b> verified (changed outside: ${r.changed_outside}) ` +
+              `→ ${r.output} in ${r.elapsed_s}s`);
+  else
+    statusMsg(`<b>failed:</b> ${r.error_type}: ${r.error}`);
+};
+$("runall").onclick = async () => {
+  try {
+    await api("/api/run/all", {});
+  } catch (e) { return; }
+  pollRun();
+};
+async function pollRun() {
+  const s = await api("/api/run/status");
+  if (s.running) {
+    const last = s.tail.length ? s.tail[s.tail.length - 1] : "starting…";
+    statusMsg(`<b>run all…</b> ${last}`);
+    setTimeout(pollRun, 1200);
+  } else {
+    await reloadState();
+    await loadPage(state.current);
+    statusMsg(`<b>run all finished</b> (exit ${s.exit_code}) — ` +
+              (s.tail.slice(-3).join(" · ") || "no output"));
+  }
+}
+
+window.addEventListener("keydown", ev => {
+  if (ev.target.tagName === "INPUT") return;
+  if (ev.key === "ArrowLeft") $("prev").click();
+  else if (ev.key === "ArrowRight") $("next").click();
+  else if (ev.key === "o") { showRes = !showRes;
+    $("showres").checked = showRes; draw(); }
+  else if (ev.key === "m") { showMask = !showMask;
+    $("showmask").checked = showMask; draw(); }
+  else if ((ev.ctrlKey || ev.metaKey) && ev.key === "z") {
+    ev.preventDefault(); doUndo();
+  } else if (ev.key === "Enter" && lassoPts.length >= 3) {
+    $("cv").dispatchEvent(new Event("dblclick"));
+  }
+});
+window.addEventListener("resize", fit);
+
+(async function init() {
+  await reloadState();
+  if (!state.pages.length) { statusMsg("no pages found"); return; }
+  fit();
+  await loadPage(state.current);
+})();
+</script>
+</body>
+</html>
