@@ -14,9 +14,28 @@ synthetic-damage benchmark; 209 unit tests green against fake local HTTP
 servers); no live model call, no slot wiring, no GPU measurement yet.
 Plan: [PLAN.md](PLAN.md) · Worklist: [BACKLOG.md](BACKLOG.md).
 
-**Date:** 2026-12-16
+**Date:** 2026-12-16 · **Migrated into this repo:** 2026-12-21
 
-**Scope:** standalone tool that can also be called by a larger project.
+> **Migration note (2026-12-21):** this folder was vendored from
+> `freeforall1932-design/dionysus` (`workbench/projects/redraw-harness/`,
+> latest redraw commit `7e4d5ee56`, merged there at `d5cf63a`) into
+> `redraw-harness/` here — the same pattern as `manga-translator/` and
+> `library-app/` — so the Colab notebook can fetch and launch it. The
+> dionysus copy remains the upstream original; keep the two in sync manually.
+
+**Scope — boundary, do not mix up (koboldcpp migration):**
+
+| Part | Where it lives | In this migration? |
+|---|---|---|
+| **Plugin slot for nh-dw** — `redraw_harness.server` (`redraw-slot`, port 5010, `POST /api/redraw`) + the Colab launcher cell in this repo's `colab.ipynb` | **here** (`redraw-harness/`) | ✅ migrated |
+| **Standalone tool** — `redraw` folder CLI (`cli.py`), `redraw-review` app (`app.py`/`review.html`), benchmark/fixtures/vision | **here** (`redraw-harness/`) | ✅ migrated |
+| **nh-dw part** — the extension itself: Redraw slot URL/token settings field, `fetch` call site, UI, `manifest.json` (task I-3) | **`freeforall1932-design/nh-dw-2.0` only** | ❌ **not here — do not add it to this repo** |
+
+This repo only provides the slot process + standalone tool and documents the
+HTTP contract for the extension side ([INTEGRATION.md](INTEGRATION.md),
+"For the nh-dw session"). Per decision D-5 the slot stays a standalone
+process — it is **not** folded into `koboldcpp.py` or any web UI in this
+repo, and no extension code lives here.
 
 ## Goal
 
