@@ -324,3 +324,41 @@ interpolation was gated behind an operator RVE backend. Both fixed
 
 Still not verified: minterpolate vs RIFE quality/speed on real
 footage (V-14), GPU interpolation through the slot, and §8/§11 items.
+
+---
+
+## 14. Update 2026-12-25 (5) — content models, quality tiers, Colab odds, model landscape
+
+Owner bundle: *specific model per content (anime…)*, *format/encoding
+choice like AV1 + high quality with auto-calculated sizing (no
+bitrate tinkering)*, *ETA + hardware/crash estimate for the Colab
+wait*, *find every upscale/interpolation model incl. LLM-based for
+sub-30 fps anime*, and *why FSR realtime but not offline video?*
+Shipped (PLAN §12, RESEARCH §13): - `content_type` +
+`runbook.MODEL_RECOMMENDATIONS` (verified models only; anime /
+live-action / manga / manhwa families), lint crossover warnings,
+drive-thru per-upload `upscale_model` honoured only where runnable
+(RVE backend, or operator `{model}` template — new placeholder in
+`image_upscale` + CLI `--upscale-model`), refused plainly otherwise.
+- `quality=high|balanced|compact` everywhere (plan/CLI/drive):
+  `encode.QUALITY_PROFILES` auto-selects CRF/CQ + preset per encoder
+  (AV1/VP9 now get tier CRF instead of bare pass-through; NVENC gets
+  explicit CQ). No bitrate field exists. RVE path warns the tier
+  doesn't apply there.
+- `estimate.py`: pre-flight heuristic per job (Colab-T4-class
+  reference, verdict + reasons, runbook scratch minimums, VRAM risk
+  by per-frame/band megapixels, sub-30 fps quality note; learned-
+  model time honestly unestimated) + measured live
+  `elapsed_seconds`/`eta_seconds` in the job payload and page
+  (progress bar + ETA + estimate line while waiting).
+- RESEARCH §13: full landscape (wired vs reachable vs research-only:
+  FILM/IFRNet/FLAVR/DAIN-class, SVFI Tariff/DRBA/UMSS, AnimeSR,
+  BasicVSR++/RealBasicVSR, waifu2x, Anime4K, VEnhancer/STAR/SUPIR
+  diffusion — rejected for fidelity/VRAM with reasons) + FSR answer
+  (engine motion-vectors/depth/jitter/HUD-less inputs don't exist in
+  files; latency-vs-fidelity; base-rate assumptions). External
+  integration candidates are backlog V-15; first real run feeding
+  measured numbers back is V-16.
+- Tests: 190 green (161 + 29 new incl. estimator rules, quality
+  profiles per encoder, content lint, `{model}` substitution, drive
+  refusals, live high-quality round-trip).

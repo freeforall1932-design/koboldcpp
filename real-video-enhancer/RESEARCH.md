@@ -222,8 +222,8 @@ nh-dw-side button — can speak it):
 
 | Call | Body / params | Returns |
 |---|---|---|
-| `POST /api/jobs` | multipart: `file` part (video mp4/mkv/mov/webm/avi/m4v or image png/jpg/webp/bmp) + optional enum fields `video_encoder`, `audio_encoder`, `subtitle_encoder`, `output_container` (mkv/mp4), `scale` (1–4), `interpolate_mode` (`none`\|`ffmpeg`\|`rve`) + `interpolate_factor` (ffmpeg: 2–4; optional absolute `interpolate_fps`), `interpolate_model` (rve mode / legacy shorthand), image: `format`, `strip_height` | `201 {id, state, kind, filename}`; 400 validation (incl. RVE interpolation without a configured backend, or ffmpeg+rve together), 401 token, 413 over cap |
-| `GET /api/jobs?id=` | — | `{state: queued\|running\|done\|error, progress 0..1, warnings, fields, output_name, output_size, probe, error, log_tail}` (`fields.target_fps` for minterpolate jobs) |
+| `POST /api/jobs` | multipart: `file` part (video mp4/mkv/mov/webm/avi/m4v or image png/jpg/webp/bmp) + optional enum fields `video_encoder`, `audio_encoder`, `subtitle_encoder`, `output_container` (mkv/mp4), `scale` (1–4), `quality` (`high`\|`balanced`\|`compact` — auto CRF/CQ, never a bitrate), `content_type` (`auto`\|`anime`\|`live-action`\|`manga`\|`manhwa`), `upscale_model` (learned model — honoured only via the slot's RVE backend or an operator `{model}` upscaler; refused plainly otherwise), `interpolate_mode` (`none`\|`ffmpeg`\|`rve`) + `interpolate_factor` (ffmpeg: 2–4; optional absolute `interpolate_fps`), `interpolate_model` (rve mode / legacy shorthand), image: `format`, `strip_height` | `201 {id, state, kind, filename}`; 400 validation (incl. RVE interpolation/upscale without a configured backend, ffmpeg+learned-upscale together), 401 token, 413 over cap |
+| `GET /api/jobs?id=` | — | `{state: queued\|running\|done\|error, progress 0..1, elapsed_seconds, eta_seconds (live-measured), estimate (pre-flight heuristic), warnings, fields, output_name, output_size, probe, error, log_tail}` (`fields.target_fps` for minterpolate jobs) |
 | `GET /api/jobs/file?id=&name=` | name must equal the recorded `output_name` | the processed file (`application/octet-stream`, attachment) |
 | `DELETE /api/jobs?id=` | — | cancels the running command if any, deletes the job dir |
 | `GET /api/drive/info` | — | host capabilities: ffmpeg path/availability, cached NVENC probe, `ffmpeg_minterpolate_available`, labelled `interpolate_modes`, template quality dials, RVE backend path or null, operator-upscaler configured?, upload cap, concurrency=1 |
@@ -304,3 +304,116 @@ download probed 640×360 at **48/1 fps**, `fields.target_fps=48.0`.
 Not measured: minterpolate quality/speed vs RIFE on real footage
 (backlog V-14), and the filter's tuning knobs (`mb_size`, `me`) remain
 template defaults.
+
+## 13. Model landscape beyond the runbook + the FSR question (2026-12-25)
+
+Owner follow-ups: *specific model for specific content (anime &c.)*,
+*find every model for upscaling/interpolation — something that
+actually compensates sub-30 fps anime, LLM-based or other*, and *why
+does AMD FSR work for realtime upscale/frame interpolation but not
+video processing?* The first is now wired (content_type +
+recommendations + per-upload model choice where the slot can run it;
+quality tiers auto-size the encode with no bitrate knob). This
+section records the wider landscape honestly: what is **wired**
+(runbook-verified filenames the RVE backend/upscaler template can
+run), what is **reachable** (an operator command could run it today),
+and what is **research only** (would need a new backend — backlog
+V-15, not silently implied to work).
+
+### 13.1 Frame interpolation
+
+| Family | Examples | Status here | Sub-30 fps anime note |
+|---|---|---|---|
+| RIFE 4.x | runbook `rife4.18/4.22/4.25/4.6/4.7` | **wired** (RVE backend) | Fast generalist; 4.22 is the animation pick. ComfyUI-ecosystem packs circulate newer ckpt names (4.26/4.9-class) — different naming/distribution, **not** in TNTwise's verified list, so not added to the enums |
+| GMFSS | runbook `GMFSS`, `GMFSS_PRO`; external GMFSS-Fortuna builds | **wired** (runbook two) | The anime-specialist line: built to avoid RIFE's line-wobble and flat-colour boil on cel art, at much higher compute cost ([GMFSS-Interp](https://github.com/Houssemamor/GMFSS-Interp)). Fortuna variants live in other apps' ecosystems, not TNTwise filenames |
+| GIMMVFI (RAFT-based) | runbook `GIMMVFI_RAFT.pth` | **wired** | Live-action pick, realistic motion |
+| FILM (Google) | FILM VFI in ComfyUI packs | external | Strong on *large* motion gaps — relevant exactly at sub-30 fps — but slow; needs its own backend ([ComfyUI VFI guide](https://freakyjolly.com/comfyui-frame-interpolation/)) |
+| Lightweight/research VFI | IFRNet, AMT, FLAVR, STMFNet (multi-frame, ≥4 inputs), DAIN, CAIN, AdaCoF, XVFI, EMA-VFI, UPR-Net | external | Academic models, various licenses/weights; FLAVR/STMFNet-class need >2-frame context, a different pipeline shape than RIFE's pairs |
+| App ecosystems | SVFI (Tariff, DRBA, UMSS, GMFSS pg-class models) | external, app-bound | SVFI's own docs rate GMFSS pg104-class models the anime picks and note VRAM hunger at 4K+ ([SVFI model docs](https://doc.svfi.group/en/pages/vfi-models/)); their filenames are that app's, not TNTwise's |
+| Commercial | Topaz Video AI (Chronos/Adione-class), SVP | external, paid | Not integrable here; license/cost |
+| FFmpeg minterpolate | §12 | **wired** (template) | CPU fallback; weakest quality, no model needed |
+| Diffusion space-time | VEnhancer (§13.2) | external | Synthesizes motion rather than interpolating measured motion — hallucination risk on line art |
+
+**Sub-30 fps anime, honestly:** no model recovers motion that was
+never drawn. Anime is commonly produced on twos/threes (12 or 8 unique
+drawings per 24 fps container), so (a) duplicate-frame awareness and
+scene-cut handling matter as much as the network — interpolating a
+held frame produces nothing, interpolating across a cut ghosts;
+(b) the per-step motion gap is 2–3× a 60 fps source, so step ×2
+(GMFSS_PRO or rife4.22, scene detection on) beats one ×4 leap;
+(c) cadence-aware tools (SVFI's anime models, GMFSS-Fortuna builds)
+explicitly keep linear background motion linear while leaving
+character timing alone — again external-only today.
+
+### 13.2 Upscaling / video super-resolution
+
+| Family | Examples | Status here | Note |
+|---|---|---|---|
+| Runbook SPAN/ESRGAN set | AnimeJaNai, ModernSpanimation, Nomos, BHI, conservative (RESEARCH §2) | **wired** (RVE backend per-frame; operator command for stills) | Per-frame still models: no temporal awareness → some flicker on video is inherent |
+| Real-ESRGAN family | x4plus, x4plus-anime-6B, x2plus, general-x4v3 (compact) | reachable via operator `--upscale-command` | General restoration default; per-frame use flickers vs video-native models ([Real-ESRGAN vs BasicVSR++](https://www.forasoft.com/learn/ai-for-video-engineering/articles-ai/real-esrgan-basicvsr-ott-archive-upscaling)) |
+| Temporal video SR | BasicVSR++ (clean-input specialist), RealBasicVSR (degraded input), EDVR, RealViformer | external (V-15) | Propagate features across frames → stable detail; the right *shape* for video archives, but a new backend to integrate |
+| Anime video SR | **AnimeSR** (1.5M params, recurrent, trained on H.264-compressed anime clips; cleaner lines, far smaller/faster than Real-ESRGAN-class) ([AnimeSR review](https://liner.com/review/animesr-learning-realworld-superresolution-models-for-animation-videos)) | external (V-15) | Best-fit *external* candidate for anime archives specifically |
+| Stills anime | waifu2x (CNN/UNet variants) | reachable via operator command | Stills only; good for manga pages/manhwa frames |
+| Realtime shader/playback | Anime4K (hand-tuned shaders, no learned detail), mpv-AnimeJaNai ONNX/SPAN playback | external (playback, not encode) | Anime4K-class is FSR-like in spirit: fast edge work for display, not restoration for files |
+| Diffusion / LLM-adjacent | VEnhancer (space-time diffusion: ↑resolution and ↑fps together by *synthesizing* detail/motion ([arXiv](https://arxiv.org/abs/2407.07667))), STAR (text-to-video-diffusion VSR; its own README recommends ≥24 GB VRAM — a 72-frame 4× example wants ~39 GB ([STAR](https://github.com/NJU-PCALab/STAR))), SUPIR-class stills diffusion guided by a vision-language model | external, heavy | Generative ≠ restorative: invents plausible detail, can drift lines/faces, and STAR-class VRAM exceeds a Colab T4 — our estimator would (correctly) call it likely-to-fail there |
+
+**On "LLM models":** no language model does dense pixel restoration.
+Vision-language models appear in SUPIR-style stills pipelines only to
+*describe* the image so a diffusion model invents better detail —
+exactly wrong for flat-colour line art where fidelity means inventing
+as little as possible. The credible upgrades for anime are
+temporal-consistency video SR (AnimeSR/BasicVSR++ class) and
+anime-trained VFI (GMFSS class), both integration work (V-15), not a
+model download this template can honestly promise today. Per-model
+licenses vary (several community anime weights are non-commercial);
+check before any commercial use — the runbook account rules in PLAN
+§3 still govern the cloud profiles.
+
+### 13.3 Why FSR works in games but is the wrong tool for video files
+
+AMD's FidelityFX Super Resolution is not one algorithm: FSR 1 is a
+spatial sharpening upscale; FSR 2/3 upscaling is *temporal* — it
+accumulates jittered sub-pixel samples reprojected by **engine
+motion vectors**, with depth, exposure and jitter inputs the game
+hands it every frame; FSR 3 frame generation additionally consumes
+those vectors plus depth and its own optical flow, builds
+disocclusion masks, inpaints, and hands frames to a pacing swapchain
+— with the HUD rendered separately so text doesn't warp
+([GPUOpen FSR3 docs](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/super-resolution-interpolation/)).
+Driver-level AFMF is the same idea minus engine data: pure optical
+flow on finished frames, display-only.
+
+Video files invert every one of those assumptions:
+
+- **No engine metadata exists.** A decoded .mkv has no motion-vector
+  or depth buffers, no jitter sequence, no exposure, no HUD-less
+  plate — subtitles and UI are burned into the pixels. All of it must
+  be re-estimated from compressed LDR pixels (blocking, chroma
+  subsampling, grain, cadence) — which is precisely the hard problem
+  RIFE/GMFSS/minterpolate already attack.
+- **The input is finished, not renderable.** Games upscale a pristine
+  internal render (rich in aliasing detail to accumulate); video
+  upscaling starts from a *distribution* encode whose detail was
+  already thrown away — restoration, not reconstruction.
+- **Errors have different lifetimes.** A generated/displayed frame in
+  a game is replaced milliseconds later and only needs to look right
+  at 1/120 s; a wrong frame baked into a file persists, gets
+  re-encoded, and is judged frame-by-frame. Frame generation also
+  explicitly recommends a healthy base rate (~60 fps): at sub-30 fps
+  the motion gap it must bridge is exactly where it breaks — the
+  opposite of the owner's sub-30 anime case.
+- **Objective and interface differ.** FSR optimizes latency + apparent
+  fps inside a swapchain on a gaming GPU (shader passes, vendor SDK);
+  offline processing optimizes fidelity with lookahead — future
+  frames, multi-frame context, scene cuts, slicing/tiling, batch
+  disk workflow — none of which a display-pacing API offers.
+- **FSR 1's spatial pass is not learned SR.** It's a good realtime
+  edge-adaptive reshape/sharpen; it invents no detail. For anime
+  *playback* the shader class (FSR/Anime4K) is legitimately useful;
+  for making a better *file*, learned per-frame/video models plus a
+  quality encode (CRF/CQ tiers, §12) are the right tool — and
+  where FSR-style optical flow is wanted offline, minterpolate is
+  already that shape without the swapchain.
+
+So: FSR in a game player — yes; FSR as this template's video
+processor — no. The gap is not effort, it is missing inputs.

@@ -332,3 +332,72 @@ What did *not* change: naming a RIFE model in a plan still warns
 that the plain FFmpeg template does not apply it (minterpolate even
 when also requested does not count as applying it), and the GPU/RVE
 evidence gates (CP-0…) are untouched.
+
+---
+
+## 12. Right model per content, quality without bitrates, Colab odds (owner follow-up, 2026-12-25)
+
+Four owner asks landed together: *specific model for specific
+content (anime &c.)*; *choose format/encoding like AV1 at high
+quality without tinkering with bitrate — auto-calculate from
+quality*; *while waiting on the website in Colab, show estimated
+time-to-finish and estimate the hardware required / whether it will
+crash at predetermined Colab limits*; and *find every
+upscale/interpolation model, incl. LLM-based ones, that can actually
+compensate sub-30 fps anime — and why FSR works realtime but not
+here*. (The landscape/FSR research half is RESEARCH §13; this section
+records the shipping decisions.)
+
+1. **Content picks the model family — and only runnable choices are
+   offered as runnable.** `content_type`
+   (`auto|anime|live-action|manga|manhwa`) groups the verified
+   runbook models into recommendations (anime: GMFSS_PRO/rife4.22 +
+   AnimeJaNai/ModernSpanimation; live-action: RIFE 4.18/GIMMVFI +
+   Nomos/BHI; manga/manhwa stills: sharp/conservative anime weights,
+   no interpolation). Plans lint-warn on a clear family crossover.
+   Drive-thru accepts a per-upload `upscale_model` but *honours it
+   only where it can run*: RVE backend for video, an operator
+   `{model}` upscaler template for images. Naming a learned model on
+   a slot that cannot run it is a plain 400 (the interpolation rule
+   from §10, generalised) — never a silent lanczos substitution. The
+   page auto-suggests the family when content_type changes, but only
+   sets a learned model when the backend line says one is configured.
+2. **Quality is a tier, bitrate does not exist.** `quality`
+   (`high|balanced|compact`, plan + CLI + drive-thru) maps to
+   per-encoder CRF/CQ + preset profiles in
+   `encode.QUALITY_PROFILES`: high = CRF 16/slow, NVENC p6/CQ 16,
+   VP9/AV1 CRF 18; balanced = today's CRF 18/medium, NVENC p4/CQ 19;
+   compact = CRF 23/fast, NVENC p3/CQ 23 (audio 256/192/128k follows
+   the tier). This is constant-quality sizing: the encoder spends
+   bits where the picture needs them. AV1/VP9 previously passed
+   through bare (encoder-default quality); they now get the tier's
+   CRF. Lossless encoders warn that the tier has no dial for them;
+   the RVE backend path warns the tier doesn't apply (no verified
+   CRF flag upstream).
+3. **Two time numbers, never conflated.** The *pre-flight estimate*
+   (`estimate.py`, every job + probed CLI encodes) is a labelled
+   heuristic against a Colab-T4-class reference (~15 GB usable VRAM):
+   verdict (`likely_ok|caution|likely_to_fail`) with reasons —
+   4K-class learned frames, unsticed tall strips, runbook scratch
+   minimums (10/16/25 GB), hour-plus sessions, slow software
+   encoders at scale — plus rough output-size and (template-only)
+   encode-time ranges. Learned-model *inference time is explicitly
+   not estimated*: no measured throughput exists until CP-0/V-16.
+   The *live ETA* is measured from the running job's own elapsed
+   time vs progress and shown next to the progress bar while the
+   owner waits with the page open; the estimate line sits under it.
+4. **Model landscape:** RESEARCH §13 inventories the wider field
+   (FILM, IFRNet/AMT/FLAVR, DAIN-class, SVFI's Tariff/DRBA/UMSS,
+   AnimeSR, BasicVSR++/RealBasicVSR, waifu2x, Anime4K, VEnhancer,
+   STAR, SUPIR) with wired/reachable/research-only status. Headline
+   conclusions: sub-30 fps anime is bounded by cadence (held frames,
+   cut handling) more than by network choice — ×2 steps with
+   GMFSS-class animation models is the honest recipe; diffusion/LLM-
+   guided routes hallucinate detail and STAR-class VRAM (≥24 GB)
+   already exceeds a T4; and FSR is a realtime *display* system fed
+   by engine motion-vectors/depth/jitter/HUD plates that video files
+   simply do not contain, optimising latency over per-frame fidelity
+   at base rates it assumes are already healthy. Integration of the
+   credible external candidates (AnimeSR/BasicVSR++, FILM/Fortuna)
+   is backlog V-15, gated on a verified backend and per-model
+   license checks — not promised as downloads.

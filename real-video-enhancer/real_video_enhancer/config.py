@@ -28,7 +28,7 @@ __all__ = ["ConfigError", "load_slot_defaults", "load_plan_defaults"]
 #: Render-plan fields (mirrors the Dionysus linter's plan vocabulary
 #: plus the optional bookkeeping fields the shipped plans carry).
 PLAN_KEYS = {
-    "name", "description", "mode",
+    "name", "description", "mode", "content_type", "quality",
     "backend", "video_encoder", "audio_encoder", "subtitle_encoder",
     "interpolate_model", "interpolate_factor", "upscale_model",
     "scene_detect_method", "scene_detect_threshold",

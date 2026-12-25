@@ -96,6 +96,17 @@ class TestSlot(unittest.TestCase):
         self.assertIn("p1 fastest", guide["encoder_quality_template_nvenc_p"])
         self.assertEqual(payload["template_quality"]["crf"], 18)
         self.assertEqual(payload["template_quality"]["nvenc_preset"], "p4")
+        # Content/quality vocabularies + recommendations.
+        contents = {d["value"] for d in payload["content_types_labeled"]}
+        self.assertEqual(contents,
+                         {"auto", "anime", "live-action", "manga", "manhwa"})
+        anime_rec = payload["model_recommendations"]["anime"]
+        self.assertIn("GMFSS_PRO.pkl", anime_rec["interpolate_models"])
+        tiers = {d["value"]: d["label"]
+                 for d in payload["quality_tiers_labeled"]}
+        self.assertIn("NO bitrate", tiers["high"])
+        self.assertEqual(payload["quality_profiles"]["high"]["crf"], 16)
+        self.assertEqual(payload["quality_profiles"]["balanced"]["crf"], 18)
 
     def test_lint_good_and_bad_plans(self):
         status, _, raw = _request(self.base, "POST", "/api/lint",

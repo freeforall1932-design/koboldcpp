@@ -150,6 +150,10 @@ class TestDriveValidation(SlotFixture):
         modes = {d["value"] for d in info["interpolate_modes"]}
         self.assertEqual(modes, {"none", "ffmpeg", "rve"})
         self.assertEqual(info["template_quality"]["crf"], 18)
+        self.assertIn("quality_profiles", info)
+        self.assertIn("anime", info["model_recommendations"])
+        tiers = {d["value"] for d in info["quality_tiers"]}
+        self.assertEqual(tiers, {"high", "balanced", "compact"})
         self.assertGreater(info["max_upload_bytes"], 0)
 
     def test_unsupported_extension_refused(self):
@@ -203,6 +207,53 @@ class TestDriveValidation(SlotFixture):
             self.base, "DELETE", f"/api/jobs?id={payload['id']}")
         self.assertEqual(status, 200)
 
+    def test_named_upscale_model_without_backend_refused(self):
+        status, payload = post_job(
+            self.base,
+            {"upscale_model": "2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth"},
+            "clip.mp4", b"x")
+        self.assertEqual(status, 400)
+        self.assertIn("RVE backend", payload["error"])
+
+    def test_ffmpeg_mode_with_upscale_model_refused(self):
+        status, payload = post_job(
+            self.base,
+            {"interpolate_mode": "ffmpeg",
+             "upscale_model": "2x_ModernSpanimationV2.pth"},
+            "clip.mp4", b"x")
+        self.assertEqual(status, 400)
+        self.assertIn("cannot run in one job", payload["error"])
+
+    def test_invalid_quality_and_content_refused(self):
+        status, payload = post_job(
+            self.base, {"quality": "ultra"}, "clip.mp4", b"x")
+        self.assertEqual(status, 400)
+        self.assertIn("quality", payload["error"])
+        status, payload = post_job(
+            self.base, {"content_type": "cartoon"}, "clip.mp4", b"x")
+        self.assertEqual(status, 400)
+        self.assertIn("content_type", payload["error"])
+
+    def test_image_named_model_without_operator_command_refused(self):
+        status, payload = post_job(
+            self.base,
+            {"content_type": "manga",
+             "upscale_model": "2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth"},
+            "page.png", b"x")
+        self.assertEqual(status, 400)
+        self.assertIn("{model}", payload["error"])
+
+    def test_public_eta_is_measured_from_elapsed(self):
+        job = drive_mod.Job(id="x" * 4, kind="video", filename="c.mp4",
+                            src_path="/tmp/c.mp4")
+        job.state = "running"
+        job.progress = 0.5
+        job._started_at = time.monotonic() - 10
+        pub = job.public()
+        self.assertGreaterEqual(pub["elapsed_seconds"], 10)
+        self.assertLessEqual(pub["eta_seconds"], pub["elapsed_seconds"] + 2)
+        self.assertIsNone(pub["estimate"])
+
     def test_ffmpeg_encoder_name_refused_as_preset(self):
         status, payload = post_job(
             self.base, {"video_encoder": "h264_nvenc"}, "clip.mp4", b"x")
@@ -242,7 +293,8 @@ class TestDriveValidation(SlotFixture):
         for marker in ("Drive-thru", "driveFile", "/api/jobs",
                        "Upload &amp; process", "driveInterpMode",
                        "minterpolate", "numberingGuide",
-                       "48fps"):
+                       "48fps", "driveQuality", "driveUpscaleModel",
+                       "driveEstimate", "driveContent"):
             self.assertIn(marker, html)
 
 
@@ -309,6 +361,11 @@ class TestDriveThruLive(SlotFixture):
         self.assertEqual(final["output_name"], "clip_enhanced.mkv")
         self.assertGreater(final["output_size"], 0)
         self.assertEqual(final["probe"]["width"], 1280)
+        # Pre-flight estimate + live ETA fields are carried on the job.
+        self.assertIsNotNone(final["estimate"])
+        self.assertEqual(final["estimate"]["output_width"], 1280)
+        self.assertEqual(final["eta_seconds"], 0)
+        self.assertIsNotNone(final["elapsed_seconds"])
         # Wrong name is not downloadable; right name round-trips.
         status, _raw = self._download(payload["id"], "clip.mp4")
         self.assertEqual(status, 404)
@@ -345,6 +402,22 @@ class TestDriveThruLive(SlotFixture):
         out.write_bytes(raw)
         info = enc.probe_output(FFMPEG, out)
         self.assertEqual(info["r_frame_rate"], "48/1")
+
+    def test_video_quality_tier_high_roundtrip(self):
+        # Quality tier is honoured by the template (auto CRF) with no
+        # bitrate anywhere in the job fields.
+        status, payload = post_job(
+            self.base,
+            {"video_encoder": "libx264", "scale": "1",
+             "quality": "high", "content_type": "anime"},
+            "clip.mp4", Path(self.video).read_bytes())
+        self.assertEqual(status, 201, payload)
+        final = wait_job(self.base, payload["id"])
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(final["fields"]["quality"], "high")
+        self.assertEqual(final["fields"]["content_type"], "anime")
+        self.assertNotIn("bitrate", final["fields"])
+        self.assertEqual(final["probe"]["codec_name"], "h264")
 
     def test_image_drive_thru_roundtrip(self):
         status, payload = post_job(

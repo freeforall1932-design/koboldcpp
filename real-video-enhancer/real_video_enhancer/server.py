@@ -90,7 +90,8 @@ _CORS_HEADERS = {
 }
 
 _PLAN_FIELDS = (
-    "mode", "backend", "video_encoder", "audio_encoder", "subtitle_encoder",
+    "mode", "content_type", "quality",
+    "backend", "video_encoder", "audio_encoder", "subtitle_encoder",
     "interpolate_model", "interpolate_factor", "upscale_model",
     "scene_detect_method", "scene_detect_threshold",
     "output_container", "free_disk_gb", "output_size_gb", "is_4k",
@@ -136,6 +137,10 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
   <label>Mode</label><select id="mode">
     <option value="video">video (interpolate + upscale + encode)</option>
     <option value="image">image (manga page / manhwa strip upscale)</option></select>
+  <label>Content type (chooses the model family: anime ≠ live-action ≠ manga/manhwa stills)</label>
+  <select id="content_type"></select>
+  <label>Output quality (auto CRF/CQ per encoder — there is no bitrate to set)</label>
+  <select id="quality"></select>
   <label>Backend</label><select id="backend"></select>
   <label>Video encoder preset (RVE string, not an FFmpeg name; 264/265 = codec generation, not quality)</label>
   <select id="video_encoder"></select>
@@ -170,6 +175,18 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
  <input id="driveFile" type="file">
  <label>Scale (upscale magnification: 2× = double width/height; bigger = slower + larger file, not automatically better)</label><select id="driveScale">
    <option value="1">1× — no upscale (same size)</option><option value="2" selected>2× — double width/height</option><option value="3">3× — triple width/height</option><option value="4">4× — quadruple width/height (slowest, biggest)</option></select>
+ <label>Content type (anime/live-action/manga/manhwa — auto-suggests the model family below)</label><select id="driveContent">
+   <option value="auto">auto — general defaults</option>
+   <option value="anime">anime — cel animation (GMFSS/RIFE-4.22 + AnimeJaNai/ModernSpanimation)</option>
+   <option value="live-action">live-action — real footage (RIFE-4.18/GIMMVFI + Nomos/BHI)</option>
+   <option value="manga">manga — B&W pages, stills (sharp line-art models)</option>
+   <option value="manhwa">manhwa — colour webtoon strips, stills (slice with strip_height)</option></select>
+ <label>Learned upscale model (specific model for this content; needs a configured backend/upscaler on this slot — see backend line)</label>
+ <select id="driveUpscaleModel"></select>
+ <label>Output quality (auto CRF/CQ per encoder, e.g. AV1 high = CRF 18 — no bitrate to set)</label><select id="driveQuality">
+   <option value="high">high — lowest CRF/CQ + slowest preset (biggest, slowest)</option>
+   <option value="balanced" selected>balanced — template defaults (CRF 18 · NVENC p4/CQ 19)</option>
+   <option value="compact">compact — higher CRF/CQ + faster preset (smaller, faster)</option></select>
  <label>Video/audio/subtitle presets (same labelled selects as the plan builder above)</label>
  <div class="hint">Your picks above are reused for drive-thru video jobs.</div>
  <label>Frame interpolation (video only)</label><select id="driveInterpMode">
@@ -184,6 +201,7 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
  <label>Progress</label>
  <progress id="driveProg" value="0" max="100" style="width:100%"></progress>
  <div id="driveStatus" style="font-size:13px;margin-top:6px">Nothing uploaded yet.</div>
+ <div id="driveEstimate" style="font-size:12px;color:#a1a1aa;margin-top:4px"></div>
  <a id="driveDl" href="#" style="display:none;margin-top:8px;color:#a3e635;font-weight:600"></a>
  <div style="font-size:12px;color:#a1a1aa;margin-top:8px">Processing runs on the
  machine hosting this slot (ffmpeg template, or its configured RVE backend /
@@ -212,7 +230,7 @@ async function api(path, body){
 }
 function plan(){
   const num=(id)=>{const v=parseFloat($(id).value);return isNaN(v)?null:v;};
-  return {mode:$("mode").value, backend:$("backend").value, video_encoder:$("video_encoder").value,
+  return {mode:$("mode").value, content_type:$("content_type").value, quality:$("quality").value, backend:$("backend").value, video_encoder:$("video_encoder").value,
     audio_encoder:$("audio_encoder").value, subtitle_encoder:$("subtitle_encoder").value,
     interpolate_model:$("interpolate_model").value,
     interpolate_factor:parseInt($("interpolate_factor").value||"2",10),
@@ -243,6 +261,9 @@ $("encodeBtn").onclick=async()=>{
 (async()=>{
   const{r,j}=await api("/api/presets",null);
   if(!r.ok){show("could not load /api/presets",j,false);return;}
+  fill("content_type",j.content_types_labeled||["auto"],"auto");
+  fill("quality",j.quality_tiers_labeled||["balanced"],"balanced");
+  fill("driveUpscaleModel",[{value:"none",label:"none — no learned upscale model (lanczos/scale only depends on path)"},...(j.upscale_models_labeled||j.upscale_models)],"none");
   fill("backend",j.backends_labeled||j.backends,"pytorch");
   fill("video_encoder",j.video_encoders_labeled||j.video_encoder_presets,"libx264");
   fill("audio_encoder",j.audio_encoders_labeled||j.audio_encoder_presets,"copy_audio");
@@ -274,6 +295,9 @@ $d("driveBtn").onclick=async()=>{
   fd.append("audio_encoder",$d("audio_encoder").value);
   fd.append("subtitle_encoder",$d("subtitle_encoder").value);
   fd.append("format",$d("driveFormat").value);
+  fd.append("content_type",$d("driveContent").value);
+  fd.append("quality",$d("driveQuality").value);
+  fd.append("upscale_model",$d("driveUpscaleModel").value);
   const isImg=/\.(png|jpe?g|webp|bmp)$/i.test(file.name);
   if(!isImg){
     const mode=$d("driveInterpMode").value;
@@ -297,7 +321,22 @@ $d("driveBtn").onclick=async()=>{
       const jj=await rr.json();
       $d("driveProg").value=Math.round((jj.progress||0)*100);
       const last=(jj.log_tail||[]).slice(-1)[0]||"";
-      $d("driveStatus").textContent=jj.state+(last?" — "+last:"");
+      const fmt=s=>{s=Math.max(0,Math.round(s));const hh=Math.floor(s/3600),
+        mm=String(Math.floor(s%3600/60)).padStart(2,"0"),
+        ss=String(s%60).padStart(2,"0");return hh?hh+":"+mm+":"+ss:mm+":"+ss;};
+      let line=jj.state+" "+$d("driveProg").value+"%";
+      if(jj.eta_seconds!=null) line+=" · ETA ~"+fmt(jj.eta_seconds);
+      if(jj.elapsed_seconds!=null) line+=" · elapsed "+fmt(jj.elapsed_seconds);
+      $d("driveStatus").textContent=line+(last?" — "+last:"");
+      if(jj.estimate){
+        const e=jj.estimate;
+        const spec=(e.output_width?e.output_width+"×"+e.output_height:"")+
+          (e.output_fps?" @ "+e.output_fps+"fps":"");
+        const why=(e.reasons&&e.reasons[0])||(e.quality_notes&&e.quality_notes[0])||"no risk flags";
+        $d("driveEstimate").textContent="Estimate (Colab T4-class check, heuristic): "
+          +e.verdict+(spec?" · output "+spec:"")
+          +" · min ~"+e.min_free_gb+" GB free · "+why;
+      }
       if(jj.state==="done"){
         clearInterval(timer);
         let href="/api/jobs/file?id="+id+"&name="+encodeURIComponent(jj.output_name);
@@ -319,6 +358,20 @@ $d("driveBtn").onclick=async()=>{
     const r=await fetch("/api/drive/info",{headers:h});
     const j=await r.json();
     if(!r.ok) throw new Error(j.error||r.status);
+    // Content type auto-suggests the model family — but only sets a
+    // learned model when this slot can actually run one (backend for
+    // video, operator {model} command for images); otherwise the
+    // server would rightly refuse the upload.
+    $d("driveContent").onchange=ev=>{
+      const rec=(j.model_recommendations||{})[ev.target.value];
+      if(!rec) return;
+      const set=(id,val)=>{const el=$d(id); if(el&&val&&
+        [...el.options].some(o=>o.value===val)) el.value=val;};
+      if((j.rve_configured||j.upscale_command_configured)
+          &&rec.upscale_models) set("driveUpscaleModel",rec.upscale_models[0]);
+      if(j.rve_configured&&rec.interpolate_models)
+        set("interpolate_model",rec.interpolate_models[0]);
+    };
     const modeSel=$d("driveInterpMode");
     if(modeSel){
       const rveOpt=modeSel.querySelector('option[value="rve"]');
@@ -374,6 +427,14 @@ def _presets_payload() -> dict:
             runbook.UPSCALE_MODELS, runbook.describe_upscale_model),
         "interpolate_modes_labeled": runbook.labeled_values(
             runbook.INTERPOLATE_MODES, runbook.describe_interpolate_mode),
+        "content_types_labeled": runbook.labeled_values(
+            runbook.CONTENT_TYPES, runbook.describe_content_type),
+        "model_recommendations": {
+            ct: runbook.recommended_models(ct)
+            for ct in runbook.CONTENT_TYPES},
+        "quality_tiers_labeled": runbook.labeled_values(
+            runbook.QUALITY_TIERS, runbook.describe_quality),
+        "quality_profiles": dict(enc.QUALITY_PROFILES),
         "numbering_guide": dict(runbook.NUMBERING_GUIDE),
         "template_quality": {
             "crf": enc.TEMPLATE_CRF,
@@ -447,10 +508,11 @@ def _encode_payload(body: dict) -> dict:
             body.get("nvenc_ok"), bool) else None,
         ffmpeg=str(body.get("ffmpeg") or "ffmpeg"),
         scale_factor=int(scale) if isinstance(scale, (int, float)) else None,
+        quality=str(body["quality"]) if body.get("quality") else None,
     )
     return {"argv": build.argv, "command": build.command,
             "preset": build.preset, "ffmpeg_encoder": build.ffmpeg_encoder,
-            "warnings": build.warnings}
+            "quality": build.quality, "warnings": build.warnings}
 
 
 def _image_payload(body: dict) -> dict:

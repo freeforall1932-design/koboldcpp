@@ -102,6 +102,23 @@ class TestBuildImageUpscale(unittest.TestCase):
                          ["realesrgan-ncnn-vulkan", "-i", "page.png",
                           "-o", "out.png", "-n", "anime"])
 
+    def test_template_model_placeholder(self):
+        build = img.build_image_upscale(
+            "page.png", "out.png", scale_factor=2,
+            upscale_command="my-upscaler -i {input} -o {output} "
+                            "-m {model}",
+            model="2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth")
+        self.assertIn("2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth",
+                      build.commands[0])
+        self.assertNotIn("{model}", " ".join(build.commands[0]))
+
+    def test_template_model_placeholder_requires_model(self):
+        with self.assertRaises(ValueError):
+            img.build_image_upscale(
+                "page.png", "out.png", scale_factor=2,
+                upscale_command="my-upscaler -i {input} -o {output} "
+                                "-m {model}")
+
     def test_template_requires_placeholders(self):
         with self.assertRaises(ValueError):
             img.build_image_upscale("a.png", "b.png",
@@ -216,6 +233,17 @@ class TestImageCliDryRun(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertFalse(out_path.exists())
             self.assertIn("scale=iw*2:ih*2:flags=lanczos", out)
+
+    def test_image_upscale_model_fills_placeholder(self):
+        rc, out, err = run_cli([
+            "image", "-i", "page.png", "-o", "out.png",
+            "--upscale-command",
+            "my-upscaler -i {input} -o {output} -m {model}",
+            "--upscale-model",
+            "2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth", out)
+        self.assertNotIn("{model}", out)
 
     def test_images_dry_run_lists_and_skips_existing(self):
         with tempfile.TemporaryDirectory() as tmp:

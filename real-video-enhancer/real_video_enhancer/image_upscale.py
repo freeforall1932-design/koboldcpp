@@ -19,7 +19,11 @@ Two upscaling paths, neither of which vendors a model:
   waifu2x/Real-ESRGAN python invocation. The template stays agnostic
   about which learned upscaler the owner runs; the model *name* in a
   plan (AnimeJaNai, SPAN/Nomos, …) documents intent, the command is
-  what actually runs.
+  what actually runs. Templates may also carry a ``{model}``
+  placeholder, substituted from the caller's validated model choice
+  (drive-thru image jobs) — that is how a *specific* anime/manga/
+  manhwa model reaches a fixed operator command per upload, without
+  uploaders ever supplying command text.
 
 For manhwa — very tall colour strips, often 10k+ px — whole-image
 upscaling is the documented OOM path (the same reason the video
@@ -103,21 +107,27 @@ def _ffmpeg_scale_command(ffmpeg, src, dst, scale_factor) -> list[str]:
     return argv
 
 
-def _template_command(template: str, src, dst) -> list[str]:
+def _template_command(template: str, src, dst, model=None) -> list[str]:
     if "{input}" not in template or "{output}" not in template:
         raise ValueError(
             "upscale_command template must contain {input} and {output} "
             f"placeholders, got: {template!r}")
+    if "{model}" in template and not model:
+        raise ValueError(
+            "upscale_command template contains {model} but no model was "
+            "supplied (pass model= / --upscale-model, or a drive-thru "
+            "upscale_model field)")
     argv = []
     for token in shlex.split(template):
         argv.append(token.replace("{input}", str(src))
-                    .replace("{output}", str(dst)))
+                    .replace("{output}", str(dst))
+                    .replace("{model}", str(model or "")))
     return argv
 
 
-def _upscale_one(ffmpeg, src, dst, scale_factor, upscale_command):
+def _upscale_one(ffmpeg, src, dst, scale_factor, upscale_command, model=None):
     if upscale_command:
-        return _template_command(upscale_command, src, dst)
+        return _template_command(upscale_command, src, dst, model=model)
     return _ffmpeg_scale_command(ffmpeg, src, dst, scale_factor)
 
 
@@ -161,6 +171,7 @@ def build_image_upscale(
     upscale_command: str | None = None,
     input_height: int | None = None,
     tile_dir: str | None = None,
+    model: str | None = None,
 ) -> ImageBuild:
     """Build the command sequence for one image upscale.
 
@@ -171,7 +182,9 @@ def build_image_upscale(
     ``input_height`` is required then (probe the file first; the CLI
     does). ``overlap`` rows are shared between bands and trimmed from
     the upscaled bands at stitch time. ``tile_dir`` defaults to
-    ``<output stem>.tiles/`` beside the output.
+    ``<output stem>.tiles/`` beside the output. ``model`` fills a
+    ``{model}`` placeholder in ``upscale_command`` (required when the
+    template has one; ignored by the lanczos path).
     """
     warnings: list[str] = []
     if upscale_command and scale_factor is None:
@@ -188,7 +201,7 @@ def build_image_upscale(
     if not strip_height:
         return ImageBuild(
             commands=[_upscale_one(ffmpeg, input_path, output_path,
-                                   factor, upscale_command)],
+                                   factor, upscale_command, model=model)],
             output=str(output_path), scale_factor=factor,
             warnings=warnings)
 
@@ -200,7 +213,7 @@ def build_image_upscale(
     if len(ranges) == 1:
         return ImageBuild(
             commands=[_upscale_one(ffmpeg, input_path, output_path,
-                                   factor, upscale_command)],
+                                   factor, upscale_command, model=model)],
             output=str(output_path), scale_factor=factor,
             warnings=warnings)
 
@@ -221,7 +234,7 @@ def build_image_upscale(
                          "-vf", f"crop=iw:{h}:0:{y}",
                          "-c:v", "png", str(tile_in)])
         commands.append(_upscale_one(ffmpeg, tile_in, tile_out,
-                                     factor, upscale_command))
+                                     factor, upscale_command, model=model))
 
     # Stitch: trim the shared overlap back off upscaled bands, then stack.
     filter_parts: list[str] = []

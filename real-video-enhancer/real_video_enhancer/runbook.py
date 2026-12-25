@@ -49,6 +49,9 @@ __all__ = [
     "model_kind",
     "model_filename",
     "INTERPOLATE_MODES",
+    "CONTENT_TYPES",
+    "MODEL_RECOMMENDATIONS",
+    "QUALITY_TIERS",
     "NUMBERING_GUIDE",
     "describe_video_encoder",
     "describe_audio_encoder",
@@ -58,6 +61,9 @@ __all__ = [
     "describe_interpolate_model",
     "describe_upscale_model",
     "describe_interpolate_mode",
+    "describe_content_type",
+    "describe_quality",
+    "recommended_models",
     "labeled_values",
 ]
 
@@ -306,6 +312,7 @@ NUMBERING_GUIDE = {
     "interpolate_factor": "interpolate_factor is the frame-count multiplier: factor 2 turns 24 fps into 48 fps, 3 → 72 fps, 4 → 96 fps. The drive-thru FFmpeg-minterpolate path computes the same way (probed input fps × factor).",
     "scene_detect_threshold": "SCENE_DETECT threshold (default 3.5): LOWER = more sensitive cut detection (2.5–3.0 for subtle anime cuts). A sensitivity dial, not quality.",
     "backend_choice": "pytorch = portable default (~10 GB free per runbook); tensorrt = compiled engine, usually faster per frame after a one-off compile per resolution, but needs ~16 GB free (runbook).",
+    "quality_tiers": "high|balanced|compact pick the template CRF/CQ + preset automatically per encoder (balanced = CRF 18/medium/NVENC p4-CQ19, the historical default; high = lower CRF/CQ + slower preset; compact = higher CRF/CQ + faster preset). There is deliberately NO bitrate knob: CRF/CQ is quality-based sizing, so the encoder spends bits where the picture needs them. The tier applies to the plain-FFmpeg template only — an RVE preset string carries no CRF and the backend has no verified CRF flag.",
 }
 
 
@@ -370,3 +377,119 @@ def describe_interpolate_mode(mode) -> str:
 def labeled_values(values, describe) -> list[dict]:
     """``[{value, label}]`` pairs for API/UI selects; values stay exact."""
     return [{"value": v, "label": describe(v)} for v in values]
+
+
+# ---------------------------------------------------------------------------
+# Content-specific model guidance + output quality tiers (2026-12-25).
+#
+# The owner needs the *right* model for the *kind* of picture — anime
+# cel motion is not live-action motion, and a B&W manga page is not a
+# colour manhwa strip. MODEL_RECOMMENDATIONS groups the verified
+# runbook filenames by content (RESEARCH §1/§2 use cases); it invents
+# no new models. The linter only *warns* on a clear crossover (a
+# live-action model on anime content or vice versa) — an owner may
+# legitimately override, but never unknowingly.
+# ---------------------------------------------------------------------------
+
+#: What the picture is made of. ``auto`` = general-purpose defaults.
+CONTENT_TYPES = ("auto", "anime", "live-action", "manga", "manhwa")
+
+#: Output quality tiers for the FFmpeg template. The tier picks the
+#: CRF/CQ + encoder preset automatically per encoder family (see
+#: ``encode.QUALITY_PROFILES``) — the user never sets a bitrate.
+#: ``balanced`` is the historical template default (CRF 18 etc.).
+QUALITY_TIERS = ("high", "balanced", "compact")
+
+MODEL_RECOMMENDATIONS = {
+    "auto": {
+        "interpolate_models": ("rife4.25.pkl",),
+        "upscale_models": ("2x_ModernSpanimationV2.pth",
+                            "2x_AnimeJaNai_V2_Compact_36k.pth"),
+        "note": "general-purpose defaults when the content is unknown",
+    },
+    "anime": {
+        "interpolate_models": ("rife4.22.pkl", "GMFSS_PRO.pkl",
+                                "GMFSS.pkl", "rife4.7.pkl"),
+        "upscale_models": ("2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth",
+                            "2x_ModernSpanimationV3.pth",
+                            "2x_ModernSpanimationV2.pth"),
+        "note": "cel animation: GMFSS/RIFE-4.22 are the animation picks "
+                "and AnimeJaNai/ModernSpanimation the anime upscalers "
+                "(RESEARCH §1/§2). Sub-30 fps sources have larger "
+                "per-frame motion — interpolate in ×2 steps and keep "
+                "scene detection on; duplicate (held) frames cap how "
+                "much real motion exists to recover",
+    },
+    "live-action": {
+        "interpolate_models": ("rife4.18.pkl", "GIMMVFI_RAFT.pth",
+                                "rife4.25.pkl"),
+        "upscale_models": ("4xNomos8k_span_otf_medium.pth",
+                            "2x_BHI_SpanPlusDynamic_Light.pth",
+                            "up2x-latest-conservative.pth"),
+        "note": "real footage: RIFE 4.18/GIMMVFI for realistic motion; "
+                "Nomos strength should match input quality "
+                "(weak=HQ, medium=mid, strong=LQ input, RESEARCH §2)",
+    },
+    "manga": {
+        "interpolate_models": (),
+        "upscale_models": ("2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth",
+                            "2x_ModernSpanimationV2.pth",
+                            "up2x-latest-conservative.pth"),
+        "note": "still images only (no interpolation): sharp anime "
+                "weights for line art; the conservative model changes "
+                "least invented detail when preservation matters — "
+                "upscale as its own step, never inside redraw-harness's "
+                "mask pipeline (image_upscale module docstring)",
+    },
+    "manhwa": {
+        "interpolate_models": (),
+        "upscale_models": ("2x_ModernSpanimationV2.pth",
+                            "2x_ModernSpanimationV3.pth",
+                            "up2x-latest-conservative.pth"),
+        "note": "still images only (no interpolation): colour webtoon "
+                "strips are very tall — slice with strip_height so a "
+                "10k-px episode does not OOM the upscaler",
+    },
+}
+
+_CONTENT_DESCRIPTIONS = {
+    "auto": "unknown/general content — balanced default models",
+    "anime": "cel animation video — animation interpolation + anime upscale models; sub-30 fps: ×2 steps, scene detection on",
+    "live-action": "real footage — realistic-motion interpolation + Nomos/BHI upscale (strength matched to input quality)",
+    "manga": "B&W manga pages (stills) — sharp line-art upscale models, no interpolation",
+    "manhwa": "colour manhwa/webtoon strips (stills) — colour anime upscale models with strip slicing, no interpolation",
+}
+_QUALITY_DESCRIPTIONS = {
+    "high": "high quality — auto lowest CRF/CQ + slowest preset per encoder (e.g. x264 CRF 16 slow, NVENC p6/CQ 16, AV1 CRF 18); biggest files, slowest encode; NO bitrate to set",
+    "balanced": "balanced — the template defaults (x264/x265 CRF 18 -preset medium, NVENC p4/CQ 19); good quality/size tradeoff; NO bitrate to set",
+    "compact": "compact — auto higher CRF/CQ + faster preset per encoder (e.g. CRF 23); smaller files, faster encode; NO bitrate to set",
+}
+
+
+def describe_content_type(content_type) -> str:
+    """Human label for a content type (model guidance group)."""
+    return _describe(_CONTENT_DESCRIPTIONS, content_type,
+                     "content type (auto|anime|live-action|manga|manhwa)")
+
+
+def describe_quality(quality) -> str:
+    """Human label for an output quality tier (auto CRF/CQ, no bitrate)."""
+    return _describe(_QUALITY_DESCRIPTIONS, quality,
+                     "quality tier (high|balanced|compact)")
+
+
+def recommended_models(content_type) -> dict:
+    """Verified model picks for *content_type* ({} for unknown types).
+
+    Returns ``{"interpolate_models": [...], "upscale_models": [...],
+    "note": str}`` — every filename is drawn from the verified runbook
+    tuples above, so recommendations can never name a phantom model.
+    """
+    rec = MODEL_RECOMMENDATIONS.get(str(content_type or "auto"))
+    if not rec:
+        return {"interpolate_models": [], "upscale_models": [], "note": ""}
+    return {
+        "interpolate_models": list(rec["interpolate_models"]),
+        "upscale_models": list(rec["upscale_models"]),
+        "note": rec["note"],
+    }

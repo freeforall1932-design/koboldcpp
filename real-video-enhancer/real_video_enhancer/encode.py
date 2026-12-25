@@ -34,10 +34,11 @@ Two honesty rules are built in rather than left to the caller:
   RIFE model.  A ``scale`` filter is a lanczos upscale, not a learned
   upscaler — the anime/live-action models still belong to the RVE path.
 
-Quality flags are template defaults for the x264/x265 family only
-(``-crf 18 -preset medium`` software, bare ``-preset p4`` for NVENC);
-every other preset passes through bare, because neither the runbook nor
-a render plan carries a CRF concept to translate.  The numbers mean:
+Quality flags are template-only: a *quality tier*
+(``high|balanced|compact``) auto-selects CRF/CQ + preset per encoder
+family (balanced = ``-crf 18 -preset medium`` software, NVENC
+``-preset p4 -cq 19``) — never a bitrate.  Neither the runbook nor an
+RVE preset string carries a CRF concept to translate.  The numbers mean:
 CRF lower = higher quality/bigger/slower (0..51); the x264 preset
 words run ultrafast→veryslow (right = slower, better compression);
 NVENC ``p1``..``p7`` runs fastest/lowest quality → slowest/highest.
@@ -72,6 +73,8 @@ __all__ = [
     "TEMPLATE_CRF",
     "TEMPLATE_X26X_PRESET",
     "TEMPLATE_NVENC_PRESET",
+    "QUALITY_PROFILES",
+    "quality_profile",
     "CommandBuild",
     "resolve_video_preset",
     "scale_factor_from_upscale_model",
@@ -142,6 +145,45 @@ TEMPLATE_CRF = 18
 TEMPLATE_X26X_PRESET = "medium"
 TEMPLATE_NVENC_PRESET = "p4"
 
+#: Output quality tiers (owner requirement: pick a quality, never a
+#: bitrate). Each tier auto-selects CRF/CQ + preset per encoder family
+#: — quality-based (constant-Q) sizing, so the encoder spends bits
+#: where the picture needs them instead of hitting a bitrate target.
+#: ``balanced`` is exactly the historical template above (CRF 18 /
+#: medium / NVENC p4, now with an explicit NVENC CQ 19 so the hardware
+#: path is quality-based too). ``high`` trades encode time and file
+#: size for quality; ``compact`` trades quality for speed/size.
+#: Lossless/mastering encoders (ffv1, prores) and Vulkan have no
+#: template CRF dial here — the builder warns when a non-balanced
+#: tier is requested for them. The RVE backend path has no verified
+#: CRF flag, so tiers are a plain-FFmpeg-template concept only.
+QUALITY_PROFILES = {
+    "high": {"crf": 16, "x26x_preset": "slow",
+             "nvenc_preset": "p6", "nvenc_cq": 16,
+             "vp9_crf": 18, "av1_crf": 18, "audio_kbps": 256},
+    "balanced": {"crf": TEMPLATE_CRF, "x26x_preset": TEMPLATE_X26X_PRESET,
+                 "nvenc_preset": TEMPLATE_NVENC_PRESET, "nvenc_cq": 19,
+                 "vp9_crf": 24, "av1_crf": 28, "audio_kbps": 192},
+    "compact": {"crf": 23, "x26x_preset": "fast",
+                "nvenc_preset": "p3", "nvenc_cq": 23,
+                "vp9_crf": 32, "av1_crf": 38, "audio_kbps": 128},
+}
+
+
+def quality_profile(quality=None) -> tuple[str, dict]:
+    """``(tier, profile)`` for *quality*; None → balanced (historical).
+
+    Raises ``ValueError`` for anything outside ``runbook.QUALITY_TIERS``
+    so a typo'd tier fails loudly instead of silently encoding at an
+    unexpected quality.
+    """
+    tier = str(quality or "balanced").strip().lower()
+    if tier not in QUALITY_PROFILES:
+        raise ValueError(
+            f"quality {quality!r} is not valid; choose one of "
+            f"{', '.join(runbook.QUALITY_TIERS)}")
+    return tier, QUALITY_PROFILES[tier]
+
 
 @dataclass
 class CommandBuild:
@@ -150,6 +192,7 @@ class CommandBuild:
     argv: list[str]
     preset: str  # effective RVE preset actually used
     ffmpeg_encoder: str  # FFmpeg encoder name for video
+    quality: str = "balanced"  # effective quality tier (auto CRF/CQ)
     warnings: list[str] = field(default_factory=list)
 
     @property
@@ -394,12 +437,19 @@ def build_ffmpeg_encode_command(
     interpolate_factor=None,
     input_fps=None,
     output_fps=None,
+    quality=None,
 ) -> CommandBuild:
     """Build a plain FFmpeg re-encode argv from RVE preset strings.
 
     Translates each preset through the mapping tables above, applies the
     NVENC fallback rule, and adds an optional lanczos ``scale`` filter
     (the template's *upscaling* half when no learned upscaler is used).
+
+    *quality* is a tier (``high|balanced|compact``, default balanced)
+    that auto-selects CRF/CQ + preset for the encoder family — never a
+    bitrate (see :data:`QUALITY_PROFILES`). Encoders with no template
+    CRF dial (ffv1/prores/vulkan) warn when a non-balanced tier is
+    explicitly requested.
 
     Frame interpolation (explicit opt-in only): pass
     ``interpolate_factor`` with a known ``input_fps``, or an absolute
@@ -411,6 +461,7 @@ def build_ffmpeg_encode_command(
     """
     effective, warnings = resolve_video_preset(video_preset, nvenc_ok)
     encoder = PRESET_TO_FFMPEG_ENCODER.get(effective, effective)
+    tier, profile = quality_profile(quality)
 
     argv = [str(ffmpeg), "-y", "-i", str(input_path)]
     if duration is not None:
@@ -433,14 +484,27 @@ def build_ffmpeg_encode_command(
         argv += ["-vf", ",".join(filters)]
     argv += ["-c:v", encoder]
     if encoder in ("libx264", "libx265"):
-        argv += ["-crf", str(TEMPLATE_CRF), "-preset", TEMPLATE_X26X_PRESET]
+        argv += ["-crf", str(profile["crf"]),
+                 "-preset", profile["x26x_preset"]]
     elif encoder in ("h264_nvenc", "hevc_nvenc"):
-        argv += ["-preset", TEMPLATE_NVENC_PRESET]
+        # -cq is NVENC's constant-quality mode: quality-sized output
+        # with no bitrate target to aim at.
+        argv += ["-preset", profile["nvenc_preset"],
+                 "-cq", str(profile["nvenc_cq"])]
+    elif encoder == "libvpx-vp9":
+        argv += ["-crf", str(profile["vp9_crf"]), "-b:v", "0"]
+    elif encoder == "libsvtav1":
+        argv += ["-crf", str(profile["av1_crf"])]
+    elif quality is not None and tier != "balanced":
+        warnings.append(
+            f"quality tier {tier!r} has no template CRF/CQ dial for "
+            f"encoder {encoder!r}; its own defaults are used (the "
+            "tier only auto-sizes x264/x265/NVENC/VP9/AV1 encodes)")
 
     audio = AUDIO_PRESET_TO_FFMPEG_ENCODER.get(str(audio_preset), str(audio_preset))
     argv += ["-c:a", audio]
     if audio not in ("copy",):
-        argv += ["-b:a", "192k"]
+        argv += ["-b:a", f"{profile['audio_kbps']}k"]
 
     subtitle = SUBTITLE_PRESET_TO_FFMPEG_ENCODER.get(
         str(subtitle_preset), str(subtitle_preset))
@@ -458,7 +522,8 @@ def build_ffmpeg_encode_command(
                 "copying the subtitle codec into MP4 can drop it; "
                 "the runbook's failure table says to keep .mkv output")
     return CommandBuild(argv=argv, preset=effective,
-                        ffmpeg_encoder=encoder, warnings=warnings)
+                        ffmpeg_encoder=encoder, quality=tier,
+                        warnings=warnings)
 
 
 def plan_to_ffmpeg_command(
@@ -472,6 +537,7 @@ def plan_to_ffmpeg_command(
     ffmpeg_interpolate_factor=None,
     input_fps=None,
     output_fps=None,
+    quality=None,
 ) -> CommandBuild:
     """FFmpeg template command for a render *plan*.
 
@@ -499,6 +565,7 @@ def plan_to_ffmpeg_command(
         interpolate_factor=ffmpeg_interpolate_factor,
         input_fps=input_fps,
         output_fps=output_fps,
+        quality=quality if quality is not None else plan.get("quality"),
     )
     model = _model_or_none(plan.get("interpolate_model"))
     if model:

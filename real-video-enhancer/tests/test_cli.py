@@ -147,6 +147,21 @@ class TestEncodeCommand(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("minterpolate=fps=60", out)
 
+    def test_encode_quality_tier_high(self):
+        rc, out, err = run_cli([
+            "encode", "-i", "in.mp4", "-o", "out.mkv",
+            "--video-encoder", "av1", "--quality", "high"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("-crf 18", out)
+        rc, out, err = run_cli([
+            "encode", "-i", "in.mp4", "-o", "out.mkv", "--json",
+            "--quality", "compact"])
+        self.assertEqual(rc, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["quality"], "compact")
+        self.assertEqual(payload["argv"][
+            payload["argv"].index("-crf") + 1], "23")
+
     def test_encode_json(self):
         rc, out, _ = run_cli(["encode", "-i", "in.mp4", "-o", "out.mkv",
                               "--json"])

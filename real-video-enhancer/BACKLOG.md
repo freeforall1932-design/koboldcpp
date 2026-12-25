@@ -89,6 +89,10 @@ section F). The runbook is captured; no GPU render has been executed. See
 | **V-13** | Multi-worker job execution (configurable concurrency) | **none** | T-11 | Single worker by design (PLAN §10 decision 3); revisit with measured contention |
 | **T-12** | Label every preset/model number (speed/quality/scale/version) + FFmpeg `minterpolate` interpolation mode | **done** | T-11 | `runbook.NUMBERING_GUIDE`/`describe_*` → `/api/presets` `*_labeled`, slot UI, CLI probe; drive-thru `interpolate_mode=ffmpeg|rve|none` + CLI `encode --interpolate-factor`; live 24→48 fps proof (RESEARCH §12, PLAN §11) |
 | **V-14** | Minterpolate quality/speed tuning vs RIFE on real footage | **none** | T-12 | Template defaults (`mci`/`aobmc`/`bilat`, `mb_size` default); measure artifacts + wall time before exposing knobs |
+| **T-13** | Content-specific models + auto quality tiers (no bitrate knob) | **done** | T-12 | `content_type` recommendations (`runbook.MODEL_RECOMMENDATIONS`), per-upload `upscale_model` honoured only where executable (RVE backend / operator `{model}`), lint crossover warnings, `quality=high\|balanced\|compact` → per-encoder CRF/CQ profiles (AV1/VP9/NVENC included) |
+| **T-14** | Pre-flight hardware estimate + live ETA for the Colab wait | **done** | T-11 | `estimate.py` heuristic vs Colab-T4-class reference (verdict/reasons/min-free/VRAM risk; learned-model time honestly unestimated) on every drive job; measured `elapsed_seconds`/`eta_seconds` while running, shown in the page |
+| **V-15** | Integrate an external temporal anime SR / newer VFI backend | **none** | T-13 | Candidates researched in RESEARCH §13: AnimeSR / BasicVSR++ (temporal SR), FILM / GMFSS-Fortuna (VFI). Needs a verified backend + license check per model; diffusion/LLM-guided routes (VEnhancer/STAR/SUPIR) rejected for fidelity + VRAM reasons recorded there |
+| **V-16** | Replace estimator heuristics with measured throughput/VRAM | **none** | T-14, CP-0 | First real RVE run should record wall time, peak VRAM and whether the backend tiles internally (see also V-11); feed back into `estimate.py` ranges |
 
 ---
 

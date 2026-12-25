@@ -308,6 +308,40 @@ class TestHumanLabels(unittest.TestCase):
         self.assertIn("minterpolate", ffmpeg_mode)
         self.assertIn("NOT RIFE", ffmpeg_mode)
 
+    def test_content_and_quality_vocabularies(self):
+        for ct in ("auto", "anime", "live-action", "manga", "manhwa"):
+            self.assertIn(ct, runbook.CONTENT_TYPES)
+            self.assertTrue(runbook.describe_content_type(ct)
+                            .startswith(ct + " — "))
+        for tier in ("high", "balanced", "compact"):
+            self.assertIn(tier, runbook.QUALITY_TIERS)
+            label = runbook.describe_quality(tier)
+            self.assertIn("NO bitrate", label)
+            self.assertIn("CRF", label)
+
+    def test_recommendations_only_name_verified_models(self):
+        for ct in runbook.CONTENT_TYPES:
+            rec = runbook.recommended_models(ct)
+            for name in rec["interpolate_models"]:
+                self.assertIn(name, runbook.INTERPOLATE_MODELS)
+            for name in rec["upscale_models"]:
+                self.assertIn(name, runbook.UPSCALE_MODELS)
+        anime = runbook.recommended_models("anime")
+        self.assertIn("GMFSS_PRO.pkl", anime["interpolate_models"])
+        self.assertIn("2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth",
+                      anime["upscale_models"])
+        live = runbook.recommended_models("live-action")
+        self.assertIn("GIMMVFI_RAFT.pth", live["interpolate_models"])
+        self.assertTrue(any(n.startswith("4xNomos8k")
+                            for n in live["upscale_models"]))
+        # Stills have no interpolation picks.
+        self.assertEqual(runbook.recommended_models("manga")
+                         ["interpolate_models"], [])
+        self.assertEqual(runbook.recommended_models("manhwa")
+                         ["interpolate_models"], [])
+        self.assertEqual(runbook.recommended_models("bogus")
+                         ["upscale_models"], [])
+
     def test_numbering_guide_covers_every_dial(self):
         guide = runbook.NUMBERING_GUIDE
         for key in ("encoder_codec_numbers",
@@ -324,6 +358,34 @@ class TestHumanLabels(unittest.TestCase):
                       guide["encoder_quality_template_crf"])
         self.assertIn("p1 fastest", guide["encoder_quality_template_nvenc_p"])
         self.assertIn("24 fps into 48 fps", guide["interpolate_factor"])
+
+
+class TestContentQualityLint(unittest.TestCase):
+    def lint(self, plan):
+        return lint_runbook.lint(plan)
+
+    def test_unknown_content_and_quality_are_errors(self):
+        found = self.lint({"content_type": "cartoon", "quality": "ultra"})
+        self.assertIn("content-type-unknown", codes(found))
+        self.assertIn("quality-unknown", codes(found))
+
+    def test_anime_with_live_action_model_warns(self):
+        flags = {f.code: f.level for f in self.lint({
+            "content_type": "anime",
+            "upscale_model": "4xNomos8k_span_otf_medium.pth",
+            "interpolate_model": "GIMMVFI_RAFT.pth"})}
+        self.assertEqual(flags.get("content-model-mismatch"), "warning")
+
+    def test_anime_with_anime_models_is_quiet(self):
+        found = self.lint({
+            "content_type": "anime", "quality": "high",
+            "upscale_model": "2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth",
+            "interpolate_model": "GMFSS_PRO.pkl"})
+        self.assertNotIn("content-model-mismatch", codes(found))
+
+    def test_manga_content_in_video_mode_warns(self):
+        found = self.lint({"mode": "video", "content_type": "manga"})
+        self.assertIn("content-mode-mismatch", codes(found))
 
 
 if __name__ == "__main__":

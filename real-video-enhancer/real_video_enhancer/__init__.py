@@ -30,7 +30,7 @@ ffmpeg does; cloud (Colab/Kaggle) is one deployment profile among
 several, with its account rules unchanged when used.
 """
 
-from . import drive, image_upscale, lint, runbook
+from . import drive, estimate, image_upscale, lint, runbook
 from .encode import (
     PRESET_TO_FFMPEG_ENCODER,
     CommandBuild,
@@ -41,6 +41,7 @@ from .encode import (
     parse_frame_rate,
     plan_to_ffmpeg_command,
     probe_nvenc,
+    quality_profile,
     resolve_video_preset,
     scale_factor_from_upscale_model,
     smoke_encode,
@@ -59,6 +60,7 @@ __all__ = [
     "build_image_upscale",
     "build_rve_command",
     "drive",
+    "estimate",
     "find_ffmpeg",
     "image_upscale",
     "lint",
@@ -66,6 +68,7 @@ __all__ = [
     "minterpolate_filter",
     "parse_frame_rate",
     "plan_to_ffmpeg_command",
+    "quality_profile",
     "probe_nvenc",
     "resolve_video_preset",
     "runbook",

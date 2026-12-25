@@ -30,6 +30,17 @@ What actually processes a job, in order of honesty about capability:
   configured ``upscale_command`` template if one was supplied at
   startup (``image_upscale.build_image_upscale``).
 
+Uploads may also carry ``content_type``
+(auto|anime|live-action|manga|manhwa — drives the model
+recommendations in ``runbook.MODEL_RECOMMENDATIONS``), a named
+``upscale_model`` (honoured only where it can actually run: RVE
+backend for video, or an operator ``{model}`` template for images —
+refused plainly otherwise), and a ``quality`` tier
+(high|balanced|compact) that auto-selects CRF/CQ per encoder in the
+FFmpeg template. There is deliberately no bitrate field. Each job
+carries a pre-flight ``estimate`` (Colab-T4-class crash-risk check)
+and a live measured ETA while running.
+
 Security model (this process may be tunnelled): uploaders choose only
 *validated enum fields* (presets from the runbook tables, scale 1–4,
 container/format from fixed lists). They can never supply a command
@@ -54,12 +65,14 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Empty, Queue
 
 from . import encode as enc
+from . import estimate as est_mod
 from . import image_upscale as img
 from . import runbook
 
@@ -191,13 +204,26 @@ class Job:
     output_path: str | None = None
     probe: dict | None = None
     error: str | None = None
+    estimate: dict | None = None
     cancel_requested: bool = False
     _proc: object = field(default=None, repr=False)
+    _started_at: float | None = field(default=None, repr=False)
 
     def public(self) -> dict:
+        # Live ETA is measured (elapsed vs progress so far), unlike the
+        # pre-flight estimate heuristic — the website-waiting case.
+        elapsed = eta = None
+        if self._started_at is not None:
+            elapsed = int(time.monotonic() - self._started_at)
+            if self.state == "running" and 0.01 < self.progress < 1.0:
+                eta = int(elapsed * (1.0 - self.progress) / self.progress)
+            elif self.state == "done":
+                eta = 0
         return {
             "id": self.id, "state": self.state, "kind": self.kind,
             "filename": self.filename, "progress": round(self.progress, 4),
+            "elapsed_seconds": elapsed, "eta_seconds": eta,
+            "estimate": self.estimate,
             "warnings": self.warnings, "fields": dict(self.fields),
             "output_name": self.output_name,
             "output_size": (Path(self.output_path).stat().st_size
@@ -322,6 +348,16 @@ class DriveThru:
             "ffmpeg_minterpolate_available": self._probe_minterpolate(ffmpeg),
             "interpolate_modes": runbook.labeled_values(
                 runbook.INTERPOLATE_MODES, runbook.describe_interpolate_mode),
+            "content_types": runbook.labeled_values(
+                runbook.CONTENT_TYPES, runbook.describe_content_type),
+            "model_recommendations": {
+                ct: runbook.recommended_models(ct)
+                for ct in runbook.CONTENT_TYPES},
+            "quality_tiers": runbook.labeled_values(
+                runbook.QUALITY_TIERS, runbook.describe_quality),
+            "quality_profiles": enc.QUALITY_PROFILES,
+            "upscale_models_labeled": runbook.labeled_values(
+                runbook.UPSCALE_MODELS, runbook.describe_upscale_model),
             "template_quality": {
                 "crf": enc.TEMPLATE_CRF,
                 "x26x_preset": enc.TEMPLATE_X26X_PRESET,
@@ -486,6 +522,8 @@ class DriveThru:
 
     def _validate_fields(self, job: Job) -> None:
         f = job.fields
+        job.fields["content_type"] = self._enum(
+            f, "content_type", runbook.CONTENT_TYPES, "auto")
         if job.kind == "video":
             job.fields["video_encoder"] = self._enum(
                 f, "video_encoder", runbook.VIDEO_ENCODER_PRESETS, "libx264")
@@ -497,16 +535,85 @@ class DriveThru:
                 "copy_subtitle")
             job.fields["output_container"] = self._enum(
                 f, "output_container", ("mkv", "mp4"), "mkv")
+            # Output quality tier: auto CRF/CQ per encoder — deliberately
+            # no bitrate field exists to validate or honour.
+            job.fields["quality"] = self._enum(
+                f, "quality", runbook.QUALITY_TIERS, "balanced")
             job.fields["scale"] = self._scale(f)
             self._validate_interpolation(job)
+            # Ambiguity before backend: ffmpeg-minterpolate + a learned
+            # upscale model can never run in one job, backend or not.
+            raw_upscale = str(f.get("upscale_model") or "").strip()
+            if raw_upscale.lower() not in ("", "none") \
+                    and f.get("interpolate_mode") == "ffmpeg":
+                raise ValueError(
+                    "interpolate_mode=ffmpeg (FFmpeg minterpolate, CPU) "
+                    "and a named upscale_model (RVE learned upscale) "
+                    "cannot run in one job — choose interpolate_mode="
+                    "rve for the combined RVE path, or drop the "
+                    "upscale_model for the FFmpeg template (lanczos scale)")
+            self._validate_video_upscale_model(job)
             f = job.fields
+            if job.fields["content_type"] in ("manga", "manhwa"):
+                job.warnings.append(
+                    f"content_type {job.fields['content_type']!r} "
+                    "describes still images; for video use 'anime' — "
+                    "continuing with the video fields as given")
         else:
             job.fields["scale"] = self._scale(f)
             job.fields["format"] = self._enum(
                 f, "format", img.IMAGE_OUTPUT_FORMATS, "png")
+            self._validate_image_upscale_model(job)
             strip = self._int_field(f, "strip_height", default=None)
             if strip:
                 job.fields["strip_height"] = strip
+
+    def _upscale_model_field(self, job: Job) -> str:
+        """Validated upscale_model filename or ``"none"``."""
+        raw = str(job.fields.get("upscale_model") or "").strip()
+        if raw.lower() in ("", "none"):
+            return "none"
+        filename = runbook.model_filename(raw)
+        if filename not in runbook.UPSCALE_MODELS:
+            raise ValueError(
+                f"upscale_model {filename!r} is not a verified model "
+                "filename (see RESEARCH.md §2; recommendations per "
+                "content type are in /api/drive/info)")
+        return filename
+
+    def _validate_video_upscale_model(self, job: Job) -> None:
+        filename = self._upscale_model_field(job)
+        job.fields["upscale_model"] = filename
+        if filename == "none":
+            return
+        if not self.backend_py:
+            raise ValueError(
+                f"upscale_model {filename!r} is a learned RVE model and "
+                "needs an RVE backend configured on this slot "
+                "(--backend-py / $RVE_BACKEND_PY); the FFmpeg template "
+                "can only lanczos-scale. Upload without an "
+                "upscale_model (scale still applies), or ask the "
+                "operator to configure the backend.")
+
+    def _validate_image_upscale_model(self, job: Job) -> None:
+        filename = self._upscale_model_field(job)
+        job.fields["upscale_model"] = filename
+        if filename == "none":
+            return
+        if not self.upscale_command:
+            raise ValueError(
+                f"upscale_model {filename!r} needs an operator "
+                "upscale_command on this slot (started with "
+                "--upscale-command containing a {model} placeholder); "
+                "without one this slot only has the lanczos template, "
+                "which is a resize, not that model. Upload without an "
+                "upscale_model for lanczos, or ask the operator.")
+        if "{model}" not in self.upscale_command:
+            raise ValueError(
+                "this slot's operator upscale_command has no {model} "
+                "placeholder, so a per-upload model choice cannot be "
+                "honoured — upload without upscale_model, or ask the "
+                "operator to add {model} to the command.")
 
     # -- execution ---------------------------------------------------------
     def _worker_loop(self):
@@ -522,23 +629,24 @@ class DriveThru:
 
     def _run(self, job: Job) -> None:
         job.state = "running"
+        job._started_at = time.monotonic()
         job.add_log(f"started {job.kind} job for {job.filename}")
         try:
+            probe = None
+            ffmpeg = self._ffmpeg()
+            if ffmpeg:
+                try:
+                    probe = enc.probe_output(ffmpeg, job.src_path)
+                except RuntimeError:
+                    probe = None
+            self._estimate(job, probe)
             if job.kind == "image":
                 commands, dst = self._image_commands(job)
             else:
                 commands, dst = self._video_commands(job)
             job.output_path = str(dst)
             job.output_name = Path(dst).name
-            duration = None
-            if job.kind == "video":
-                ffmpeg = self._ffmpeg()
-                if ffmpeg:
-                    try:
-                        duration = enc.probe_output(
-                            ffmpeg, job.src_path).get("duration_seconds")
-                    except RuntimeError:
-                        duration = None
+            duration = probe.get("duration_seconds") if probe else None
             self._execute(job, commands, duration)
             if job.cancel_requested:
                 raise _Cancelled
@@ -558,6 +666,44 @@ class DriveThru:
             job.state = "error"
             job.error = str(exc)
 
+    def _estimate(self, job: Job, probe) -> None:
+        """Attach the pre-flight heuristic estimate (never fatal)."""
+        if not probe:
+            return
+        f = job.fields
+        mode = f.get("interpolate_mode") or "none"
+        learned = bool(self.backend_py) and (
+            mode == "rve" or f.get("upscale_model") not in (None, "none"))
+        if job.kind == "image":
+            learned = bool(self.upscale_command)
+        scale = enc.scale_factor_from_upscale_model(
+            f.get("upscale_model")) or f.get("scale") or 1
+        try:
+            job.estimate = est_mod.estimate_render(
+                kind=job.kind,
+                width=probe.get("width"), height=probe.get("height"),
+                fps=enc.parse_frame_rate(probe.get("r_frame_rate")),
+                duration_seconds=probe.get("duration_seconds"),
+                scale_factor=scale,
+                interpolate_factor=f.get("interpolate_factor", 1),
+                interpolation_mode=mode if job.kind == "video" else "none",
+                learned=learned,
+                encoder=str(f.get("video_encoder") or "libx264"),
+                content_type=str(f.get("content_type") or "auto"),
+                strip_height=f.get("strip_height"))
+        except Exception:  # an estimate must never block the job
+            job.estimate = None
+            return
+        if job.estimate["verdict"] != "likely_ok":
+            for reason in job.estimate["reasons"]:
+                job.warnings.append(f"estimate ({job.estimate['verdict']}): {reason}")
+        for note in job.estimate["quality_notes"]:
+            job.warnings.append(f"estimate note: {note}")
+        job.add_log(
+            f"estimate: {job.estimate['verdict']} on "
+            f"{est_mod.TARGET_T4_LABEL} "
+            f"(min ~{job.estimate['min_free_gb']} GB free scratch)")
+
     def _video_commands(self, job: Job):
         ffmpeg = self._ffmpeg()
         if not ffmpeg:
@@ -572,15 +718,28 @@ class DriveThru:
         mode = f.get("interpolate_mode") or (
             "rve" if f.get("interpolate_model") not in (None, "none")
             else "none")
-        if mode == "rve":
+        # A named learned upscale model also selects the RVE path (its
+        # scale comes from the model name, 2x_/up3x_/4x_…, not the
+        # generic scale field) — validation already refused it when no
+        # backend is configured, so this never degrades silently.
+        use_rve = mode == "rve" \
+            or f.get("upscale_model") not in (None, "none")
+        if use_rve:
             plan = {
                 "backend": "pytorch",
                 "video_encoder": f["video_encoder"],
                 "audio_encoder": f["audio_encoder"],
                 "subtitle_encoder": f["subtitle_encoder"],
-                "interpolate_model": f["interpolate_model"],
+                "interpolate_model": f.get("interpolate_model", "none"),
                 "interpolate_factor": f.get("interpolate_factor", 2),
+                "upscale_model": f.get("upscale_model", "none"),
             }
+            if f.get("quality") not in (None, "balanced"):
+                job.warnings.append(
+                    f"quality tier {f['quality']!r} applies to the "
+                    "plain-FFmpeg template only; the RVE backend has no "
+                    "verified CRF flag, so its internal encoder "
+                    "defaults are used for this job")
             argv = enc.build_rve_command(
                 plan, job.src_path, str(dst),
                 workdir=str(self.root / job.id / "rve_work"),
@@ -621,7 +780,8 @@ class DriveThru:
                 nvenc_ok=self._probe_nvenc(ffmpeg), ffmpeg=ffmpeg,
                 scale_factor=f["scale"],
                 ffmpeg_interpolate_factor=factor,
-                input_fps=input_fps, output_fps=explicit_fps)
+                input_fps=input_fps, output_fps=explicit_fps,
+                quality=f.get("quality"))
             job.warnings += build.warnings
             return [build.argv], dst
         build = enc.plan_to_ffmpeg_command(
@@ -630,7 +790,7 @@ class DriveThru:
              "subtitle_encoder": f["subtitle_encoder"]},
             job.src_path, str(dst),
             nvenc_ok=self._probe_nvenc(ffmpeg), ffmpeg=ffmpeg,
-            scale_factor=f["scale"])
+            scale_factor=f["scale"], quality=f.get("quality"))
         job.warnings += build.warnings
         return [build.argv], dst
 
@@ -657,7 +817,9 @@ class DriveThru:
             ffmpeg=ffmpeg or "ffmpeg",
             strip_height=f.get("strip_height"),
             upscale_command=self.upscale_command,
-            input_height=input_height)
+            input_height=input_height,
+            model=None if f.get("upscale_model") in (None, "none")
+            else f["upscale_model"])
         job.warnings += build.warnings
         if build.intermediates:
             Path(build.intermediates[0]).parent.mkdir(

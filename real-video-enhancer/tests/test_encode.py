@@ -337,5 +337,66 @@ class TestMinterpolateTemplate(unittest.TestCase):
         self.assertEqual(build.argv[build.argv.index("-crf") + 1], "18")
 
 
+class TestQualityTiers(unittest.TestCase):
+    """Quality tier auto-selects CRF/CQ — never a bitrate target."""
+
+    def test_balanced_is_the_historical_default(self):
+        build = enc.build_ffmpeg_encode_command("in.mp4", "out.mkv")
+        self.assertEqual(build.quality, "balanced")
+        self.assertEqual(build.argv[build.argv.index("-crf") + 1], "18")
+        self.assertEqual(build.argv[build.argv.index("-preset") + 1],
+                         "medium")
+        tier, profile = enc.quality_profile(None)
+        self.assertEqual(tier, "balanced")
+        self.assertEqual(profile["audio_kbps"], 192)
+
+    def test_high_tier_per_encoder_family(self):
+        x264 = enc.build_ffmpeg_encode_command(
+            "in.mp4", "out.mkv", quality="high")
+        self.assertEqual(x264.argv[x264.argv.index("-crf") + 1], "16")
+        self.assertEqual(x264.argv[x264.argv.index("-preset") + 1], "slow")
+        self.assertNotIn("-b:v", x264.argv)
+        av1 = enc.build_ffmpeg_encode_command(
+            "in.mp4", "out.mkv", video_preset="av1", quality="high")
+        self.assertEqual(av1.argv[av1.argv.index("-crf") + 1], "18")
+        vp9 = enc.build_ffmpeg_encode_command(
+            "in.mp4", "out.mkv", video_preset="vp9", quality="high")
+        self.assertEqual(vp9.argv[vp9.argv.index("-crf") + 1], "18")
+        nvenc = enc.build_ffmpeg_encode_command(
+            "in.mp4", "out.mkv", video_preset="x264_nvenc",
+            nvenc_ok=True, quality="high")
+        self.assertEqual(nvenc.argv[nvenc.argv.index("-preset") + 1], "p6")
+        self.assertEqual(nvenc.argv[nvenc.argv.index("-cq") + 1], "16")
+        self.assertNotIn("-b:v", nvenc.argv)
+
+    def test_compact_tier_and_audio_sizing(self):
+        build = enc.build_ffmpeg_encode_command(
+            "in.mp4", "out.mkv", audio_preset="aac", quality="compact")
+        self.assertEqual(build.argv[build.argv.index("-crf") + 1], "23")
+        self.assertEqual(build.argv[build.argv.index("-b:a") + 1], "128k")
+        high = enc.build_ffmpeg_encode_command(
+            "in.mp4", "out.mkv", audio_preset="aac", quality="high")
+        self.assertEqual(high.argv[high.argv.index("-b:a") + 1], "256k")
+
+    def test_invalid_tier_raises(self):
+        with self.assertRaises(ValueError):
+            enc.quality_profile("ultra")
+        with self.assertRaises(ValueError):
+            enc.build_ffmpeg_encode_command("in.mp4", "out.mkv",
+                                            quality="ultra")
+
+    def test_plan_quality_is_honoured(self):
+        build = enc.plan_to_ffmpeg_command(
+            _plan(quality="high"), "in.mp4", "out.mkv")
+        self.assertEqual(build.quality, "high")
+        self.assertEqual(build.argv[build.argv.index("-crf") + 1], "16")
+
+    def test_lossless_encoder_warns_on_explicit_tier(self):
+        build = enc.build_ffmpeg_encode_command(
+            "in.mp4", "out.mkv", video_preset="ffv1", quality="high")
+        self.assertTrue(any("no template CRF/CQ dial" in w
+                            for w in build.warnings))
+
+
 if __name__ == "__main__":
     unittest.main()

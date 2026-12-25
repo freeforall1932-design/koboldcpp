@@ -201,7 +201,7 @@ def _cmd_encode(args) -> int:
         build = enc.plan_to_ffmpeg_command(
             plan, args.input, args.output,
             nvenc_ok=args.nvenc_ok, ffmpeg=ffmpeg, scale_factor=scale,
-            **plan_interp,
+            quality=args.quality, **plan_interp,
         ) if (args.plan or args.config or args.video_encoder is None
               ) else enc.build_ffmpeg_encode_command(
             args.input, args.output,
@@ -209,7 +209,7 @@ def _cmd_encode(args) -> int:
             audio_preset=args.audio_encoder or "copy_audio",
             subtitle_preset=args.subtitle_encoder or "copy_subtitle",
             scale_factor=scale, nvenc_ok=args.nvenc_ok, ffmpeg=ffmpeg,
-            **direct_interp,
+            quality=args.quality, **direct_interp,
         )
         # Explicit flags win over the plan (flag > plan > default).
         # Rebuild once if any encoder flag was typed alongside a plan, so
@@ -227,7 +227,7 @@ def _cmd_encode(args) -> int:
             build = enc.plan_to_ffmpeg_command(
                 merged, args.input, args.output,
                 nvenc_ok=args.nvenc_ok, ffmpeg=ffmpeg, scale_factor=scale,
-                **plan_interp,
+                quality=args.quality, **plan_interp,
             )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -245,6 +245,7 @@ def _cmd_encode(args) -> int:
         print(json.dumps({"argv": build.argv, "command": build.command,
                           "preset": build.preset,
                           "ffmpeg_encoder": build.ffmpeg_encoder,
+                          "quality": build.quality,
                           "warnings": build.warnings,
                           "executed": executed}, indent=2))
     else:
@@ -324,6 +325,15 @@ def _resolve_image_scale(args, plan) -> int | None:
     return from_model if from_model is not None else 2
 
 
+def _resolve_image_model(args, plan):
+    """Flag > plan upscale_model (verified filename only) > None."""
+    flagged = getattr(args, "upscale_model", None)
+    if flagged:
+        return flagged
+    named = runbook.model_filename(str(plan.get("upscale_model") or ""))
+    return named if named in runbook.UPSCALE_MODELS else None
+
+
 def _probe_height(ffmpeg, path, args, plan) -> int | None:
     height = getattr(args, "input_height", None) or plan.get("input_height")
     if height:
@@ -384,6 +394,7 @@ def _cmd_image(args) -> int:
             upscale_command=args.upscale_command
             or plan.get("upscale_command"),
             input_height=input_height, tile_dir=args.tile_dir,
+            model=_resolve_image_model(args, plan),
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -468,7 +479,8 @@ def _cmd_images(args) -> int:
                 str(src), str(dst), scale_factor=scale, ffmpeg=ffmpeg,
                 strip_height=int(strip_height) if strip_height else None,
                 overlap=overlap, upscale_command=upscale_command,
-                input_height=input_height)
+                input_height=input_height,
+                model=_resolve_image_model(args, plan))
         except ValueError as exc:
             entry["status"] = "error"
             entry["error"] = str(exc)
@@ -734,6 +746,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output-fps", type=float, default=None,
                    help="absolute minterpolate target fps (overrides "
                         "the factor × input-fps math)")
+    p.add_argument("--quality", default=None,
+                   choices=list(runbook.QUALITY_TIERS),
+                   help="output quality tier: auto CRF/CQ + preset per "
+                        "encoder (high = lowest CRF/CQ slowest, "
+                        "balanced = CRF 18 defaults, compact = "
+                        "higher CRF/CQ faster) — no bitrate to set; "
+                        "overrides plan quality")
     p.add_argument("--nvenc-ok", dest="nvenc_ok", action="store_true",
                    default=None, help="record a passed NVENC preflight")
     p.add_argument("--no-nvenc", dest="nvenc_ok", action="store_false",
@@ -817,7 +836,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--upscale-command", default=None,
                    help="external upscaler template with {input}/{output} "
                         "(e.g. 'realesrgan-ncnn-vulkan -i {input} "
-                        "-o {output} -n anime')")
+                        "-o {output} -n anime') and optional {model}")
+    p.add_argument("--upscale-model", default=None,
+                   choices=list(runbook.UPSCALE_MODELS),
+                   help="verified model filename filling a {model} "
+                        "placeholder in --upscale-command (specific "
+                        "anime/manga/manhwa/live-action model per "
+                        "content; default: plan's upscale_model)")
     p.add_argument("--ffmpeg", default=None, help="ffmpeg binary path")
     p.add_argument("--force", action="store_true",
                    help="build even when the plan fails lint")
@@ -843,7 +868,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--overlap", type=int, default=None,
                    help="shared rows between bands (trimmed at stitch)")
     p.add_argument("--upscale-command", default=None,
-                   help="external upscaler template with {input}/{output}")
+                   help="external upscaler template with {input}/{output} "
+                        "and optional {model}")
+    p.add_argument("--upscale-model", default=None,
+                   choices=list(runbook.UPSCALE_MODELS),
+                   help="verified model filename filling {model} in "
+                        "--upscale-command (default: plan's upscale_model)")
     p.add_argument("--archive", default=None,
                    help="with --execute, also pack outputs into this .cbz")
     p.add_argument("--ffmpeg", default=None, help="ffmpeg binary path")
