@@ -533,12 +533,24 @@ def parse_ffmpeg_stream_info(stderr_text) -> dict:
 
 
 def probe_output(ffmpeg, path) -> dict:
-    """Stream info for *path* via ``ffmpeg -i`` (works without ffprobe)."""
+    """Stream info for *path* via ``ffmpeg -i`` (works without ffprobe).
+
+    Adds ``duration_seconds`` (from the ``Duration:`` banner line; absent
+    for still images) so callers can verify rate/duration contracts —
+    see the CLI ``verify`` subcommand.
+    """
     try:
         proc = _run([str(ffmpeg), "-i", str(path)], timeout=60)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"cannot probe {path}: {exc}") from exc
-    info = parse_ffmpeg_stream_info((proc.stderr or "") + (proc.stdout or ""))
+    text = (proc.stderr or "") + (proc.stdout or "")
+    info = parse_ffmpeg_stream_info(text)
+    duration = re.search(
+        r"Duration:\s*(\d+):(\d+):([0-9.]+)", text)
+    if duration:
+        hours, minutes, seconds = duration.groups()
+        info["duration_seconds"] = (
+            int(hours) * 3600 + int(minutes) * 60 + float(seconds))
     info["path"] = str(path)
     try:
         info["size_bytes"] = Path(path).stat().st_size

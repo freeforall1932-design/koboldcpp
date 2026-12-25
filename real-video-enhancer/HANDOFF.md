@@ -222,3 +222,40 @@ Real renders remain Colab (commercial) / Kaggle (personal) only; the
 Still not verified (§8 unchanged): any T4 boot, live upstream CLI
 flags, Kaggle-image NVENC behaviour, model availability, quotas.
 CP-0…CP-4 stay `todo`/`human` — do not mark them done.
+
+---
+
+## 11. Update 2026-12-25 (2) — plan reviewed, standalone-first + image mode
+
+Owner asked for a review of the plan's optimality, a standalone
+tool (it is video, after all), and — if feasible — image upscaling
+for manga/manhwa. Full review: [PLAN.md](PLAN.md) §9. Verdict in one
+line: **facts core optimal, operational plan was not** (cloud-only
+human gates = nothing executable; no image mode; no tiling; manual
+verification; no resume; unpinned models).
+
+What changed in this folder:
+
+- **Standalone-first.** Four profiles (local FFmpeg template / local
+  RVE checkout via `$RVE_*` env + `build --execute` / Colab / Kaggle);
+  §3's cloud-only rule superseded for template scope (cloud account
+  rules unchanged). Own MIT `LICENSE` (the repo root is AGPL-3.0 —
+  lift-out would otherwise inherit it; change the license choice
+  freely before any separate publication). No imports outside stdlib
+  + this package: `cp -r real-video-enhancer/` anywhere and it runs.
+- **Image mode** (`image_upscale.py`): `mode: image` plans (linter
+  rejects interpolation models / video containers for images),
+  `image` + `images` CLI (lanczos or caller `{input}/{output}`
+  upscaler template, tall-strip `strip_height`/`overlap` slicing,
+  skip-if-verified batch + `report.json` + `.cbz`), slot
+  `POST /api/image` + mode select in the UI. Proven live: synthetic
+  320×2400 strip → sliced 2× → verified 640×4800.
+- **`verify` subcommand** (scale/fps/duration contract) and
+  `model-unpinned` linter warning (`model_sha256` pins).
+- Tests: **125 green** (95 prior + 30 image; live image tests skip
+  only when no ffmpeg exists anywhere).
+
+Still not verified: learned-upscaler quality on real manga/manhwa
+(no external binary run here), RVE-backend internal tiling (V-11),
+video resume manifest (V-8), enforced model pinning (V-9), HDR
+pix_fmt preservation (V-10), and everything in §8.

@@ -1,13 +1,18 @@
 # REAL-Video-Enhancer — cloud video interpolation / upscaling
 
-**Status:** runbook captured **and** landed as a runnable side template:
-plan linter + RVE/FFmpeg command builders + `video-enhancer` CLI +
-plan-builder slot on port **5011**, 95 tests green including a live
-synthetic-clip encode proof (testsrc → 2× scale, NVENC probed with
-libx264 fallback — details under *Run it*). **No GPU render has ever
-run**: no Colab/Kaggle session, no model downloaded, no upstream
-`rve-backend.py` invoked. The cloud checkpoints CP-0…CP-4 in
-[PLAN.md](PLAN.md) remain `todo`/`human`.
+**Status:** runbook captured **and** landed as a runnable, standalone
+side template: plan linter + RVE/FFmpeg command builders +
+`video-enhancer` CLI + plan-builder slot on port **5011**, **plus image
+upscaling for manga/manhwa** (still-image mode, tall-strip slicing,
+batch + `.cbz`). 125 tests green including live synthetic encode proofs
+(video testsrc → 2× with NVENC-probe fallback; image strip
+320×2400 → verified 640×4800). **No GPU render has ever run**: no
+Colab/Kaggle session, no model downloaded, no upstream
+`rve-backend.py` invoked, no learned upscaler binary run — the cloud
+checkpoints CP-0…CP-4 in [PLAN.md](PLAN.md) remain `todo`/`human`, and
+the 2026-12-25 review ([PLAN.md](PLAN.md) §9) made the folder
+**standalone-first**: local FFmpeg/image paths run anywhere, cloud is
+one deployment profile among four.
 
 **Date:** 2026-12-25 · **Origin:** owner-side execution plan for
 `TNTwise/REAL-Video-Enhancer-Colab` (`RVEColab.ipynb`, commit `a8feeea`, 290 lines),
@@ -56,8 +61,11 @@ video-enhancer build plans/anime-2x-pytorch.json -i in.mp4 -o out.mkv   # print 
 video-enhancer encode -i in.mp4 -o out.mkv --video-encoder x264_nvenc --no-nvenc --scale 2x
 video-enhancer probe                        # ffmpeg encoders + 3s NVENC preflight
 video-enhancer smoke -o /tmp/rve_smoke      # LIVE proof: synthetic clip -> 2x encode -> verify
+video-enhancer verify -i in.mp4 -o out.mkv --scale 2 --fps-factor 2   # assert the output contract
+video-enhancer image -i page.png -o page_2x.png --scale 2x            # manga page upscale (lanczos template)
+video-enhancer images ./chapter_pages -o ./upscaled --strip-height 2048 --archive chapter.cbz --execute
 video-enhancer-slot                         # plan-builder UI/API on http://127.0.0.1:5011
-python3 -m unittest discover -s tests -t .  # 95 tests (live encode skips only if no ffmpeg)
+python3 -m unittest discover -s tests -t .  # 125 tests (live encode skips only if no ffmpeg)
 ```
 
 | Piece | What it is |
@@ -66,8 +74,9 @@ python3 -m unittest discover -s tests -t .  # 95 tests (live encode skips only i
 | `real_video_enhancer/lint.py` | Render-plan linter: presets must be RVE strings (not `h264_nvenc`), models/disk/backend rules |
 | `real_video_enhancer/encode.py` | Command builders: RVE backend argv (runbook Cell 4 flag-for-flag, `--help`-gated optional flags), plain FFmpeg encode/scale argv with preset→encoder mapping + NVENC fallback, two-GPU split/concat/remux, ffmpeg/NVENC probes |
 | `real_video_enhancer/cli.py` | `lint \| build \| encode \| probe \| smoke \| split \| concat` (dry-run by default) |
-| `real_video_enhancer/server.py` | Slot on **5011**: `GET /` plan-builder page, `GET /api/extra/version`, `GET /api/presets`, `POST /api/lint\|/api/build\|/api/encode`; Translator-shaped CORS + optional `X-Video-Enhancer-Token` auth; executes nothing |
-| `plans/` | The two Dionysus example plans (anime 2× PyTorch; live-action 4K TensorRT two-GPU) |
+| `real_video_enhancer/image_upscale.py` | Still-image builders: ffmpeg-lanczos upscale or a caller-supplied `{input}/{output}` upscaler command (realesrgan/waifu2x/…), tall-strip slicing with overlap + `vstack` stitch, batch listing, `.cbz` packing |
+| `real_video_enhancer/server.py` | Slot on **5011**: `GET /` plan-builder page (video/image mode), `GET /api/extra/version`, `GET /api/presets`, `POST /api/lint\|/api/build\|/api/encode\|/api/image`; Translator-shaped CORS + optional `X-Video-Enhancer-Token` auth; executes nothing |
+| `plans/` | Example plans: the two Dionysus video plans (anime 2× PyTorch; live-action 4K TensorRT two-GPU) + `manhwa-strip-2x.json` (image mode, strip-banded) |
 | `config.example.json` · `pyproject.toml` · `requirements.txt` | Strict `--config` (flag > file > default, unknown keys → exit 2); console scripts; **zero runtime dependencies** |
 | `.github/workflows/real-video-enhancer.yml` · last `colab.ipynb` cell | CI (incl. apt-ffmpeg so the live encode proof runs, not skips) · Colab launcher for the slot |
 
@@ -80,7 +89,27 @@ produced a verified encode — synthetic `640×360` input (49,095 B) →
 `1280×720` H.264 `yuv420p` @ 24/1 + AAC (126,130 B). That is the
 template's encoding/upscaling path proven end-to-end on a CPU encoder;
 the NVENC-kept path is proven only on a machine where the probe passes
-(CI/hosted runners exercise the same fallback).
+(CI/hosted runners exercise the same fallback). Image side, same
+session: a synthetic 320×2400 strip (7,429 B) sliced into 800-row
+bands → 2× → stitched to a verified 640×4800 PNG (29,694 B),
+`verify --scale 2` PASS, plus batch + skip-if-verified + `.cbz`
+round-trip in `tests/test_image_upscale.py`. The proven image path
+is lanczos + slice/stitch mechanics; no learned upscaler binary was
+run (point `--upscale-command`/`upscale_command` at yours).
+
+**Standalone-first / lift-out (2026-12-25 review, [PLAN.md](PLAN.md) §9):**
+this folder no longer needs KoboldCpp. It imports only the stdlib +
+itself, carries its own MIT `LICENSE` (the repo root is AGPL-3.0 —
+change that choice freely before any separate publication), and runs
+in four profiles: **local FFmpeg template** (default; video
+scale/encode + image lanczos, no GPU), **local RVE checkout**
+(`build --execute` with `--backend-py`/`$RVE_BACKEND_PY`,
+`$RVE_WORKDIR`, `$RVE_MODELS_DIR`), **Colab**, **Kaggle** (cloud
+account rules unchanged for those two). To lift it out:
+`cp -r real-video-enhancer ~/my-video-tool` (its
+`.github/workflows/real-video-enhancer.yml` documents the CI shape to
+bring along, with paths adjusted) — nothing references the parent
+repo at runtime.
 
 **Using this as a template for the next side project:** copy the folder
 shape (`README` migration note + `HANDOFF`/`PLAN`/`BACKLOG`/`RESEARCH`
@@ -131,11 +160,15 @@ family are trained for that material; SD.cpp's generic ESRGAN is not.
 | The **models** | `https://github.com/TNTwise/real-video-enhancer-models/releases/download/models/` | downloaded at run time, **not vendored here** |
 | The **upstream tool** | `https://github.com/TNTwise/REAL-Video-Enhancer-Colab` | cloned at run time, **not vendored here** |
 | SD.cpp video upscaling | `otherarch/sdcpp/` (this repo) | ❌ **not here — do not move or re-implement it** |
+| Local template profile (ffmpeg scale/encode; image lanczos or caller's upscaler) | — | ✅ `encode.py` / `image_upscale.py` in this folder, standalone (PLAN §9) |
+| Still-image upscaling for manga/manhwa | ❌ nowhere in this repo (redraw explicitly avoids whole-image upscale) | ✅ this folder's image mode — separate step, never inside redraw's mask pipeline |
 
-This is an **offline, cloud-side, bring-your-own-video** pipeline. It does not replace
+This is a **bring-your-own-video/image, standalone-first** pipeline
+(cloud profiles included, PLAN §9). It does not replace
 `otherarch/sdcpp/src/pipeline/video_upscale.cpp`, does not touch `redraw-harness/`,
 `manga-translator/` or `library-app/`, and does not add a runtime dependency to this
-repo. Nothing here runs inside KoboldCpp.
+repo. Nothing here runs inside KoboldCpp — the slot is a separate
+process on port 5011, and the folder lifts out whole (see *Standalone-first* above).
 
 ## Accounts — keep the two separate
 
@@ -152,7 +185,7 @@ Colab for commercial clips already in Drive, Kaggle for personal/overnight rende
 
 ## Not verified here
 
-The template code (linter, builders, slot, CLI) is tested — 95 tests
+The template code (linter, builders, slot, CLI) is tested — 125 tests
 including a live synthetic-clip FFmpeg encode — but **no GPU render has
 been executed**. Specifically unproven: that the stack
 boots on a T4; that the pinned `RVEColab.ipynb` strings still match the upstream

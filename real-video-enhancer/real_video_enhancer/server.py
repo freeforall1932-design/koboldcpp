@@ -20,7 +20,11 @@ slot (5010). ``--config`` reads the ``slot`` block from
 * ``POST /api/encode`` — ``{plan?, input, output, video_encoder?,
   audio_encoder?, subtitle_encoder?, scale?, nvenc_ok?}`` →
   ``{argv, command, preset, ffmpeg_encoder, warnings}`` for the plain
-  FFmpeg template. **Nothing is executed server-side**: this slot is a
+  FFmpeg template.
+* ``POST /api/image`` — ``{input, output, scale?, strip_height?,
+  overlap?, input_height?, upscale_command?}`` → the still-image
+  (manga/manhwa) upscale command sequence (lanczos or caller template,
+  tall-strip slicing included). **Nothing is executed server-side**: this slot is a
   plan/command builder for a browser or extension caller; the render
   itself happens in the Colab/Kaggle notebook (PLAN.md §3).
 * ``GET /`` → the small plan-builder page (lint / build RVE / build
@@ -47,6 +51,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import encode as enc
+from . import image_upscale as img
 from . import lint as lint_mod
 from . import runbook
 from .config import ConfigError, load_slot_defaults
@@ -65,11 +70,13 @@ _CORS_HEADERS = {
 }
 
 _PLAN_FIELDS = (
-    "backend", "video_encoder", "audio_encoder", "subtitle_encoder",
+    "mode", "backend", "video_encoder", "audio_encoder", "subtitle_encoder",
     "interpolate_model", "interpolate_factor", "upscale_model",
     "scene_detect_method", "scene_detect_threshold",
     "output_container", "free_disk_gb", "output_size_gb", "is_4k",
     "two_gpu", "expected_parts", "nvenc_ok",
+    "strip_height", "overlap", "upscale_command", "model_sha256",
+    "input_width", "input_height",
 )
 
 UI_HTML = """<!DOCTYPE html>
@@ -101,6 +108,9 @@ renders: real renders run in the Colab/Kaggle notebook (see PLAN.md).</div></hea
  <section class="card">
   <label>Slot token (only if the slot was started with one)</label>
   <input id="token" type="password" placeholder="optional">
+  <label>Mode</label><select id="mode">
+    <option value="video">video (interpolate + upscale + encode)</option>
+    <option value="image">image (manga page / manhwa strip upscale)</option></select>
   <label>Backend</label><select id="backend"></select>
   <label>Video encoder preset (RVE string, not an FFmpeg name)</label>
   <select id="video_encoder"></select>
@@ -142,7 +152,7 @@ async function api(path, body){
 }
 function plan(){
   const num=(id)=>{const v=parseFloat($(id).value);return isNaN(v)?null:v;};
-  return {backend:$("backend").value, video_encoder:$("video_encoder").value,
+  return {mode:$("mode").value, backend:$("backend").value, video_encoder:$("video_encoder").value,
     audio_encoder:$("audio_encoder").value, subtitle_encoder:$("subtitle_encoder").value,
     interpolate_model:$("interpolate_model").value,
     interpolate_factor:parseInt($("interpolate_factor").value||"2",10),
@@ -157,10 +167,17 @@ function show(title, j, ok){
 }
 $("lintBtn").onclick=async()=>{const{r,j}=await api("/api/lint",{plan:plan()});
   show(r.ok?"lint: no errors":"lint findings", j, r.ok && j.errors===0);};
-$("buildBtn").onclick=async()=>{const{r,j}=await api("/api/build",
+$("buildBtn").onclick=async()=>{
+  if($("mode").value==="image"){show("image mode has no rve-backend command; use Build FFmpeg/Image (upscale button) or the CLI 'images' batch",{mode:"image"},false);return;}
+  const{r,j}=await api("/api/build",
   {plan:plan(),input:$("input").value,output:$("output").value});
   show(j.command?"rve-backend.py command (run this in the notebook)":"build refused", j, !!j.command);};
-$("encodeBtn").onclick=async()=>{const{r,j}=await api("/api/encode",
+$("encodeBtn").onclick=async()=>{
+  if($("mode").value==="image"){
+    const{r,j}=await api("/api/image",{input:$("input").value,output:$("output").value,
+      scale:parseInt($("interpolate_factor").value||"2",10)});
+    show(j.command_lines?"image upscale commands (template; not executed here)":"image build failed", j, !!j.command_lines);return;}
+  const{r,j}=await api("/api/encode",
   {plan:plan(),input:$("input").value,output:$("output").value});
   show(j.command?"ffmpeg command (template; not executed here)":"encode build failed", j, !!j.command);};
 (async()=>{
@@ -189,6 +206,8 @@ def _presets_payload() -> dict:
         "upscale_models": list(runbook.UPSCALE_MODELS),
         "preset_to_ffmpeg_encoder": dict(enc.PRESET_TO_FFMPEG_ENCODER),
         "model_releases_url": runbook.MODEL_RELEASES_URL,
+        "modes": list(lint_mod.MODES),
+        "image_output_formats": list(img.IMAGE_OUTPUT_FORMATS),
         "version": VERSION,
     }
 
@@ -257,6 +276,35 @@ def _encode_payload(body: dict) -> dict:
     return {"argv": build.argv, "command": build.command,
             "preset": build.preset, "ffmpeg_encoder": build.ffmpeg_encoder,
             "warnings": build.warnings}
+
+
+def _image_payload(body: dict) -> dict:
+    """One still-image upscale command sequence (manga/manhwa)."""
+    for key in ("input", "output"):
+        if not body.get(key):
+            raise ValueError(f"{key} is required")
+
+    def _int(key):
+        value = body.get(key)
+        return int(value) if isinstance(value, (int, float)) \
+            and not isinstance(value, bool) else None
+
+    build = img.build_image_upscale(
+        body["input"], body["output"],
+        scale_factor=_int("scale"),
+        ffmpeg=str(body.get("ffmpeg") or "ffmpeg"),
+        strip_height=_int("strip_height"),
+        overlap=_int("overlap") or 0,
+        upscale_command=body.get("upscale_command"),
+        input_height=_int("input_height"),
+        tile_dir=body.get("tile_dir"),
+    )
+    return {"commands": build.commands,
+            "command_lines": build.command_lines,
+            "output": build.output,
+            "scale_factor": build.scale_factor,
+            "warnings": build.warnings,
+            "intermediates": build.intermediates}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -363,6 +411,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(400 if "error" in payload else 200, payload)
             elif path == "/api/encode":
                 self._json(200, _encode_payload(body))
+            elif path == "/api/image":
+                self._json(200, _image_payload(body))
             else:
                 self._error(404, f"no such route: {path}")
         except ValueError as exc:

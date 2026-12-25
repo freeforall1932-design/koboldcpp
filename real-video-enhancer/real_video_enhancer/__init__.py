@@ -11,19 +11,24 @@ is the runnable half of that template:
 * ``encode`` — build the upstream ``rve-backend.py`` command and the
   plain-FFmpeg encode/scale template command from a plan, with the
   NVENC-probe fallback the runbook mandates,
-* ``cli`` — ``video-enhancer lint|build|encode|probe|smoke|split|concat``,
+* ``cli`` — ``video-enhancer lint|build|encode|probe|smoke|split|concat``
+  plus the still-image half ``image|images|verify`` (manga/manhwa),
+* ``image_upscale`` — image command builders: ffmpeg lanczos scale or a
+  caller-supplied upscaler template, tall-strip slicing/stitching,
+  batch report + ``.cbz`` packing,
 * ``server`` — Translator-shaped plan-builder slot on port 5011,
 * ``config`` — strict ``--config`` handling (flag > file > default).
 
 Stdlib-only at runtime. FFmpeg is an external binary (discovered by
 :func:`real_video_enhancer.encode.find_ffmpeg`); model weights and the
-upstream tool are fetched at render time on Colab/Kaggle, never
-vendored here. Real renders are cloud-only by owner rule (PLAN.md §3) —
-the only thing this package ever executes locally is a 3-second
-synthetic probe clip.
+upstream tool are fetched at render time, never vendored here.
+Standalone-first since the 2026-12-25 review (PLAN.md §9): the
+ffmpeg/lanczos and caller-supplied-upscaler image paths run anywhere
+ffmpeg does; cloud (Colab/Kaggle) is one deployment profile among
+several, with its account rules unchanged when used.
 """
 
-from . import lint, runbook
+from . import image_upscale, lint, runbook
 from .encode import (
     PRESET_TO_FFMPEG_ENCODER,
     CommandBuild,
@@ -36,6 +41,7 @@ from .encode import (
     scale_factor_from_upscale_model,
     smoke_encode,
 )
+from .image_upscale import build_image_upscale, make_cbz
 from .server import SLOT_NAME, VideoEnhancerSlot
 
 __version__ = "0.1.0"
@@ -46,9 +52,12 @@ __all__ = [
     "CommandBuild",
     "VideoEnhancerSlot",
     "build_ffmpeg_encode_command",
+    "build_image_upscale",
     "build_rve_command",
     "find_ffmpeg",
+    "image_upscale",
     "lint",
+    "make_cbz",
     "plan_to_ffmpeg_command",
     "probe_nvenc",
     "resolve_video_preset",

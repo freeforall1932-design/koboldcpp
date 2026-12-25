@@ -1,0 +1,16 @@
+{
+  "name": "manhwa-strip-2x",
+  "description": "Colour manhwa episode strip: 2x AnimeJaNai-style upscale in 2048-row bands (tall strips OOM whole-image upscalers), PNG pages out, packed to .cbz by the images batch command. The upscale_model documents the intended learned upscaler; set upscale_command to the actual binary (realesrgan/waifu2x/…) or drop it for the ffmpeg lanczos template path.",
+  "mode": "image",
+  "backend": "pytorch",
+  "video_encoder": "libx264",
+  "audio_encoder": "copy_audio",
+  "subtitle_encoder": "copy_subtitle",
+  "interpolate_model": "none",
+  "upscale_model": "2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth",
+  "scene_detect_method": "none",
+  "output_container": "png",
+  "free_disk_gb": 48,
+  "strip_height": 2048,
+  "overlap": 64
+}

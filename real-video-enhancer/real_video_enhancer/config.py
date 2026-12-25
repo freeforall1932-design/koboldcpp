@@ -28,12 +28,14 @@ __all__ = ["ConfigError", "load_slot_defaults", "load_plan_defaults"]
 #: Render-plan fields (mirrors the Dionysus linter's plan vocabulary
 #: plus the optional bookkeeping fields the shipped plans carry).
 PLAN_KEYS = {
-    "name", "description",
+    "name", "description", "mode",
     "backend", "video_encoder", "audio_encoder", "subtitle_encoder",
     "interpolate_model", "interpolate_factor", "upscale_model",
     "scene_detect_method", "scene_detect_threshold",
     "output_container", "free_disk_gb", "output_size_gb", "is_4k",
     "two_gpu", "expected_parts", "nvenc_ok",
+    "strip_height", "overlap", "upscale_command",
+    "input_width", "input_height", "model_sha256",
 }
 _KNOWN_TOP = {"schema_version", "slot", "plan"}
 _KNOWN_NESTED = {

@@ -180,3 +180,56 @@ executed encode is the synthetic probe clip (`video-enhancer smoke` /
 `test_live_encode.py`) — the same 3-second testsrc shape the runbook's
 own NVENC preflight uses. No real video is routed to the local GPU by
 this folder; renders stay cloud-only.
+
+---
+
+## 9. Owner-requested review (2026-12-25): is this plan already optimal?
+
+**Verdict: the factual core was already near-optimal; the operational
+plan was not.** What follows is the review that produced the
+standalone-first/image landing. §8's local-execution boundary above is
+superseded by the decision update in this section.
+
+### Already optimal — kept unchanged
+
+- **Exact-string fidelity.** Transcribing the runbook's enums/filenames
+  as data and pinning them with tests that re-read the vendored
+  Markdown is the right defence against the expensive failure mode
+  (a renamed preset aborting a 12-hour session). Nothing in the review
+  weakened this.
+- **Vocabulary separation + probe semantics.** RVE preset strings vs
+  FFmpeg encoder names kept apart, NVENC kept only on a *passed*
+  preflight (a listed encoder that cannot load its library correctly
+  probes false — measured), software fallback identical to the runbook.
+- **Two-GPU split correctness.** Video-only `-f segment` split,
+  stream-signature equality before lossless concat, original
+  audio/subtitles remuxed — the plan's strongest section.
+- **Account separation for cloud profiles** (Colab commercial /
+  Kaggle personal non-commercial) — retained verbatim for anyone who
+  uses those profiles.
+
+### Findings (severity = cost of leaving it unfixed)
+
+| # | Finding | Sev | Disposition in this landing |
+|---|---|---|---|
+| F1 | **Cloud-only + `human` CP-0…CP-4 made the folder unexecutable**: the only sanctioned paths needed the owner's Google accounts and GPU sessions, so the template could plan everything and run nothing. A tool plan whose every gate is someone else's cloud is a document, not a tool. | Critical | **Fixed — standalone-first.** Four profiles now: local FFmpeg template (works today, no GPU), local RVE checkout (user-supplied backend, `build --execute`, `$RVE_*` env), Colab, Kaggle. Cloud rules bind only the cloud profiles |
+| F2 | **No image mode**, although the upscale models *are* still-image models (video is them, per frame) and this repo's art side is manga-first. The most testable, most useful half was missing. | High | **Fixed.** `mode: image` plans, `image`/`images` CLI (lanczos template or caller-supplied upscaler command), strip slicing, batch report + `.cbz`, slot `/api/image` |
+| F3 | **No tiling anywhere.** Whole-frame/whole-image upscaling is the classic VRAM OOM — fatal for manhwa strips (10k+ px tall) and 4K frames alike. The plan worried about *disk* (§4.2) but never about *image-size vs VRAM*. | High | **Fixed template-side**: `strip_height`/`overlap` banding with trimmed `vstack` stitch (proven 320×2400→640×4800 exact). RVE-backend-internal tiling stays upstream's problem (backlog V-11) |
+| F4 | **Verification was manual eyeballing** (`ffprobe` output pasted as "evidence"). No asserted contract for output dims / fps / duration. | Medium | **Partially fixed**: `verify` subcommand asserts scale ratio, interpolation fps factor and duration preservation. Exact frame-count needs ffprobe — backlog |
+| F5 | **No resume/skip for hours-long jobs.** redraw-harness already had skip-if-verified + report.json; encodes got nothing — a crash at hour 9 restarts from zero. | Medium | **Partially fixed**: `images` batch has skip-if-verified + `report.json` + continue-on-error. Video chunk-manifest resume is backlog V-8 |
+| F6 | **Model downloads unpinned.** Filenames fetched from a releases URL with no integrity check; a swapped/corrupt asset fails hours in, or worse, silently. | Medium | **Partially fixed**: linter warns `model-unpinned` unless the plan pins `model_sha256`. Enforced download/verify helper is backlog V-9 |
+| F7 | **HDR/pix_fmt not preserved** by the FFmpeg template (builder is probe-free, so 10-bit input can come out 8-bit unnoticed). | Medium | Backlog V-10; `verify` now at least reports pix_fmt changes via probe payloads |
+| F8 | **No local RVE profile**: Colab paths (`/tmp/rve_work`) baked in, `build` could only print. | Medium | **Fixed**: `--backend-py`/`--models-dir`/`--workdir`/`--python` (flags > `$RVE_*` env > defaults) and `build --execute` |
+
+### Decision update (supersedes §3 bullet 1 for this folder)
+
+Owner direction 2026-12-25: **standalone-first.** The "video compute is
+cloud-only / local GPU excluded" rule no longer binds this template —
+running it on the owner's own hardware is the owner's choice, and the
+folder is now liftable as a standalone project (own `LICENSE`, no
+parent-repo imports). Everything else in §3 stands unchanged for the
+cloud profiles: account separation, Kaggle non-commercial, no
+Oracle/Actions pairing, no VPN evasion. CP-0…CP-4 gates are *not*
+retroactively passed — they still describe real T4 evidence, now
+simply as the Colab/Kaggle profile's checklist rather than the only
+path in the plan.

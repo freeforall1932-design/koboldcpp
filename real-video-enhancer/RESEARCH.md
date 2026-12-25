@@ -166,3 +166,46 @@ requested `x264_nvenc` smoke therefore fell back to `libx264` and
 produced a verified 640×360 → 1280×720 (H.264 `yuv420p`, 24/1, AAC)
 encode. The NVENC-kept branch is code-tested but **not yet measured on
 NVENC-capable hardware** (that's CP-0/CP-5 evidence, still owed).
+
+## 10. Image mode: manga pages & manhwa strips (template landing, 2026-12-25)
+
+Still-image upscaling is the same model inventory applied once per
+image instead of once per frame — with content-specific choices the
+video tables don't make:
+
+| Material | Shape | First-choice models (plan `upscale_model`) | Output | Notes |
+|---|---|---|---|---|
+| Manga page (B&W) | single page, ~1600–2400 px tall | `2x_AnimeJaNai_V2_Compact_36k.pth`, `2x_ModernSpanimationV2.pth` | PNG pages → `.cbz` | Line-art fidelity is the whole job; compact 2× models preserve screentone/lines better than photo models. Whole page usually fits one band (`strip_height` unset) |
+| Manhwa episode (colour webtoon) | very tall strip, often 10k+ px | `2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth` (flat colour + lineart); `4xNomos8k_span_otf_weak.pth` only for near-photo art | PNG/WebP → `.cbz` | **Strip slicing is mandatory** (`strip_height` banding + overlap for learned upscalers): whole-strip upscaling is the OOM path (PLAN §9/F3). Colour fidelity: prefer anime-tuned weights over live-action SPAN/Nomos, whose photo priors can shift flat colours |
+| Live-action stills / photo scans | any | `2x_BHI_SpanPlusDynamic_Light.pth` (HQ input), Nomos weak→strong by input quality (§2) | PNG | The §2 table's live-action column, unchanged |
+
+Mechanics landed in `image_upscale.py` (all measured in
+`tests/test_image_upscale.py`, this sandbox, bundled ffmpeg n9.0.2):
+
+- **Lanczos template path** — `scale=iw*N:ih*N:flags=lanczos`, zero
+  setup, exact. Labelled honestly: a resize, not a restoration.
+- **Caller upscaler command** — plan/CLI `upscale_command` with
+  `{input}`/`{output}` placeholders (realesrgan-ncnn-vulkan, waifu2x,
+  a python Real-ESRGAN invocation — owner's binary, owner's models).
+  The plan's `upscale_model` name then documents intent; the command
+  is what runs. No model is vendored by this folder.
+- **Strip slicing** — `crop` bands of `strip_height` rows, optional
+  `overlap` shared rows trimmed (×scale) at `vstack` stitch. Proven
+  round-trip: synthetic 320×2400 strip → 2× in 800-row bands →
+  verified 640×4800 output (`verify --scale 2` PASS).
+- **Batch** — `images` walks a folder, skips existing outputs
+  (skip-if-verified, `--force` overrides), continues past per-file
+  errors, writes `report.json`, packs `.cbz` via stdlib zipfile.
+
+**Boundary with `redraw-harness/` (do not cross):** redraw's contract
+is byte-identical pixels outside the approved mask; whole-image
+upscaling cannot honour that (its own RESEARCH already flags an
+upscale mode "avoid it for preservation"). Image upscaling here is a
+separate, whole-file step — before/after redraw, never inside it.
+
+**Not measured:** any learned-upscaler binary's actual output quality
+on manga/manhwa (no external command was run here — the template
+path proven is lanczos + slice/stitch mechanics), optimal
+`strip_height` vs VRAM per GPU (2048-row bands in the example plan
+are a starting point, not a measurement), and colour-shift deltas
+between anime vs live-action weights on flat-colour art.

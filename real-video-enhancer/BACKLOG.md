@@ -68,6 +68,18 @@ section F). The runbook is captured; no GPU render has been executed. See
 | **I-1** | Document when to use the local SD.cpp path vs the cloud RVE path | **none** | D-6 | Local: no cloud cost, no interpolation. Cloud: interpolation needed, or anime-specific weights. **No code change** |
 | **I-2** | Decide whether SD.cpp should ever gain frame interpolation | **none** | I-1 | Out of scope here. A separate and much larger project; this folder does not attempt it |
 
+## G. Standalone-first review landing (2026-12-25, PLAN §9)
+
+| ID | Item | Status | Depends on | Notes |
+|---|---|---|---|---|
+| **T-8** | Standalone-first profiles + lift-out (LICENSE, env-driven local RVE, `build --execute`) | **done** | T-5 | PLAN §9/F1/F8. Cloud-only (§3) superseded for template scope; cloud account rules unchanged for cloud profiles |
+| **T-9** | Image mode for manga/manhwa (`mode: image`, strip slicing, batch + CBZ, slot endpoint) | **done** | T-3 | PLAN §9/F2/F3. Lanczos template or caller-supplied `{input}/{output}` upscaler command; learned models never vendored |
+| **T-10** | `verify` subcommand (dims/fps/duration contract) | **partial** | T-3 | PLAN §9/F4. Scale + fps-factor + duration asserted; exact frame count needs ffprobe |
+| **V-8** | Video resume/chunk manifest (skip-if-verified per chunk, like `images`) | **none** | T-10 | PLAN §9/F5. Hours-long renders still restart from zero |
+| **V-9** | Enforced model pinning (download + sha256 verify helper) | **partial** | T-9 | PLAN §9/F6. Linter warns `model-unpinned`; nothing downloads or verifies yet |
+| **V-10** | HDR/pix_fmt preservation in the FFmpeg template (probe-aware build) | **none** | T-10 | PLAN §9/F7. 10-bit input can still come out 8-bit |
+| **V-11** | Confirm RVE-backend internal tiling/VRAM behaviour on tall/4K frames | **none** | V-1 | PLAN §9/F3 (upstream half). Template-side strip slicing landed; backend-side unknown until CP-0 |
+
 ---
 
 ## Not on this list
