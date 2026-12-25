@@ -1,0 +1,460 @@
+"""``video-enhancer`` CLI — the side template's command surface.
+
+Subcommands (all dry-run unless ``--execute`` is given):
+
+* ``lint PLAN`` — check a render plan against the runbook facts
+  (``real_video_enhancer.lint``); exit 1 on any error.
+* ``build PLAN -i IN -o OUT`` — print the upstream ``rve-backend.py``
+  command for a plan (refuses plans that fail lint, unless ``--force``).
+* ``encode -i IN -o OUT`` — print the plain-FFmpeg encode/scale command
+  from flags and/or a plan; ``--execute`` actually runs it. This is the
+  template's local encoding half; note the owner rule (PLAN.md §3)
+  that real renders belong on Colab/Kaggle — ``--execute`` is for the
+  synthetic probe and short template checks.
+* ``probe`` — report the discovered ffmpeg, which template encoders it
+  has, the runbook's 3-second NVENC preflight result, and the preset
+  that result recommends.
+* ``smoke -o DIR`` — end-to-end live proof on a synthetic clip:
+  testsrc+sine → scaled re-encode (NVENC probed, falling back to
+  libx264 exactly like the runbook) → ffprobe-style verification.
+* ``split -i IN --duration S -o DIR`` / ``concat`` — the two-GPU
+  chunk-parallel helpers: video-only ``-f segment`` split command, and
+  the lossless concat (+ original-media remux) commands.
+
+Every ``main(argv)`` path returns an int exit code (0 ok, 1 lint/encode
+failure, 2 usage/config error), matching the ``redraw-harness`` CLI
+convention so the console scripts behave under ``sys.exit`` wrapping.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+from . import encode as enc
+from . import lint as lint_mod
+from . import runbook
+from .config import ConfigError, load_plan_defaults
+
+__all__ = ["main", "build_parser"]
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+def _load_plan_file(path) -> dict:
+    with open(path, encoding="utf-8") as fh:
+        plan = json.load(fh)
+    if not isinstance(plan, dict):
+        raise ValueError(f"plan {path} must be a JSON object")
+    return plan
+
+
+def _print_findings(findings, stream=None) -> None:
+    if stream is None:
+        stream = sys.stdout
+    errors = sum(1 for f in findings if f.level == "error")
+    warnings = sum(1 for f in findings if f.level == "warning")
+    for finding in findings:
+        print(finding, file=stream)
+    print(f"\n{errors} error(s), {warnings} warning(s)", file=stream)
+
+
+def _run_argv(argv) -> int:
+    proc = subprocess.run(argv)
+    return int(proc.returncode)
+
+
+def _parse_scale(text):
+    """``2`` / ``2x`` / ``none`` → int factor or None."""
+    if text is None:
+        return None
+    cleaned = str(text).strip().lower()
+    if cleaned in ("", "none", "1", "1x"):
+        return None if cleaned in ("none", "") else 1
+    if cleaned.endswith("x"):
+        cleaned = cleaned[:-1]
+    return int(cleaned)  # ValueError → caller maps to exit 2
+
+
+# --------------------------------------------------------------------------
+# subcommands
+# --------------------------------------------------------------------------
+
+def _cmd_lint(args) -> int:
+    try:
+        plan = _load_plan_file(args.plan)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"ERROR   plan-unreadable: {exc}")
+        return 1
+    findings = lint_mod.lint(plan)
+    if args.json:
+        print(json.dumps([f.as_dict() for f in findings], indent=2))
+    else:
+        _print_findings(findings)
+    return 1 if any(f.level == "error" for f in findings) else 0
+
+
+def _cmd_build(args) -> int:
+    try:
+        plan = _load_plan_file(args.plan)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"ERROR   plan-unreadable: {exc}", file=sys.stderr)
+        return 1
+    findings = lint_mod.lint(plan)
+    errors = [f for f in findings if f.level == "error"]
+    if errors and not args.force:
+        _print_findings(findings, stream=sys.stderr)
+        print("refusing to build a command for a plan that fails lint "
+              "(re-run with --force to override)", file=sys.stderr)
+        return 1
+    help_text = ""
+    if args.help_text_file:
+        try:
+            help_text = Path(args.help_text_file).read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"error: cannot read --help-text-file: {exc}", file=sys.stderr)
+            return 2
+    argv = enc.build_rve_command(
+        plan, args.input, args.output,
+        workdir=args.workdir, python=args.python,
+        backend_py=args.backend_py, models_dir=args.models_dir,
+        help_text=help_text, ffmpeg_path=args.ffmpeg_path,
+        overwrite=args.overwrite,
+    )
+    warnings = [f.message for f in findings if f.level in ("warning", "info")]
+    if args.json:
+        print(json.dumps({"argv": argv, "command": shlex.join(argv),
+                          "warnings": warnings,
+                          "findings": [f.as_dict() for f in findings]},
+                         indent=2))
+    else:
+        print(shlex.join(argv))
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+    return 0
+
+
+def _cmd_encode(args) -> int:
+    plan: dict = {}
+    if args.plan:
+        try:
+            plan = _load_plan_file(args.plan)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(f"ERROR   plan-unreadable: {exc}", file=sys.stderr)
+            return 1
+    elif args.config:
+        try:
+            plan = load_plan_defaults(args.config)
+        except ConfigError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    try:
+        scale = _parse_scale(args.scale) if args.scale is not None else None
+    except ValueError:
+        print(f"error: --scale must be like 2 or 2x, got {args.scale!r}",
+              file=sys.stderr)
+        return 2
+    ffmpeg = enc.find_ffmpeg(args.ffmpeg) or "ffmpeg"
+    build = enc.plan_to_ffmpeg_command(
+        plan, args.input, args.output,
+        nvenc_ok=args.nvenc_ok, ffmpeg=ffmpeg, scale_factor=scale,
+    ) if (args.plan or args.config or args.video_encoder is None
+          ) else enc.build_ffmpeg_encode_command(
+        args.input, args.output,
+        video_preset=args.video_encoder or "libx264",
+        audio_preset=args.audio_encoder or "copy_audio",
+        subtitle_preset=args.subtitle_encoder or "copy_subtitle",
+        scale_factor=scale, nvenc_ok=args.nvenc_ok, ffmpeg=ffmpeg,
+    )
+    # Explicit flags win over the plan (flag > plan > default).
+    # Rebuild once if any encoder flag was typed alongside a plan, so
+    # the printed command never silently ignores what the user asked for.
+    if (args.plan or args.config) and (args.video_encoder
+                                       or args.audio_encoder
+                                       or args.subtitle_encoder):
+        merged = dict(plan)
+        if args.video_encoder:
+            merged["video_encoder"] = args.video_encoder
+        if args.audio_encoder:
+            merged["audio_encoder"] = args.audio_encoder
+        if args.subtitle_encoder:
+            merged["subtitle_encoder"] = args.subtitle_encoder
+        build = enc.plan_to_ffmpeg_command(
+            merged, args.input, args.output,
+            nvenc_ok=args.nvenc_ok, ffmpeg=ffmpeg, scale_factor=scale,
+        )
+    executed = False
+    rc = 0
+    if args.execute:
+        print(build.command, file=sys.stderr)
+        rc = _run_argv(build.argv)
+        executed = True
+        if rc != 0:
+            print(f"error: encode command exited {rc}", file=sys.stderr)
+            return rc if rc else 1
+    if args.json:
+        print(json.dumps({"argv": build.argv, "command": build.command,
+                          "preset": build.preset,
+                          "ffmpeg_encoder": build.ffmpeg_encoder,
+                          "warnings": build.warnings,
+                          "executed": executed}, indent=2))
+    else:
+        print(build.command)
+        for warning in build.warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+    return rc
+
+
+def _cmd_probe(args) -> int:
+    binary = enc.find_ffmpeg(args.ffmpeg)
+    if not binary:
+        print(json.dumps({"ffmpeg": None, "available": False,
+                          "error": "no ffmpeg found (install ffmpeg, set "
+                                   "$FFMPEG_BIN, or pip install "
+                                   "imageio-ffmpeg)"}, indent=2))
+        return 2
+    report = enc.probe_ffmpeg(binary)
+    # NVENC preflight only means something when the encoder is listed;
+    # probe_nvenc records the real encode attempt either way.
+    nvenc_ok = enc.probe_nvenc(binary)
+    report["nvenc_probe_ok"] = nvenc_ok
+    report["recommended_video_preset"] = "x264_nvenc" if nvenc_ok else "libx264"
+    report["note"] = ("T4 has no hardware AV1 encode; av1 preset is "
+                      "software-only (runbook §2.1)")
+    print(json.dumps(report, indent=2))
+    return 0 if report["available"] else 2
+
+
+def _cmd_smoke(args) -> int:
+    try:
+        scale = _parse_scale(args.scale)
+    except ValueError:
+        print(f"error: --scale must be like 2 or 2x, got {args.scale!r}",
+              file=sys.stderr)
+        return 2
+    try:
+        report = enc.smoke_encode(
+            args.output_dir, ffmpeg=args.ffmpeg,
+            video_preset=args.video_encoder,
+            scale_factor=scale if scale is not None else 2,
+        )
+    except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
+        print(f"error: smoke encode failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def _cmd_split(args) -> int:
+    pattern = str(Path(args.output_dir) / args.pattern)
+    try:
+        argv = enc.split_command(args.input, pattern, args.duration,
+                                 parts=args.parts,
+                                 ffmpeg=enc.find_ffmpeg(args.ffmpeg) or "ffmpeg")
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    parts = [pattern % i if "%0" in pattern else f"{pattern}.{i}"
+             for i in range(args.parts)]
+    executed = False
+    if args.execute:
+        Path(args.output_dir).mkdir(parents=True, exist_ok=True)
+        print(args_command(argv), file=sys.stderr)
+        rc = _run_argv(argv)
+        executed = True
+        if rc != 0:
+            return rc
+    if args.json:
+        print(json.dumps({"argv": argv, "command": shlex.join(argv),
+                          "parts": parts, "executed": executed}, indent=2))
+    else:
+        print(shlex.join(argv))
+        print(f"# expected parts: {', '.join(parts)}", file=sys.stderr)
+    return 0
+
+
+def _cmd_concat(args) -> int:
+    ffmpeg = enc.find_ffmpeg(args.ffmpeg) or "ffmpeg"
+    if len(args.part) != 2:
+        print("error: concat needs exactly 2 --part segments "
+              "(runbook §4.6 two-GPU split)", file=sys.stderr)
+        return 2
+    out_dir = Path(args.output)
+    list_path = Path(args.list_file) if args.list_file else \
+        out_dir.parent / "concat.txt"
+    list_text = enc.concat_list_text(args.part)
+    concat_argv = enc.concat_command(str(list_path), args.output, ffmpeg=ffmpeg)
+    remux_argv = enc.remux_command(args.output, args.original, args.final,
+                                   ffmpeg=ffmpeg) if args.original else None
+    executed = False
+    if args.execute:
+        list_path.parent.mkdir(parents=True, exist_ok=True)
+        list_path.write_text(list_text, encoding="utf-8")
+        print(shlex.join(concat_argv), file=sys.stderr)
+        rc = _run_argv(concat_argv)
+        if rc != 0:
+            return rc
+        if remux_argv:
+            print(shlex.join(remux_argv), file=sys.stderr)
+            rc = _run_argv(remux_argv)
+            if rc != 0:
+                return rc
+        executed = True
+    payload = {"list_file": str(list_path), "list_text": list_text,
+               "concat": {"argv": concat_argv, "command": shlex.join(concat_argv)},
+               "executed": executed}
+    if remux_argv:
+        payload["remux"] = {"argv": remux_argv, "command": shlex.join(remux_argv)}
+    if args.json or remux_argv:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(payload["concat"]["command"])
+        print(f"# list file {list_path} would contain:\n{list_text}",
+              file=sys.stderr)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# parser / main
+# --------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="video-enhancer",
+        description="REAL-Video-Enhancer side template: lint render "
+                    "plans and build encoding/upscaling commands "
+                    "(runbook-faithful, dry-run by default).")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("lint", help="check a render plan against the runbook")
+    p.add_argument("plan", help="path to the render plan JSON")
+    p.add_argument("--json", action="store_true", help="emit findings as JSON")
+    p.set_defaults(func=_cmd_lint)
+
+    p = sub.add_parser("build", help="print the rve-backend.py command for a plan")
+    p.add_argument("plan", help="path to the render plan JSON")
+    p.add_argument("-i", "--input", required=True, help="input video path")
+    p.add_argument("-o", "--output", required=True, help="output video path")
+    p.add_argument("--workdir", default="/tmp/rve_work",
+                   help="cloud workdir (default: %(default)s)")
+    p.add_argument("--python", default="python3", help="backend python binary")
+    p.add_argument("--backend-py", default=None,
+                   help="override path to rve-backend.py")
+    p.add_argument("--models-dir", default=None,
+                   help="override models directory")
+    p.add_argument("--ffmpeg-path", default=None,
+                   help="value for --ffmpeg_path (only emitted when the "
+                        "live --help lists the flag)")
+    p.add_argument("--help-text-file", default=None,
+                   help="file holding captured rve-backend.py --help text")
+    p.add_argument("--overwrite", dest="overwrite", action="store_true",
+                   default=None, help="force --overwrite emission")
+    p.add_argument("--no-overwrite", dest="overwrite", action="store_false",
+                   help="never emit --overwrite")
+    p.add_argument("--force", action="store_true",
+                   help="build even when the plan fails lint")
+    p.add_argument("--json", action="store_true", help="emit JSON")
+    p.set_defaults(func=_cmd_build)
+
+    p = sub.add_parser("encode", help="print (or --execute) a plain FFmpeg "
+                                      "encode/scale command from presets")
+    p.add_argument("-i", "--input", required=True, help="input video path")
+    p.add_argument("-o", "--output", required=True, help="output video path")
+    p.add_argument("--plan", default=None, help="render plan JSON for presets")
+    p.add_argument("--config", default=None,
+                   help="config file whose plan block supplies presets")
+    p.add_argument("--video-encoder", default=None,
+                   choices=list(runbook.VIDEO_ENCODER_PRESETS),
+                   help="RVE video preset (overrides plan)")
+    p.add_argument("--audio-encoder", default=None,
+                   choices=list(runbook.AUDIO_ENCODER_PRESETS),
+                   help="RVE audio preset (overrides plan)")
+    p.add_argument("--subtitle-encoder", default=None,
+                   choices=list(runbook.SUBTITLE_ENCODER_PRESETS),
+                   help="RVE subtitle preset (overrides plan)")
+    p.add_argument("--scale", default=None,
+                   help="integer upscale factor like 2 or 2x (default: "
+                        "from the plan's upscale model, else none)")
+    p.add_argument("--nvenc-ok", dest="nvenc_ok", action="store_true",
+                   default=None, help="record a passed NVENC preflight")
+    p.add_argument("--no-nvenc", dest="nvenc_ok", action="store_false",
+                   help="record a FAILED NVENC preflight (forces the "
+                        "libx264/libx265 fallback)")
+    p.add_argument("--ffmpeg", default=None, help="ffmpeg binary path")
+    p.add_argument("--execute", action="store_true",
+                   help="actually run the command (default: dry-run)")
+    p.add_argument("--json", action="store_true", help="emit JSON")
+    p.set_defaults(func=_cmd_encode)
+
+    p = sub.add_parser("probe", help="report ffmpeg + NVENC preflight")
+    p.add_argument("--ffmpeg", default=None, help="ffmpeg binary path")
+    p.set_defaults(func=_cmd_probe)
+
+    p = sub.add_parser("smoke", help="live synthetic encode proof "
+                                     "(testsrc clip, scaled re-encode)")
+    p.add_argument("-o", "--output-dir", required=True,
+                   help="directory for smoke_in/smoke_out files")
+    p.add_argument("--ffmpeg", default=None, help="ffmpeg binary path")
+    p.add_argument("--video-encoder", default="libx264",
+                   choices=list(runbook.VIDEO_ENCODER_PRESETS),
+                   help="RVE video preset to prove (default: %(default)s)")
+    p.add_argument("--scale", default="2x",
+                   help="upscale factor like 2x (default: %(default)s)")
+    p.set_defaults(func=_cmd_smoke)
+
+    p = sub.add_parser("split", help="print the video-only segment split "
+                                     "command for the two-GPU path")
+    p.add_argument("-i", "--input", required=True, help="input video path")
+    p.add_argument("--duration", required=True, type=float,
+                   help="input duration in seconds (ffprobe it first)")
+    p.add_argument("-o", "--output-dir", required=True,
+                   help="directory the parts are written to")
+    p.add_argument("--pattern", default="part_%02d.mkv",
+                   help="segment output pattern (default: %(default)s)")
+    p.add_argument("--parts", type=int, default=2,
+                   help="number of segments (default: %(default)s)")
+    p.add_argument("--ffmpeg", default=None, help="ffmpeg binary path")
+    p.add_argument("--execute", action="store_true",
+                   help="actually run the split")
+    p.add_argument("--json", action="store_true", help="emit JSON")
+    p.set_defaults(func=_cmd_split)
+
+    p = sub.add_parser("concat", help="print lossless concat (+ remux) "
+                                      "commands for two rendered halves")
+    p.add_argument("--part", action="append", required=True, metavar="PATH",
+                   help="rendered half (repeat exactly twice)")
+    p.add_argument("-o", "--output", required=True,
+                   help="merged video-only output")
+    p.add_argument("--original", default=None,
+                   help="original input to remux audio/subtitles from")
+    p.add_argument("--final", default=None,
+                   help="remuxed final output (with --original; "
+                        "default: <output-dir>/output.mkv)")
+    p.add_argument("--list-file", default=None,
+                   help="concat list path (default: beside the output)")
+    p.add_argument("--ffmpeg", default=None, help="ffmpeg binary path")
+    p.add_argument("--execute", action="store_true",
+                   help="write the list file and run concat/remux")
+    p.add_argument("--json", action="store_true", help="emit JSON")
+    p.set_defaults(func=_cmd_concat)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "command", None) == "concat" and args.original \
+            and not args.final:
+        args.final = str(Path(args.output).parent / "output.mkv")
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,468 @@
+"""Integration slot: a Translator-shaped HTTP plan builder (port 5011).
+
+Standalone process on ``127.0.0.1:5011`` by default — the next port in
+this repo's slot sequence after the Translator (5002) and the redraw
+slot (5010). ``--config`` reads the ``slot`` block from
+``config.example.json`` (flag > file > default). The contract mirrors
+``redraw_harness.server`` / ``manga-translator``:
+
+* ``GET /api/extra/version`` → instant health, no backend probing:
+  ``{"result":"RealVideoEnhancer","version":"…","slot":"video-enhancer"}``
+* ``GET /api/presets`` → every enum the UI (and callers) offer: RVE
+  presets, model filenames, the preset→FFmpeg-encoder mapping.
+* ``POST /api/lint`` — JSON render plan → ``{findings, errors, warnings}``
+  (the same linter as the CLI; HTTP 200 with findings, 400 only for a
+  malformed body).
+* ``POST /api/build`` — ``{plan, input, output, workdir?, help_text?,
+  ffmpeg_path?, overwrite?}`` → ``{argv, command, warnings}`` for the
+  upstream ``rve-backend.py``. A plan that fails lint → 400 with the
+  findings attached.
+* ``POST /api/encode`` — ``{plan?, input, output, video_encoder?,
+  audio_encoder?, subtitle_encoder?, scale?, nvenc_ok?}`` →
+  ``{argv, command, preset, ffmpeg_encoder, warnings}`` for the plain
+  FFmpeg template. **Nothing is executed server-side**: this slot is a
+  plan/command builder for a browser or extension caller; the render
+  itself happens in the Colab/Kaggle notebook (PLAN.md §3).
+* ``GET /`` → the small plan-builder page (lint / build RVE / build
+  FFmpeg), no external assets.
+* **CORS on every response** (origin echoed, methods ``GET, POST,
+  OPTIONS``, headers ``Content-Type, X-Video-Enhancer-Token,
+  Authorization``); ``OPTIONS`` → 204 so ``chrome-extension://``
+  origins can call directly.
+* **Optional auth**: with ``token`` set, every ``/api/*`` request
+  requires ``X-Video-Enhancer-Token: <secret>`` (or ``?token=``) → 401.
+* Errors are JSON: ``{"error": "…"}`` — 400 bad request, 401 auth,
+  404 route, 405 method, 413 oversize, 500 internal.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from . import encode as enc
+from . import lint as lint_mod
+from . import runbook
+from .config import ConfigError, load_slot_defaults
+
+__all__ = ["VideoEnhancerSlot", "main", "VERSION", "SLOT_NAME", "UI_HTML"]
+
+VERSION = "0.1.0"
+SLOT_NAME = "video-enhancer"
+MAX_BODY_BYTES = 1 * 1024 * 1024  # 1 MB JSON cap → 413
+
+_CORS_HEADERS = {
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers":
+        "Content-Type, X-Video-Enhancer-Token, Authorization",
+    "Access-Control-Max-Age": "600",
+}
+
+_PLAN_FIELDS = (
+    "backend", "video_encoder", "audio_encoder", "subtitle_encoder",
+    "interpolate_model", "interpolate_factor", "upscale_model",
+    "scene_detect_method", "scene_detect_threshold",
+    "output_container", "free_disk_gb", "output_size_gb", "is_4k",
+    "two_gpu", "expected_parts", "nvenc_ok",
+)
+
+UI_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>REAL-Video-Enhancer — plan builder (port 5011)</title>
+<style>
+ body{font-family:system-ui,sans-serif;background:#18181b;color:#e4e4e7;margin:0}
+ header{padding:14px 18px;border-bottom:1px solid #3f3f46}
+ h1{font-size:17px;margin:0;color:#a3e635}
+ main{display:grid;grid-template-columns:340px 1fr;gap:16px;padding:16px}
+ @media(max-width:800px){main{grid-template-columns:1fr}}
+ .card{background:#27272a;border:1px solid #3f3f46;border-radius:10px;padding:14px}
+ label{display:block;font-size:12px;color:#a1a1aa;margin:10px 0 4px}
+ select,input,textarea{width:100%;box-sizing:border-box;background:#18181b;color:#e4e4e7;
+   border:1px solid #52525b;border-radius:6px;padding:7px}
+ button{background:#a3e635;color:#18181b;border:0;border-radius:6px;padding:8px 12px;
+   margin:12px 8px 0 0;font-weight:600;cursor:pointer}
+ button.secondary{background:#3f3f46;color:#e4e4e7}
+ pre{white-space:pre-wrap;word-break:break-word;background:#09090b;border:1px solid #3f3f46;
+   border-radius:8px;padding:10px;min-height:120px;font-size:12px}
+ .err{color:#f87171}.ok{color:#a3e635}
+</style></head><body>
+<header><h1>REAL-Video-Enhancer — plan builder</h1>
+<div style="font-size:12px;color:#a1a1aa">Lint a render plan, then build the
+rve-backend.py command or the plain FFmpeg encode command. This page never
+renders: real renders run in the Colab/Kaggle notebook (see PLAN.md).</div></header>
+<main>
+ <section class="card">
+  <label>Slot token (only if the slot was started with one)</label>
+  <input id="token" type="password" placeholder="optional">
+  <label>Backend</label><select id="backend"></select>
+  <label>Video encoder preset (RVE string, not an FFmpeg name)</label>
+  <select id="video_encoder"></select>
+  <label>Audio encoder preset</label><select id="audio_encoder"></select>
+  <label>Subtitle encoder preset</label><select id="subtitle_encoder"></select>
+  <label>Interpolate model</label><select id="interpolate_model"></select>
+  <label>Interpolate factor</label><input id="interpolate_factor" type="number" value="2" min="1">
+  <label>Upscale model</label><select id="upscale_model"></select>
+  <label>Scene detect method</label><select id="scene_detect_method"></select>
+  <label>Scene detect threshold</label><input id="scene_detect_threshold" type="number" step="0.1" value="3.5">
+  <label>Output container</label><select id="output_container">
+    <option>mkv</option><option>mp4</option></select>
+  <label>Free disk GB (scratch)</label><input id="free_disk_gb" type="number" value="48">
+  <label>Input path (as the notebook sees it)</label>
+  <input id="input" value="/tmp/rve_work/input.mp4">
+  <label>Output path</label><input id="output" value="/tmp/rve_work/output.mkv">
+  <div>
+    <button id="lintBtn">Lint plan</button>
+    <button id="buildBtn" class="secondary">Build RVE command</button>
+    <button id="encodeBtn" class="secondary">Build FFmpeg command</button>
+  </div>
+ </section>
+ <section class="card"><label>Result</label><pre id="out">Pick options and press Lint plan.</pre></section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+function fill(id, values, current){
+  const el=$(id); el.innerHTML="";
+  for(const v of values){const o=document.createElement("option");
+    o.value=o.textContent=(v==="null"||v===null)?"none":v; if(v===current)o.selected=true; el.append(o);}
+}
+async function api(path, body){
+  const h={"Content-Type":"application/json"};
+  const t=$("token").value.trim(); if(t) h["X-Video-Enhancer-Token"]=t;
+  const r=await fetch(path,{method:body?"POST":"GET",headers:h,
+    body:body?JSON.stringify(body):undefined});
+  const text=await r.text();
+  try{return{r,j:JSON.parse(text)};}catch(e){return{r,j:{error:text}};}
+}
+function plan(){
+  const num=(id)=>{const v=parseFloat($(id).value);return isNaN(v)?null:v;};
+  return {backend:$("backend").value, video_encoder:$("video_encoder").value,
+    audio_encoder:$("audio_encoder").value, subtitle_encoder:$("subtitle_encoder").value,
+    interpolate_model:$("interpolate_model").value,
+    interpolate_factor:parseInt($("interpolate_factor").value||"2",10),
+    upscale_model:$("upscale_model").value,
+    scene_detect_method:$("scene_detect_method").value,
+    scene_detect_threshold:num("scene_detect_threshold"),
+    output_container:$("output_container").value, free_disk_gb:num("free_disk_gb")};
+}
+function show(title, j, ok){
+  $("out").textContent=title+"\\n\\n"+JSON.stringify(j,null,2);
+  $("out").className=ok?"ok":"err";
+}
+$("lintBtn").onclick=async()=>{const{r,j}=await api("/api/lint",{plan:plan()});
+  show(r.ok?"lint: no errors":"lint findings", j, r.ok && j.errors===0);};
+$("buildBtn").onclick=async()=>{const{r,j}=await api("/api/build",
+  {plan:plan(),input:$("input").value,output:$("output").value});
+  show(j.command?"rve-backend.py command (run this in the notebook)":"build refused", j, !!j.command);};
+$("encodeBtn").onclick=async()=>{const{r,j}=await api("/api/encode",
+  {plan:plan(),input:$("input").value,output:$("output").value});
+  show(j.command?"ffmpeg command (template; not executed here)":"encode build failed", j, !!j.command);};
+(async()=>{
+  const{r,j}=await api("/api/presets",null);
+  if(!r.ok){show("could not load /api/presets",j,false);return;}
+  fill("backend",j.backends,"pytorch");
+  fill("video_encoder",j.video_encoder_presets,"libx264");
+  fill("audio_encoder",j.audio_encoder_presets,"copy_audio");
+  fill("subtitle_encoder",j.subtitle_encoder_presets,"copy_subtitle");
+  fill("interpolate_model",["none",...j.interpolate_models],"rife4.25.pkl");
+  fill("upscale_model",["none",...j.upscale_models],"2x_AnimeJaNai_V2_Compact_36k.pth");
+  fill("scene_detect_method",j.scene_detect_methods,"pyscenedetect");
+})();
+</script></body></html>
+"""
+
+
+def _presets_payload() -> dict:
+    return {
+        "video_encoder_presets": list(runbook.VIDEO_ENCODER_PRESETS),
+        "audio_encoder_presets": list(runbook.AUDIO_ENCODER_PRESETS),
+        "subtitle_encoder_presets": list(runbook.SUBTITLE_ENCODER_PRESETS),
+        "scene_detect_methods": list(runbook.SCENE_DETECT_METHODS),
+        "backends": list(runbook.BACKENDS),
+        "interpolate_models": list(runbook.INTERPOLATE_MODELS),
+        "upscale_models": list(runbook.UPSCALE_MODELS),
+        "preset_to_ffmpeg_encoder": dict(enc.PRESET_TO_FFMPEG_ENCODER),
+        "model_releases_url": runbook.MODEL_RELEASES_URL,
+        "version": VERSION,
+    }
+
+
+def _plan_from(body: dict) -> dict:
+    plan = body.get("plan")
+    if plan is None:
+        plan = {k: body[k] for k in _PLAN_FIELDS if k in body}
+    if not isinstance(plan, dict):
+        raise ValueError("plan must be a JSON object")
+    return plan
+
+
+def _lint_payload(plan: dict) -> dict:
+    findings = lint_mod.lint(plan)
+    return {
+        "findings": [f.as_dict() for f in findings],
+        "errors": sum(1 for f in findings if f.level == "error"),
+        "warnings": sum(1 for f in findings if f.level == "warning"),
+    }
+
+
+def _build_payload(body: dict) -> dict:
+    plan = _plan_from(body)
+    for key in ("input", "output"):
+        if not body.get(key):
+            raise ValueError(f"{key} is required")
+    linted = _lint_payload(plan)
+    if linted["errors"]:
+        return {"error": "plan failed lint; refusing to build the command",
+                "findings": linted["findings"]}
+    argv = enc.build_rve_command(
+        plan, body["input"], body["output"],
+        workdir=str(body.get("workdir") or "/tmp/rve_work"),
+        python=str(body.get("python") or "python3"),
+        backend_py=body.get("backend_py"),
+        models_dir=body.get("models_dir"),
+        help_text=str(body.get("help_text") or ""),
+        ffmpeg_path=body.get("ffmpeg_path"),
+        overwrite=body.get("overwrite") if isinstance(
+            body.get("overwrite"), bool) else None,
+    )
+    return {"argv": argv, "command": shlex.join(argv),
+            "warnings": [f["message"] for f in linted["findings"]
+                         if f["level"] in ("warning", "info")],
+            "findings": linted["findings"]}
+
+
+def _encode_payload(body: dict) -> dict:
+    plan = _plan_from(body)
+    for key in ("input", "output"):
+        if not body.get(key):
+            raise ValueError(f"{key} is required")
+    merged = dict(plan)
+    for field in ("video_encoder", "audio_encoder", "subtitle_encoder"):
+        if body.get(field):
+            merged[field] = body[field]
+    scale = body.get("scale")
+    build = enc.plan_to_ffmpeg_command(
+        merged, body["input"], body["output"],
+        nvenc_ok=body.get("nvenc_ok") if isinstance(
+            body.get("nvenc_ok"), bool) else None,
+        ffmpeg=str(body.get("ffmpeg") or "ffmpeg"),
+        scale_factor=int(scale) if isinstance(scale, (int, float)) else None,
+    )
+    return {"argv": build.argv, "command": build.command,
+            "preset": build.preset, "ffmpeg_encoder": build.ffmpeg_encoder,
+            "warnings": build.warnings}
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = f"RealVideoEnhancer/{VERSION}"
+    protocol_version = "HTTP/1.1"
+
+    # -- plumbing ------------------------------------------------------
+    @property
+    def _slot(self) -> "VideoEnhancerSlot":
+        return self.server.slot  # type: ignore[attr-defined]
+
+    def log_message(self, fmt, *args):  # keep test/console output quiet
+        pass
+
+    def _send(self, code: int, body: bytes = b"", *,
+              content_type: str = "application/json") -> None:
+        self.send_response(code)
+        origin = self.headers.get("Origin")
+        self.send_header("Access-Control-Allow-Origin",
+                         origin or "*")
+        self.send_header("Vary", "Origin")
+        for key, value in _CORS_HEADERS.items():
+            self.send_header(key, value)
+        if content_type:
+            self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _json(self, code: int, payload: dict) -> None:
+        self._send(code, json.dumps(payload).encode("utf-8"))
+
+    def _error(self, code: int, message: str, **extra) -> None:
+        self._json(code, {"error": message, **extra})
+
+    def _authorized(self, query: dict) -> bool:
+        token = self._slot.token
+        if not token:
+            return True
+        supplied = self.headers.get("X-Video-Enhancer-Token") \
+            or (query.get("token") or [None])[0]
+        return supplied == token
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY_BYTES:
+            self._error(413, "request body too large")
+            return None
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8") or "{}")
+        except (ValueError, UnicodeDecodeError):
+            self._error(400, "body must be valid JSON")
+            return None
+        if not isinstance(data, dict):
+            self._error(400, "body must be a JSON object")
+            return None
+        return data
+
+    # -- routes ----------------------------------------------------------
+    def do_OPTIONS(self):
+        self._send(204)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        path = parsed.path.rstrip("/") or "/"
+        if path == "/":
+            self._send(200, UI_HTML.encode("utf-8"),
+                       content_type="text/html; charset=utf-8")
+            return
+        if path.startswith("/api/") and not self._authorized(query):
+            self._error(401, "missing or wrong X-Video-Enhancer-Token")
+            return
+        if path in ("/api/extra/version", "/api/health"):
+            self._json(200, {"result": "RealVideoEnhancer",
+                             "version": VERSION, "slot": SLOT_NAME})
+        elif path == "/api/presets":
+            self._json(200, _presets_payload())
+        elif path.startswith("/api/"):
+            self._error(404, f"no such route: {path}")
+        else:
+            self._error(404, f"no such route: {path}")
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        path = parsed.path.rstrip("/") or "/"
+        if not path.startswith("/api/"):
+            self._error(404, f"no such route: {path}")
+            return
+        if not self._authorized(query):
+            self._error(401, "missing or wrong X-Video-Enhancer-Token")
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        try:
+            if path == "/api/lint":
+                self._json(200, _lint_payload(_plan_from(body)))
+            elif path == "/api/build":
+                payload = _build_payload(body)
+                self._json(400 if "error" in payload else 200, payload)
+            elif path == "/api/encode":
+                self._json(200, _encode_payload(body))
+            else:
+                self._error(404, f"no such route: {path}")
+        except ValueError as exc:
+            self._error(400, str(exc))
+        except Exception as exc:  # keep the slot alive on handler bugs
+            self._error(500, f"internal error: {exc}")
+
+
+class VideoEnhancerSlot:
+    """The plan-builder slot as a start/stop object (tests, embedding)."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 5011,
+                 token: str | None = None):
+        self.host = host
+        self.port = port
+        self.token = token or None
+        self._httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def base_url(self) -> str:
+        port = self._httpd.server_address[1] if self._httpd else self.port
+        return f"http://{self.host}:{port}"
+
+    def start(self) -> "VideoEnhancerSlot":
+        httpd = ThreadingHTTPServer((self.host, self.port), _Handler)
+        httpd.slot = self  # type: ignore[attr-defined]
+        httpd.daemon_threads = True
+        self._httpd = httpd
+        self.port = httpd.server_address[1]
+        self._thread = threading.Thread(target=httpd.serve_forever,
+                                        daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+    def __enter__(self) -> "VideoEnhancerSlot":
+        return self.start()
+
+    def __exit__(self, *exc) -> None:
+        self.stop()
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(
+        prog="python -m real_video_enhancer.server",
+        description="Run the video-enhancer slot (Translator-shaped plan "
+                    "builder API). Defaults bind localhost on port 5011; "
+                    "--config reads the slot block from a config file "
+                    "(flag > file > default). The slot builds commands; "
+                    "it never renders video.")
+    parser.add_argument("--config", type=Path, default=None,
+                        help="JSON config file; reads the slot block "
+                             "(host/port/token)")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=5011,
+                        help="slot port (default: %(default)s; "
+                             "0 = ephemeral for dry runs)")
+    parser.add_argument("--token", default=None,
+                        help="optional shared secret "
+                             "(X-Video-Enhancer-Token)")
+    if not any(a in ("-h", "--help") for a in argv):
+        pre = argparse.ArgumentParser(add_help=False)
+        pre.add_argument("--config", type=Path, default=None)
+        try:
+            pre_args, _ = pre.parse_known_args(argv)
+        except SystemExit as exc:  # --config without a value
+            return int(exc.code or 2)
+        if pre_args.config is not None:
+            try:
+                parser.set_defaults(**load_slot_defaults(pre_args.config))
+            except ConfigError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+    args = parser.parse_args(argv)
+
+    slot = VideoEnhancerSlot(host=args.host, port=args.port, token=args.token)
+    slot.start()
+    print(f"RealVideoEnhancer slot listening on {slot.base_url} "
+          f"(slot={SLOT_NAME}, version={VERSION}, "
+          f"token={'set' if args.token else 'none'})")
+    print("health: GET /api/extra/version   lint: POST /api/lint   "
+          "build: POST /api/build   encode: POST /api/encode")
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        print("\nstopping")
+    finally:
+        slot.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

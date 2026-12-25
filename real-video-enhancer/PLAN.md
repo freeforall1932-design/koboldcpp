@@ -1,0 +1,182 @@
+# PLAN — real-video-enhancer
+
+**Status:** the runbook is **captured, not executed**. No Colab session, no
+Kaggle session, no GPU, no Google account. Nothing in this folder has been run.
+
+**Date checked:** 2026-12-25 · **Owner of execution:** Arena agent session ·
+**This repo role:** cloud-side companion for the video-enhancement work
+
+**Handoff:** [HANDOFF.md](HANDOFF.md) · **Worklist:** [BACKLOG.md](BACKLOG.md) ·
+**Research:** [RESEARCH.md](RESEARCH.md) ·
+**Runbook:** [REAL-Video-Enhancer Colab & Kaggle Execution Plan.md](REAL-Video-Enhancer%20Colab%20%26%20Kaggle%20Execution%20Plan.md)
+
+Checkpoint states are `todo`, `doing`, `done`, `blocked` or `human` (human = needs
+the owner's sign-off before the box can be ticked). A checkpoint's gate must pass
+before the next one may start.
+
+---
+
+## 1. What this is
+
+A capture of a complete, self-contained **cloud video-enhancement runbook** for
+`TNTwise/REAL-Video-Enhancer-Colab` (Colab `GPU T4`, Kaggle `GPU T4 x2`):
+RIFE / GMFSS / GIMMVFI frame interpolation plus SPAN / AnimeJaNai / Real-ESRGAN
+upscaling, with FFmpeg or NVENC encode.
+
+It is a **bring-your-own-video** pipeline. The upstream tool and the model
+weights are fetched at run time; nothing is vendored into this repository.
+
+---
+
+## 2. Scope boundary — read this before assuming
+
+**This repository is not changed by any of this.** No runtime dependency is
+added, no existing file is touched, and
+`otherarch/sdcpp/src/pipeline/video_upscale.cpp` is neither replaced nor
+re-implemented. The plan describes a *separate*, cloud-side pipeline.
+
+The relationship to this repository's own video path:
+
+| | This repo (SD.cpp) | The plan (RVE) |
+|---|---|---|
+| Where it runs | **local**, on your own GPU | **cloud** (Colab / Kaggle) |
+| Upscaling | 5 upscalers: `esrgan.hpp`, `flash_vsr.hpp`, `h3_latent_upscaler.hpp`, `ltx_latent_upscaler.hpp`, `mosr.hpp` | SPAN / AnimeJaNai / Real-ESRGAN / Nomos weights |
+| Frame interpolation | **none** — a source-wide search for RIFE, GMFSS, GIMMVFI or any optical-flow frame synthesis returns nothing | RIFE 4.x / GMFSS / GIMMVFI |
+| Model weights | local checkpoints | fetched from the releases URL at run time |
+
+So: **this repo can make a low-resolution clip bigger, but cannot make a 24 fps
+clip smooth.** The plan covers the missing half, on rented cloud GPUs.
+
+Why this repository and not another: it already upscales video, it already has
+the owner's own 2D art work (`redraw-harness/`, `manga-translator/`) whose
+anime footage is exactly what these weights suit, and the owner authors it.
+
+---
+
+## 3. The owner's hard constraints — do not re-propose these
+
+Decisions, not suggestions. From the owner's consolidated architecture report.
+
+- **Video compute is cloud-only.** Routing encodes through the local RTX 3050 Ti
+  Mobile is excluded by owner requirement, not by capability. Every path in the
+  runbook is Colab or Kaggle.
+- **Two accounts, kept separate.** One personal, one business. The commercial
+  account is Colab; Kaggle is the personal, non-commercial one.
+- **Kaggle's free tier is non-commercial** per its Terms of Use (22 June 2025).
+  Commercial business video must not run on free Kaggle notebooks.
+- **Do not pair Oracle Cloud CPU or GitHub Actions CPU with a cloud GPU.** Colab
+  already bundles its own CPU/RAM; splitting raw video buffers across providers
+  causes severe network bottlenecks, and free Colab prohibits SSH, tunnels and
+  distributed workers.
+- **GitHub Actions free hosted runners are not a video-encoding target.** No
+  GPU (`*_nvenc` unavailable), ~2,000 min/month, 500 MB artifact cap.
+- **Do not use a datacenter VPN or rotating-IP proxy for multi-key evasion or
+  personal logins.** Datacenter ASN endpoints resemble bot/evasion traffic, and
+  anti-circumvention tracks projects, billing and usage patterns — not IP alone.
+
+---
+
+## 4. Checkpoints
+
+| CP | Checkpoint | Owner | Depends on | State | Gate (pass = next CP may start) |
+|---|---|---|---|---|---|
+| CP-0 | **Smoke test the pipeline** — Cell 2, then a 5-second clip, single GPU | Human | — | todo | First run **Cell 2** and capture the live `backend/requirements.txt` and the full `rve-backend.py --help` output — the CLI flags can drift on `main`. Then an interactive 5-second smoke test passes end to end in Colab on a T4: input pulled, render completes, output verified with `ffprobe`, output copied back to Drive (or `/kaggle/working`) — **evidence:** the captured `requirements.txt` and `--help` text, the `ffprobe` output showing codec, width, height, frame rate, duration and size, plus the Drive copy listing. Verify the **preset string** works: `x264_nvenc` (RVE) is not `h264_nvenc` (FFmpeg) |
+| CP-1 | **Model and preset decisions recorded** | Agent | CP-0 | todo | One chosen interpolate model and one chosen upscale model, each with the exact filename from §2.2 of the runbook, plus the chosen video/audio/subtitle presets, are written into `RESEARCH.md` with the reason. Every string is an RVE preset, not a raw FFmpeg encoder name |
+| CP-2 | **Kaggle port exercised** (`GPU T4 x2`) | Human | CP-1 | todo | The Kaggle path runs in an interactive session: NVENC preflight reported, `/tmp` free space measured, a render completes, and the output fits the 20 GB `/kaggle/working` cap or is pushed with `rclone` — **evidence:** the measured `/tmp` free space, the NVENC result, and the final file size. Do not mark `human` tasks done on the owner's behalf |
+| CP-3 | **Two-GPU chunk-parallel render verified** | Human + Agent | CP-2 | todo | One long video is split at a keyframe into exactly 2 segments, both rendered concurrently (one per GPU, separate logs), the two outputs' stream signatures compared and **identical** (codec, width, height, pix_fmt, frame rate), then concatenated losslessly with the original audio and subtitles remuxed in — **evidence:** both `gpu_0.log` and `gpu_1.log`, the matching stream signature, and the final `ffprobe` of the merged file |
+| CP-4 | **Unattended run** | Human | CP-3 | todo | A `Save Version -> Save & Run All (Commit)` run completes with the browser closed, and the output is retrieved — **evidence:** the run's completion state in Active Events and the retrieved file's size |
+| CP-5 | **Encoder path decided** | Agent | CP-0 | todo | The NVENC-or-software question is answered for this repo's use: `x264_nvenc` / `x265_nvenc` if the container's driver supports it, else `libx264` / `libx265`. T4 has **no hardware AV1**. The decision and its evidence are in `RESEARCH.md` |
+| CP-6 | **Integration with this repo's video path** | Agent | CP-1 | todo | The relationship to `otherarch/sdcpp/src/pipeline/video_upscale.cpp` is written down: when to use the local SD.cpp path (no cloud cost, no interpolation) and when to use the cloud RVE path (interpolation needed, or anime-specific weights). No code change; a documented decision |
+
+**CP-6 is a documentation checkpoint on purpose.** Adding frame interpolation to
+SD.cpp is a different and much larger project. This folder does not attempt it.
+
+---
+
+## 5. The failure modes you will hit
+
+From the runbook's §5. These are the ones that cost real time.
+
+| Symptom | Root cause | Fix |
+|---|---|---|
+| `unrecognized arguments: ...` | Upstream `main` renamed or removed a CLI flag | Read the printed `rve-backend.py --help` from Cell 2 and update the flag list; the runbook only adds optional flags after checking `HELP_TEXT` |
+| `Cannot load libnvidia-encode.so.1` | The bundled FFmpeg needs a newer NVIDIA driver (570+/610+) than the container provides | Let Cell 4 auto-fallback to `libx264` / `libx265`, or `apt-get install -y --reinstall ffmpeg` |
+| `Stream mismatch before concat` | One half rendered with a different fps, pix_fmt or resolution | Inspect `gpu_0.log` and `gpu_1.log`; identical models, factor and container settings on both halves |
+| Job dies at ~20 min while watching the tab | Interactive idle timeout (docs conflict: 20 vs 60 min) | Use **Save & Run All (Commit)** for full renders |
+| Disk full / out-of-space | Repo, models or intermediates written into the 20 GB `/kaggle/working` | Keep all work inside `/tmp/rve_work`; free intermediates before remux |
+| TensorRT fails or stalls | Needs ~16 GB free disk, a slow per-resolution compile, and 8 GB+ VRAM | Stay on `BACKEND = "pytorch"` on a T4 |
+| Audio or subtitles lost in `.mp4` | Copied codec is incompatible with the MP4 container | Keep `.mkv` output |
+| Kaggle session rejected at startup | Phone unverified, or peak queue saturation | Verify the phone in Settings; retry off-peak; fall back to Colab |
+
+---
+
+## 6. The facts that must stay exact
+
+Transcribed from the runbook and checked by the linter that lives with this
+material. Getting one of these wrong fails late and expensively.
+
+**Encoder presets** (RVE preset strings, *not* FFmpeg encoder names):
+`libx264`, `libx265`, `vp9`, `av1`, `prores`, `ffv1`, `x264_vulkan`,
+`x264_nvenc`, `x265_nvenc` · audio: `aac`, `libmp3lame`, `opus`, `copy_audio` ·
+subtitle: `srt`, `ass`, `webvtt`, `copy_subtitle` · scene detect:
+`pyscenedetect`, `none` · backend: `pytorch`, `tensorrt`.
+
+> `h264_nvenc` and `hevc_nvenc` are **FFmpeg** encoder names. RVE wants
+> `x264_nvenc` and `x265_nvenc`. Passing the FFmpeg name is the single most
+> likely mistake here.
+
+**Models** — interpolate: `rife4.25.pkl`, `rife4.6.pkl`, `rife4.7.pkl`,
+`rife4.18.pkl`, `GIMMVFI_RAFT.pth`, `rife4.22.pkl`, `GMFSS.pkl`, `GMFSS_PRO.pkl` ·
+upscale: `2x_ModernSpanimationV2.pth`, `2x_ModernSpanimationV3.pth`,
+`2x_AnimeJaNai_V2_Compact_36k.pth`,
+`2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth`, `up2x-latest-conservative.pth`,
+`up3x-latest-conservative.pth`, `up4x-latest-conservative.pth`,
+`4xNomos8k_span_otf_weak.pth`, `4xNomos8k_span_otf_medium.pth`,
+`4xNomos8k_span_otf_strong.pth`, `2x_BHI_SpanPlusDynamic_Light.pth`.
+
+All download from
+`https://github.com/TNTwise/real-video-enhancer-models/releases/download/models/{model}`.
+
+**Disk**: ≥10 GB free for PyTorch, ≥16 GB for TensorRT, ≥25 GB for 4K.
+Kaggle's `/kaggle/working` is capped at 20 GB.
+
+---
+
+## 7. Not verified here
+
+- **Nothing was executed.** No Colab session, no Kaggle session, no GPU, no
+  Google account, no model downloaded, no `rve-backend.py` invoked, no output
+  file produced.
+- **The upstream CLI flags were not verified.** `main` can rename them; the
+  runbook guards optional flags (`--ffmpeg_path`, `--overwrite`) by inspecting
+  `--help` at run time. That guard still needs a live `--help`.
+- **The NVENC behaviour of the December 2026 Kaggle image is unknown.** Both
+  cells run a 3-second synthetic NVENC test and auto-fallback to `libx264`.
+- **Model availability is unverified.** The filenames are as captured; whether
+  each release asset still exists was not checked.
+- **Colab and Kaggle quotas, queue lengths and phone-verification rules are
+  dated.** The runbook's §6 lists them as still-unverified.
+- **The Kaggle path is personal, non-commercial use only.**
+
+---
+
+## 8. Template implementation landed (2026-12-25) — checkpoints unchanged
+
+The Dionysus-prepared drop-in was applied here and built out into a
+runnable side template (see [HANDOFF.md](HANDOFF.md) §10). This does
+**not** advance CP-0…CP-4: those gates need a real Colab/Kaggle session
+and stay `todo`/`human`. What the landing adds, mapped to the plan:
+
+| Plan piece | Landed here | Evidence |
+|---|---|---|
+| §6 "facts that must stay exact" | `real_video_enhancer/runbook.py` + `lint.py` (ported from Dionysus `tools/`) | `tests/test_runbook.py` re-reads the vendored runbook Markdown and asserts every preset/model string still appears |
+| CP-5 encoder decision (prepared) | `encode.resolve_video_preset` + `probe_nvenc`: NVENC preset kept only on a passed 3 s preflight, else `libx264`/`libx265` fallback; AV1 flagged software-only | Live probe 2026-12-25: encoder listed but preflight failed → fallback taken (README *Run it*) |
+| CP-3 split/concat arithmetic (prepared) | `encode.split_command` / `concat_command` / `remux_command` from `runbook.split_times` + `stream_signatures_match` | `tests/test_encode.py` pins segment times, maps and list escaping |
+| CP-6 local-vs-cloud decision | Documented in [README.md](README.md) scope table + [RESEARCH.md](RESEARCH.md) §9; SD.cpp untouched | — |
+| Side-template convention | Package + CLI + slot (5011) + config + CI + Colab cell, mirroring `redraw-harness/` | 95 tests green incl. live synthetic encode (`tests/test_live_encode.py`) |
+
+Local-execution boundary for the template (owner rule, §3): the only
+executed encode is the synthetic probe clip (`video-enhancer smoke` /
+`test_live_encode.py`) — the same 3-second testsrc shape the runbook's
+own NVENC preflight uses. No real video is routed to the local GPU by
+this folder; renders stay cloud-only.

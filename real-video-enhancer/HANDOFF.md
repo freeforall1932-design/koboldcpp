@@ -1,0 +1,224 @@
+# SESSION HANDOFF — real-video-enhancer, read this first
+
+Handoff document for the koboldcpp fork's `real-video-enhancer/` folder. If you
+(or a fresh agent session) are picking this up, everything important is here.
+
+**Status: captured, not executed.** No Colab session, no Kaggle session, no GPU,
+no Google account, no render. Nothing here has been run.
+
+---
+
+## 1. What this project is
+
+A complete **cloud video-enhancement runbook** for
+`TNTwise/REAL-Video-Enhancer-Colab` — frame interpolation (RIFE / GMFSS /
+GIMMVFI) plus upscaling (SPAN / AnimeJaNai / Real-ESRGAN / Nomos), with FFmpeg
+or NVENC encode, run on Google Colab `GPU T4` or Kaggle `GPU T4 x2`.
+
+It is a **bring-your-own-video** pipeline: the upstream tool and the model
+weights are fetched at run time. Nothing is vendored into this repository.
+
+**This repository's code is not changed by any of this.** No runtime dependency
+is added, no existing file is touched, and
+`otherarch/sdcpp/src/pipeline/video_upscale.cpp` is neither replaced nor
+re-implemented.
+
+---
+
+## 2. Why it lives in this repository
+
+This fork already owns the owner's Colab GPU work — `colab.ipynb` at the root,
+plus the `library-app/`, `manga-translator/` and `redraw-harness/` companions,
+which share the same Colab account rules, the same workflow and the same
+house-style folder layout. A video-enhancement capability belongs with them
+rather than in a scattered one-off.
+
+The anime-specific weights (AnimeJaNai, ModernSpanimation, SPAN/Nomos, BHI)
+serve this repository's own 2D art work — `manga-translator/` and
+`redraw-harness/` — better than SD.cpp's generic ESRGAN does.
+
+### The honest scope note
+
+This folder does **not** fill a gap inside SD.cpp. SD.cpp's own video path is
+**local**-GPU; the runbook is **cloud-only** by owner requirement. So this is a
+*companion cloud capability*, not an extension of the local pipeline.
+
+| | This repo's SD.cpp path | This folder's cloud path |
+|---|---|---|
+| Where it runs | **local**, on your own GPU | **cloud** (Colab / Kaggle) |
+| Upscaling | 5 upscalers: `esrgan.hpp`, `flash_vsr.hpp`, `h3_latent_upscaler.hpp`, `ltx_latent_upscaler.hpp`, `mosr.hpp` | SPAN / AnimeJaNai / Real-ESRGAN / Nomos weights |
+| Frame interpolation | **none** anywhere in the tree | RIFE 4.x / GMFSS / GIMMVFI |
+| Weights | local checkpoints | fetched at run time from the releases URL |
+| Cost | free, uses your GPU | cloud quota, and the Kaggle tier is personal-use only |
+
+**When to use which** is checkpoint **CP-6** in [PLAN.md](PLAN.md). It is a
+documentation checkpoint on purpose: adding frame interpolation to SD.cpp is a
+different and much larger project, tracked as **I-2** in
+[BACKLOG.md](BACKLOG.md), and this folder does not attempt it.
+
+---
+
+## 3. What is in this folder
+
+| File | What it is |
+|---|---|
+| [PLAN.md](PLAN.md) | checkpoints CP-0…CP-6 with per-checkpoint gates, the hard constraints, and the failure modes |
+| [BACKLOG.md](BACKLOG.md) | every item not shipped, in house format (IDs, status legend, depends-on column) |
+| [RESEARCH.md](RESEARCH.md) | model inventory, encoder presets, backend rules, platform limits |
+| [REAL-Video-Enhancer Colab & Kaggle Execution Plan.md](REAL-Video-Enhancer%20Colab%20%26%20Kaggle%20Execution%20Plan.md) | the full runbook, byte-identical to the owner's Drive original |
+
+The runbook is the authoritative text. `PLAN.md` and `BACKLOG.md` are the
+pickup and the work queue; `RESEARCH.md` is the reference tables.
+
+---
+
+## 4. The hard constraints — owner decisions, not suggestions
+
+- **Video compute is cloud-only.** Routing encodes through the local RTX 3050 Ti
+  Mobile is excluded by owner requirement, not by capability.
+- **Two accounts, kept separate.** One personal, one business. The risk being
+  managed is an account ban and the loss of prepaid balance or data, not
+  throughput.
+- **Colab is the commercial account; Kaggle is the personal one.** Kaggle's
+  free tier is **non-commercial** per its Terms of Use (22 June 2025) — so
+  commercial business video must not run on free Kaggle notebooks.
+- **Do not pair Oracle Cloud CPU or GitHub Actions CPU with a cloud GPU.** Colab
+  already bundles its own CPU/RAM; splitting raw video buffers across providers
+  causes severe network bottlenecks, and free Colab prohibits SSH, tunnels and
+  distributed workers.
+- **GitHub Actions free hosted runners are not an encoding target.** No GPU
+  (`*_nvenc` unavailable), ~2,000 min/month, 500 MB artifact cap.
+- **No datacenter VPN or rotating-IP proxy** for multi-key evasion or personal
+  logins.
+
+---
+
+## 5. Do this next
+
+Work [PLAN.md](PLAN.md)'s checkpoints in order; each gate must pass before the
+next starts.
+
+**CP-0 — smoke test** (human; needs the owner's Google account). First run
+**Cell 2** and capture the live `requirements.txt` and `rve-backend.py --help`
+output — the CLI flags can drift on `main`. Then a 5-second clip, single GPU,
+end to end: pull input → render → `ffprobe` the output → copy back to Drive.
+**Do the smoke test before anything else.** It is cheap and it catches the
+preset-string mistake that otherwise costs a full render.
+
+**CP-1 / CP-5 — decide the models and presets** (agent). One interpolate model,
+one upscale model, the encoder presets and the scene-detect threshold, each
+written into `RESEARCH.md` with its reason.
+
+**CP-2 — exercise the Kaggle port** (human). `GPU T4 x2`, personal
+non-commercial use only.
+
+**CP-3 — two-GPU chunk-parallel render** (human + agent). Split the video only
+at a keyframe, render one half per GPU, compare the two stream signatures, then
+concat losslessly and remux the original audio and subtitles.
+
+**CP-4 — unattended run** (human). `Save Version -> Save & Run All (Commit)`.
+
+**CP-6 — document when to use the local path vs the cloud path** (agent). No
+code change.
+
+---
+
+## 6. The one mistake that will cost you the most
+
+**`h264_nvenc` is an FFmpeg encoder name. RVE wants `x264_nvenc`.**
+
+RVE's `--video_encoder_preset` values are: `libx264`, `libx265`, `vp9`, `av1`,
+`prores`, `ffv1`, `x264_vulkan`, `x264_nvenc`, `x265_nvenc`. Nothing else.
+Passing the FFmpeg name fails with `unrecognized arguments`, and the runbook's
+Cell 4 only adds optional flags after checking the live `--help` output.
+
+Audio: `aac`, `libmp3lame`, `opus`, `copy_audio`.
+Subtitle: `srt`, `ass`, `webvtt`, `copy_subtitle`.
+Scene detect: `pyscenedetect`, `none`. Backend: `pytorch`, `tensorrt`.
+
+---
+
+## 7. Verify before claiming anything
+
+- The 5-second smoke test's `ffprobe` output: codec, width, height, frame rate,
+  duration and size. That is the evidence for CP-0.
+- For CP-3: both `gpu_0.log` and `gpu_1.log`, the two matching stream
+  signatures, and the final `ffprobe` of the merged file.
+- **Never mark a `human` checkpoint done on the owner's behalf.** The GPU
+  checkpoints need the owner's account and their machine's time.
+
+---
+
+## 8. Not verified — do not claim otherwise
+
+- **Nothing was executed.** No Colab session, no Kaggle session, no GPU, no
+  Google account, no model downloaded, no `rve-backend.py` invoked, no output
+  file produced.
+- **The upstream CLI flags were not verified.** `main` can rename them; the
+  runbook guards optional flags (`--ffmpeg_path`, `--overwrite`) by inspecting
+  `--help` at run time. That guard still needs a live `--help`.
+- **The NVENC behaviour of the December 2026 Kaggle image is unknown.** Both
+  cells run a 3-second synthetic NVENC test and auto-fallback to `libx264`.
+- **Model availability is unverified.** The filenames are as captured; whether
+  each release asset still exists was not checked.
+- **Colab and Kaggle quotas, queue lengths and phone-verification rules are
+  dated** facts.
+- **The Kaggle path is personal, non-commercial use only.**
+
+---
+
+## 9. Where the source material came from
+
+The runbook was supplied by the owner as a Google Drive markdown, then audited
+against this repository's source. The audit, the 62-repository survey that
+placed this work here, and a reusable linter that checks a render plan against
+the runbook's exact enums offline live in the sibling repository:
+
+- `freeforall1932-design/dionysus` → `workbench/projects/real-video-enhancer/`
+  — the plan facts as code (`tools/runbook.py`), the linter
+  (`tools/lint_runbook.py`), two example plans, 28 tests, and the survey
+  `workbench/research/repo-benefit-audit-2026-12-25.md`.
+
+The linter checks the *plan* against the runbook's stated facts. It never
+proves a render works.
+
+---
+
+## 10. Update 2026-12-25 — landed in koboldcpp as a runnable template
+
+The prepared drop-in has now been applied in this repository
+(`freeforall1932-design/koboldcpp`, branch `arena/7cd7fa4d-koboldcpp`) —
+the push the Dionysus session could not make — and extended from
+docs-only into a working side template following the `redraw-harness/`
+precedent. **Start here instead of §1's "captured, not executed" framing
+for the code half; §8 still stands for the GPU half.**
+
+What landed beyond the six documents:
+
+- `real_video_enhancer` package (stdlib-only): `runbook` (Dionysus
+  `tools/runbook.py` verbatim), `lint` (Dionysus `tools/lint_runbook.py`,
+  package-adapted), plus new `encode` (RVE + FFmpeg command builders,
+  NVENC probe/fallback, split/concat/remux), `cli`
+  (`lint|build|encode|probe|smoke|split|concat`), `server` (slot on
+  **5011**, next after redraw 5010), `config` (strict), `plans/` (the
+  two Dionysus example plans), `pyproject.toml` (`video-enhancer`,
+  `video-enhancer-slot`), `config.example.json`.
+- Tests: 95 green — the 28 Dionysus linter tests ported, plus encode
+  builder, CLI, config, packaging, slot-API and **live FFmpeg encode**
+  tests. Live proof (2026-12-25, bundled ffmpeg n9.0.2, no GPU):
+  NVENC preflight fails → `x264_nvenc` falls back to `libx264`;
+  synthetic 640×360 → verified 1280×720 H.264/AAC encode.
+- `.github/workflows/real-video-enhancer.yml` (apt-installs ffmpeg so
+  the live proof runs in CI instead of skipping) and a Colab launcher
+  cell in `colab.ipynb` (slot only — it never renders).
+
+**Owner-rule tension, resolved deliberately:** `PLAN.md` §3 excludes
+local-GPU encoding of real videos. The live proof encodes only the
+runbook's own synthetic probe clip (testsrc+sine, CPU encoder after
+fallback) — it does not route any real encode to the local RTX 3050 Ti.
+Real renders remain Colab (commercial) / Kaggle (personal) only; the
+`encode --execute` flag exists for template checks on short clips.
+
+Still not verified (§8 unchanged): any T4 boot, live upstream CLI
+flags, Kaggle-image NVENC behaviour, model availability, quotas.
+CP-0…CP-4 stay `todo`/`human` — do not mark them done.

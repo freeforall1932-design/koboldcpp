@@ -1,0 +1,26 @@
+# Build/packaging metadata for the standalone install.
+# Runtime stays stdlib-only: FFmpeg is an external binary discovered at
+# run time (real_video_enhancer.encode.find_ffmpeg), and the upstream
+# RVE tool + model weights are fetched on Colab/Kaggle, never vendored.
+# The version must match real_video_enhancer.__version__ and
+# server.VERSION — enforced by tests/test_packaging.py. Console-script
+# exit codes come from each main(argv) returning an int (setuptools
+# wraps with sys.exit).
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "real-video-enhancer"
+version = "0.1.0"
+description = "Side template for video encoding and upscaling: runbook-faithful render-plan linter + RVE/FFmpeg command builders + plan-builder slot (5011)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+video-enhancer = "real_video_enhancer.cli:main"
+video-enhancer-slot = "real_video_enhancer.server:main"
+
+[tool.setuptools]
+packages = ["real_video_enhancer"]

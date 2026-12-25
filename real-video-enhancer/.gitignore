@@ -1,0 +1,25 @@
+# Keep private videos, generated encodes, and model weights out of Git.
+.env
+.venv/
+__pycache__/
+models/
+outputs/
+smoke_out/
+*.safetensors
+*.gguf
+*.ckpt
+*.pth
+*.pkl
+# Encoded / intermediate video (smoke clips, split parts, renders).
+*.mkv
+*.mp4
+*.avi
+*.mov
+*.webm
+# Notebook scratch.
+*.log
+concat.txt
+# pip build/install artifacts (`pip install -e .` egg-info, wheels)
+*.egg-info/
+build/
+dist/

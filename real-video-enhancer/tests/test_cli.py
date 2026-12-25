@@ -1,0 +1,164 @@
+"""CLI tests (dry-run paths): lint/build/encode/probe/split/concat.
+
+Everything here asserts on printed command lines and exit codes; the
+only executed encode is the synthetic-clip live proof in
+test_live_encode.py.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from real_video_enhancer import cli  # noqa: E402
+
+PROJECT = Path(__file__).resolve().parents[1]
+ANIME_PLAN = PROJECT / "plans" / "anime-2x-pytorch.json"
+
+
+def run_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = cli.main(argv)
+    return rc, out.getvalue(), err.getvalue()
+
+
+class TestHelp(unittest.TestCase):
+    def test_top_level_help_exits_zero(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                cli.main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+
+    def test_every_subcommand_help_exits_zero(self):
+        for sub in ("lint", "build", "encode", "probe", "smoke",
+                    "split", "concat"):
+            with self.subTest(sub=sub):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        cli.main([sub, "--help"])
+                self.assertEqual(ctx.exception.code, 0)
+
+
+class TestLintCommand(unittest.TestCase):
+    def test_shipped_plan_passes(self):
+        rc, out, _ = run_cli(["lint", str(ANIME_PLAN)])
+        self.assertEqual(rc, 0, out)
+
+    def test_bad_plan_fails_with_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.json"
+            bad.write_text(json.dumps({"video_encoder": "h264_nvenc"}),
+                           encoding="utf-8")
+            rc, out, _ = run_cli(["lint", str(bad)])
+        self.assertEqual(rc, 1)
+        self.assertIn("preset-is-ffmpeg-name", out)
+
+    def test_missing_plan_fails(self):
+        rc, out, _ = run_cli(["lint", "/nonexistent/plan.json"])
+        self.assertEqual(rc, 1)
+        self.assertIn("plan-unreadable", out)
+
+
+class TestBuildCommand(unittest.TestCase):
+    def test_build_prints_rve_command(self):
+        rc, out, err = run_cli(["build", str(ANIME_PLAN),
+                                "-i", "in.mp4", "-o", "out.mkv"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("rve-backend.py", out)
+        self.assertIn("--interpolate_model", out)
+        self.assertIn("rife4.25.pkl", out)
+        self.assertIn("2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth", out)
+        self.assertNotIn("--overwrite", out)
+
+    def test_build_refuses_ffmpeg_named_preset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.json"
+            plan = json.loads(ANIME_PLAN.read_text(encoding="utf-8"))
+            plan["video_encoder"] = "h264_nvenc"
+            bad.write_text(json.dumps(plan), encoding="utf-8")
+            rc, out, err = run_cli(["build", str(bad),
+                                    "-i", "in.mp4", "-o", "out.mkv"])
+            self.assertEqual(rc, 1)
+            self.assertIn("preset-is-ffmpeg-name", err)
+            rc, out, _ = run_cli(["build", str(bad), "-i", "in.mp4",
+                                  "-o", "out.mkv", "--force"])
+            self.assertEqual(rc, 0, out)
+            self.assertIn("h264_nvenc", out)  # forced: passes through verbatim
+
+    def test_build_json_shape(self):
+        rc, out, _ = run_cli(["build", str(ANIME_PLAN), "-i", "in.mp4",
+                              "-o", "out.mkv", "--json"])
+        self.assertEqual(rc, 0, out)
+        payload = json.loads(out)
+        self.assertTrue(payload["argv"][0])
+        self.assertIn("rve-backend.py", payload["command"])
+
+
+class TestEncodeCommand(unittest.TestCase):
+    def test_dry_run_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "never_created.mkv"
+            rc, out, _ = run_cli(["encode", "-i", "in.mp4", "-o", str(out_path),
+                                  "--video-encoder", "libx265",
+                                  "--scale", "2x"])
+            self.assertEqual(rc, 0, out)
+            self.assertFalse(out_path.exists())
+            self.assertIn("-c:v libx265", out)
+            self.assertIn("scale=iw*2:ih*2:flags=lanczos", out)
+
+    def test_plan_flags_and_nvenc_fallback(self):
+        rc, out, err = run_cli([
+            "encode", "--plan", str(ANIME_PLAN), "-i", "in.mp4",
+            "-o", "out.mkv", "--video-encoder", "x265_nvenc", "--no-nvenc"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("-c:v libx265", out)
+        self.assertIn("falling back", err)
+        # Scale came from the plan's 2x upscale model.
+        self.assertIn("scale=iw*2:ih*2:flags=lanczos", out)
+
+    def test_encode_json(self):
+        rc, out, _ = run_cli(["encode", "-i", "in.mp4", "-o", "out.mkv",
+                              "--json"])
+        self.assertEqual(rc, 0, out)
+        payload = json.loads(out)
+        self.assertEqual(payload["preset"], "libx264")
+        self.assertEqual(payload["ffmpeg_encoder"], "libx264")
+        self.assertFalse(payload["executed"])
+
+
+class TestSplitConcatCommands(unittest.TestCase):
+    def test_split_dry_run(self):
+        rc, out, err = run_cli(["split", "-i", "in.mkv", "--duration", "100",
+                                "-o", "split"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("-segment_times 50.000", out)
+        self.assertIn("part_%02d.mkv", out)
+
+    def test_concat_dry_run_json_includes_remux(self):
+        rc, out, _ = run_cli(["concat", "--part", "a.mkv", "--part", "b.mkv",
+                              "-o", "split/merged.mkv",
+                              "--original", "in.mkv", "--json"])
+        self.assertEqual(rc, 0, out)
+        payload = json.loads(out)
+        self.assertIn("file 'a.mkv'", payload["list_text"])
+        self.assertFalse(payload["executed"])
+        self.assertIn("1:a?", payload["remux"]["command"])
+        self.assertTrue(payload["remux"]["command"].endswith("split/output.mkv"))
+
+    def test_concat_requires_exactly_two_parts(self):
+        rc, _, err = run_cli(["concat", "--part", "a.mkv", "-o", "m.mkv"])
+        self.assertEqual(rc, 2)
+        self.assertIn("exactly 2", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

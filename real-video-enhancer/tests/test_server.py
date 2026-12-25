@@ -1,0 +1,175 @@
+"""Slot tests: the 5011 plan-builder API over real local HTTP.
+
+Mirrors how redraw-harness/tests/test_server.py drives its slot: a
+real ThreadingHTTPServer on an ephemeral localhost port, JSON in/out,
+no external network. The slot never executes encodes, so every
+response here is a *built command* or a lint verdict.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import unittest
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from real_video_enhancer import server  # noqa: E402
+from real_video_enhancer.server import VideoEnhancerSlot  # noqa: E402
+
+GOOD_PLAN = {
+    "backend": "pytorch",
+    "video_encoder": "libx264",
+    "audio_encoder": "copy_audio",
+    "subtitle_encoder": "copy_subtitle",
+    "interpolate_model": "rife4.25.pkl",
+    "interpolate_factor": 2,
+    "upscale_model": "2x_AnimeJaNai_V2_Compact_36k.pth",
+    "scene_detect_method": "pyscenedetect",
+    "scene_detect_threshold": 3.5,
+    "output_container": "mkv",
+    "free_disk_gb": 48,
+}
+
+
+def _request(base, method, path, body=None, headers=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(base + path, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    for key, value in (headers or {}).items():
+        req.add_header(key, value)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, resp.headers, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers, exc.read()
+
+
+class TestSlot(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.slot = VideoEnhancerSlot(host="127.0.0.1", port=0).start()
+        cls.base = cls.slot.base_url
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.slot.stop()
+
+    def test_version_health(self):
+        status, headers, raw = _request(self.base, "GET", "/api/extra/version")
+        self.assertEqual(status, 200)
+        payload = json.loads(raw)
+        self.assertEqual(payload["result"], "RealVideoEnhancer")
+        self.assertEqual(payload["slot"], "video-enhancer")
+        self.assertEqual(payload["version"], server.VERSION)
+        self.assertIn("Access-Control-Allow-Origin", headers)
+
+    def test_presets_payload(self):
+        status, _, raw = _request(self.base, "GET", "/api/presets")
+        self.assertEqual(status, 200)
+        payload = json.loads(raw)
+        self.assertIn("x264_nvenc", payload["video_encoder_presets"])
+        self.assertEqual(payload["preset_to_ffmpeg_encoder"]["x264_nvenc"],
+                         "h264_nvenc")
+        self.assertIn("rife4.25.pkl", payload["interpolate_models"])
+
+    def test_lint_good_and_bad_plans(self):
+        status, _, raw = _request(self.base, "POST", "/api/lint",
+                                  {"plan": GOOD_PLAN})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["errors"], 0)
+
+        bad = dict(GOOD_PLAN, video_encoder="h264_nvenc")
+        status, _, raw = _request(self.base, "POST", "/api/lint",
+                                  {"plan": bad})
+        self.assertEqual(status, 200)  # findings are data, not HTTP errors
+        payload = json.loads(raw)
+        self.assertGreaterEqual(payload["errors"], 1)
+        self.assertIn("preset-is-ffmpeg-name",
+                      {f["code"] for f in payload["findings"]})
+
+    def test_build_rve_command(self):
+        status, _, raw = _request(self.base, "POST", "/api/build", {
+            "plan": GOOD_PLAN, "input": "in.mp4", "output": "out.mkv"})
+        self.assertEqual(status, 200)
+        payload = json.loads(raw)
+        self.assertIn("rve-backend.py", payload["command"])
+        self.assertIn("--upscale_model", payload["command"])
+        self.assertIn("--interpolate_factor 2", payload["command"])
+
+    def test_build_refuses_bad_plan_with_400(self):
+        bad = dict(GOOD_PLAN, video_encoder="h264_nvenc")
+        status, _, raw = _request(self.base, "POST", "/api/build", {
+            "plan": bad, "input": "in.mp4", "output": "out.mkv"})
+        self.assertEqual(status, 400)
+        payload = json.loads(raw)
+        self.assertIn("error", payload)
+        self.assertIn("findings", payload)
+
+    def test_encode_command_from_plan(self):
+        status, _, raw = _request(self.base, "POST", "/api/encode", {
+            "plan": GOOD_PLAN, "input": "in.mp4", "output": "out.mkv"})
+        self.assertEqual(status, 200)
+        payload = json.loads(raw)
+        self.assertEqual(payload["ffmpeg_encoder"], "libx264")
+        self.assertIn("scale=iw*2:ih*2:flags=lanczos", payload["command"])
+        self.assertTrue(any("cannot interpolate" in w
+                            for w in payload["warnings"]))
+
+    def test_encode_nvenc_fallback_flag(self):
+        body = {"plan": dict(GOOD_PLAN, video_encoder="x265_nvenc",
+                             upscale_model="none", interpolate_model="none"),
+                "input": "in.mp4", "output": "out.mkv", "nvenc_ok": False}
+        status, _, raw = _request(self.base, "POST", "/api/encode", body)
+        self.assertEqual(status, 200)
+        payload = json.loads(raw)
+        self.assertEqual(payload["preset"], "libx265")
+        self.assertEqual(payload["ffmpeg_encoder"], "libx265")
+
+    def test_unknown_route_404_and_options_204(self):
+        status, _, raw = _request(self.base, "GET", "/api/nope")
+        self.assertEqual(status, 404)
+        self.assertIn("error", json.loads(raw))
+        status, headers, _ = _request(self.base, "OPTIONS", "/api/lint")
+        self.assertEqual(status, 204)
+        self.assertIn("X-Video-Enhancer-Token",
+                      headers.get("Access-Control-Allow-Headers", ""))
+
+    def test_ui_page(self):
+        status, _, raw = _request(self.base, "GET", "/")
+        self.assertEqual(status, 200)
+        html = raw.decode()
+        for marker in ("plan builder", "/api/lint", "/api/build",
+                       "/api/encode", "/api/presets"):
+            self.assertIn(marker, html)
+
+
+class TestSlotAuth(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.slot = VideoEnhancerSlot(host="127.0.0.1", port=0,
+                                     token="s3cret").start()
+        cls.base = cls.slot.base_url
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.slot.stop()
+
+    def test_token_required_on_api(self):
+        status, _, _ = _request(self.base, "GET", "/api/extra/version")
+        self.assertEqual(status, 401)
+        status, _, raw = _request(
+            self.base, "GET", "/api/extra/version",
+            headers={"X-Video-Enhancer-Token": "s3cret"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["result"], "RealVideoEnhancer")
+        # The UI page itself stays open (it prompts for the token).
+        status, _, _ = _request(self.base, "GET", "/")
+        self.assertEqual(status, 200)
+
+
+if __name__ == "__main__":
+    unittest.main()
