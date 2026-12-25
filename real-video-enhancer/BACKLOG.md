@@ -93,6 +93,7 @@ section F). The runbook is captured; no GPU render has been executed. See
 | **T-14** | Pre-flight hardware estimate + live ETA for the Colab wait | **done** | T-11 | `estimate.py` heuristic vs Colab-T4-class reference (verdict/reasons/min-free/VRAM risk; learned-model time honestly unestimated) on every drive job; measured `elapsed_seconds`/`eta_seconds` while running, shown in the page |
 | **V-15** | Integrate an external temporal anime SR / newer VFI backend | **none** | T-13 | Candidates researched in RESEARCH §13: AnimeSR / BasicVSR++ (temporal SR), FILM / GMFSS-Fortuna (VFI). Needs a verified backend + license check per model; diffusion/LLM-guided routes (VEnhancer/STAR/SUPIR) rejected for fidelity + VRAM reasons recorded there |
 | **V-16** | Replace estimator heuristics with measured throughput/VRAM | **none** | T-14, CP-0 | First real RVE run should record wall time, peak VRAM and whether the backend tiles internally (see also V-11); feed back into `estimate.py` ranges |
+| **V-17** | DLSS / Lossless Scaling comparison + playback-tip only | **evaluated — no integration** | — | RESEARCH §14: both are engine-fed (DLSS) or display-capture (LSFG, proprietary, Windows/windowed-only, no SDK/filter) — nothing embeddable in a headless batch slot. Optional user-side tip only: view files through Lossless Scaling on a Windows desktop. Revisit only with a local bake-off (V-16) or if THS ships an API |
 
 ---
 

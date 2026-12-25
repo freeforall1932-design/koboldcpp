@@ -417,3 +417,74 @@ Video files invert every one of those assumptions:
 
 So: FSR in a game player — yes; FSR as this template's video
 processor — no. The gap is not effort, it is missing inputs.
+
+## 14. DLSS / Lossless Scaling vs this template (2026-12-25, owner question)
+
+Owner asked: *does our upscale + interpolation at least match DLSS
+quality? There's also Lossless Scaling — would integrating it or its
+components work, and would we be better than that app?* Short answer:
+**different arenas; no honest blanket "matches DLSS" claim, and
+Lossless Scaling cannot be integrated as a component.** Nothing here
+is measured locally (no DLSS game render, no LSFG capture, no RVE GPU
+run to compare) — this is an architecture/inputs comparison, with
+sources, not a benchmark (a real bake-off is backlog V-16/V-17).
+
+**DLSS (4/4.5-class)** is engine-fed: the game renders low-res frames
+plus motion vectors, depth, exposure and jitter; a transformer model
+accumulates history for super-resolution and generates frames from
+that same data, which is why it holds fine detail and moving text
+more stably than its CNN predecessor in motion
+([NVIDIA DLSS 4](https://research.nvidia.com/labs/adlr/DLSS4/)). Its
+frame generation is explicitly poor at low base rates — reviewers
+recommend ~50–60 fps before enabling it — and generated frames carry
+no new simulation/input
+([DLSS FG explained](https://nvidiareview.com/dlss-4-frame-generation-explained/)).
+That is a *game rendering* quality bar, bought with inputs a video
+file does not contain (§13.3).
+
+**Lossless Scaling** (THS, Steam) is the display-side cousin: it
+captures a window's finished pixels (DXGI/WGC), applies spatial
+scalers (proprietary LS1 ML sharpening-upscale, FSR 1, NIS, Anime4K…
+), and LSFG generates frames by guessing motion from consecutive
+*captured* frames — no engine data, like AMD's driver-level AFMF,
+with the latency/afterimage cost that implies versus DLSS/FSR FG
+([LSFG overview](https://en.namu.wiki/w/Lossless%20Scaling); its own
+store page calls LSFG a proprietary ML model). Minimums are telling:
+≥30 fps at 1080p to generate at all, 60 fps ideal — sub-30 anime is
+below its comfort zone too. Review consensus puts LS1 a notch below
+DLSS 3/3.5 in games, closer to FSR-class
+([Lossless Scaling review](https://searchforloot.com/lossless-scaling/)).
+
+| Question | Verdict |
+|---|---|
+| Does our *default template* (lanczos + minterpolate) match DLSS? | **No.** Lanczos invents nothing and minterpolate's block motion-comp smears cel lines; DLSS-in-a-game wins on both stability and detail. Anyone selling parity here is comparing screenshots, not systems |
+| Does the *RVE anime path* (AnimeJaNai/ModernSpanimation + GMFSS/RIFE) match DLSS *on anime files*? | **Comparable in its own arena, unmeasured.** Offline advantages DLSS can't use: future frames, scene-cut/dedup handling, anime-specialised training, unlimited per-frame compute, ×3/×4 factors. DLSS advantages we can't buy: engine motion/history → better temporal stability at equal input, no per-frame flicker. On a paused still, specialised anime SR can plausibly beat generic DLSS sharpening; in motion, DLSS's stability is the thing to beat (V-16) |
+| Better than Lossless Scaling? | **Depends on the job — see table below** |
+
+**Where each wins:**
+
+| Job | Winner | Why |
+|---|---|---|
+| Produce an enhanced *file* (archive/share/transcode anime or manhwa) | **This template** | LS is display-only: turning its output into a file means screen-capturing its presentation in realtime (OBS/WGC, finicky, pacing/duplication baked in) — guides for permanent file enhancement route you to offline tools instead ([Aiarty LS guide](https://www.aiarty.com/ai-video-enhancer/lossless-scaling.htm)) |
+| Watch/play something *right now* on a Windows PC (old game, emulator, 24 fps video in a player) | **Lossless Scaling** | GPU-realtime, any window, zero render wait; our minterpolate/RIFE path is minutes-to-hours offline and can't touch a live game |
+| Manga/manhwa still upscale | **This template** (operator/RVE anime model) | LS1 is a realtime spatial sharpener; a specialised still model + slicing/stitch is a restoration step, not a display filter |
+| A game with native DLSS | **DLSS** | Engine data + lowest latency; LSFG itself is the fallback for games *without* it |
+
+**Integration verdict for LSFG/LS1 components: no.** (1) Closed
+source: proprietary model, commercial Steam app, Windows-only
+capture pipeline — there is no SDK, library, ffmpeg filter, or
+licensable component to embed; extracting the model isn't an option.
+(2) Wrong shape for the slot: LSFG needs a live window, a compositor
+and a display refresh to pace against; the slot runs headless
+(Linux/Colab) and must emit a deterministic file — capture-recording
+its output would bake realtime pacing errors into the encode.
+(3) The *ideas* are already either present or generic: adaptive
+target-fps (≈ our absolute `interpolate_fps`/factor), fixed ×2/×3/×4
+multipliers (ours), flow-scale motion estimation at reduced
+resolution (a possible minterpolate speed knob, V-14), performance
+mode (≈ compact quality tier). The legitimate remaining use is
+**complementary, outside the template**: play a finished (or original)
+video on a Windows desktop through Lossless Scaling for viewing —
+documented as a tip, not code (backlog V-17). DLSS integration is the
+same answer a fortiori: an engine-render-loop SDK, not a batch video
+filter.
