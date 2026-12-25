@@ -80,6 +80,14 @@ section F). The runbook is captured; no GPU render has been executed. See
 | **V-10** | HDR/pix_fmt preservation in the FFmpeg template (probe-aware build) | **none** | T-10 | PLAN §9/F7. 10-bit input can still come out 8-bit |
 | **V-11** | Confirm RVE-backend internal tiling/VRAM behaviour on tall/4K frames | **none** | V-1 | PLAN §9/F3 (upstream half). Template-side strip slicing landed; backend-side unknown until CP-0 |
 
+## H. Drive-thru frontend ↔ backend (2026-12-25, PLAN §10)
+
+| ID | Item | Status | Depends on | Notes |
+|---|---|---|---|---|
+| **T-11** | Drive-thru slot: upload → queued job → progress poll → download (+ cancel/delete, `/api/drive/info`) | **done** | T-5 | `drive.py` + server glue + UI section. Enum-fields-only uploads; operator-configured backend/upscaler; spooled uploads with cap; 1 worker |
+| **V-12** | Resumable/chunked uploads for multi-GB sources on slow links | **none** | T-11 | Current parser needs one complete multipart body under the cap |
+| **V-13** | Multi-worker job execution (configurable concurrency) | **none** | T-11 | Single worker by design (PLAN §10 decision 3); revisit with measured contention |
+
 ---
 
 ## Not on this list

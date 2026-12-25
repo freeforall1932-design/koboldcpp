@@ -24,11 +24,17 @@ slot (5010). ``--config`` reads the ``slot`` block from
 * ``POST /api/image`` — ``{input, output, scale?, strip_height?,
   overlap?, input_height?, upscale_command?}`` → the still-image
   (manga/manhwa) upscale command sequence (lanczos or caller template,
-  tall-strip slicing included). **Nothing is executed server-side**: this slot is a
-  plan/command builder for a browser or extension caller; the render
-  itself happens in the Colab/Kaggle notebook (PLAN.md §3).
-* ``GET /`` → the small plan-builder page (lint / build RVE / build
-  FFmpeg), no external assets.
+  tall-strip slicing included). These four ``POST``s above execute
+  nothing: they are plan/command builders for a browser or extension
+  caller.
+* **Drive-thru** (``drive.py``): ``POST /api/jobs`` (multipart upload:
+  file + validated enum fields only — never a command string) →
+  queued job; ``GET /api/jobs?id=`` → progress/state;
+  ``GET /api/jobs/file?id=&name=`` → processed file;
+  ``DELETE /api/jobs?id=`` → cancel + cleanup;
+  ``GET /api/drive/info`` → what the host can actually run (ffmpeg,
+  NVENC probe, operator RVE backend / upscaler). One concurrent job.
+* ``GET /`` → the plan-builder + drive-thru page, no external assets.
 * **CORS on every response** (origin echoed, methods ``GET, POST,
   OPTIONS``, headers ``Content-Type, X-Video-Enhancer-Token,
   Authorization``); ``OPTIONS`` → 204 so ``chrome-extension://``
@@ -43,7 +49,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import shlex
+import shutil
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,6 +63,13 @@ from . import encode as enc
 from . import image_upscale as img
 from . import lint as lint_mod
 from . import runbook
+from .drive import (
+    DriveThru,
+    MultipartError,
+    UploadTooLarge,
+    new_job_id,
+    parse_multipart,
+)
 from .config import ConfigError, load_slot_defaults
 
 __all__ = ["VideoEnhancerSlot", "main", "VERSION", "SLOT_NAME", "UI_HTML"]
@@ -135,6 +151,26 @@ renders: real renders run in the Colab/Kaggle notebook (see PLAN.md).</div></hea
  </section>
  <section class="card"><label>Result</label><pre id="out">Pick options and press Lint plan.</pre></section>
 </main>
+<section class="card" style="margin:0 16px 16px">
+ <h2 style="font-size:15px;margin:0 0 4px;color:#a3e635">Drive-thru: upload → process → download</h2>
+ <div id="driveInfo" style="font-size:12px;color:#a1a1aa">checking backend…</div>
+ <label>File (video: mp4/mkv/mov/webm/avi/m4v · image: png/jpg/webp/bmp)</label>
+ <input id="driveFile" type="file">
+ <label>Scale</label><select id="driveScale">
+   <option>1</option><option selected>2</option><option>3</option><option>4</option></select>
+ <label>Image output format (image uploads)</label><select id="driveFormat">
+   <option>png</option><option>webp</option><option>jpg</option></select>
+ <label><input type="checkbox" id="driveInterp" style="width:auto">
+   interpolate frames (video only; needs an RVE backend on this slot — see backend line)</label>
+ <div><button id="driveBtn">Upload &amp; process</button></div>
+ <label>Progress</label>
+ <progress id="driveProg" value="0" max="100" style="width:100%"></progress>
+ <div id="driveStatus" style="font-size:13px;margin-top:6px">Nothing uploaded yet.</div>
+ <a id="driveDl" href="#" style="display:none;margin-top:8px;color:#a3e635;font-weight:600"></a>
+ <div style="font-size:12px;color:#a1a1aa;margin-top:8px">Processing runs on the
+ machine hosting this slot (ffmpeg template, or its configured RVE backend /
+ upscaler). Uploads choose presets only — never commands. One job at a time.</div>
+</section>
 <script>
 const $=id=>document.getElementById(id);
 function fill(id, values, current){
@@ -190,6 +226,70 @@ $("encodeBtn").onclick=async()=>{
   fill("interpolate_model",["none",...j.interpolate_models],"rife4.25.pkl");
   fill("upscale_model",["none",...j.upscale_models],"2x_AnimeJaNai_V2_Compact_36k.pth");
   fill("scene_detect_method",j.scene_detect_methods,"pyscenedetect");
+})();
+</script>
+<script>
+(function(){
+const $d=id=>document.getElementById(id);
+$d("driveBtn").onclick=async()=>{
+  const file=$d("driveFile").files[0];
+  if(!file){$d("driveStatus").textContent="pick a video or image first";return;}
+  const fd=new FormData();
+  fd.append("file",file);
+  fd.append("scale",$d("driveScale").value);
+  fd.append("video_encoder",$d("video_encoder").value);
+  fd.append("audio_encoder",$d("audio_encoder").value);
+  fd.append("subtitle_encoder",$d("subtitle_encoder").value);
+  fd.append("format",$d("driveFormat").value);
+  const isImg=/\.(png|jpe?g|webp|bmp)$/i.test(file.name);
+  if(!isImg && $d("driveInterp").checked)
+    fd.append("interpolate_model",$d("interpolate_model").value);
+  const h={}; const t=$d("token").value.trim();
+  if(t) h["X-Video-Enhancer-Token"]=t;
+  $d("driveStatus").textContent="uploading "+file.name+" …";
+  $d("driveDl").style.display="none";
+  let r,j;
+  try{ r=await fetch("/api/jobs",{method:"POST",headers:h,body:fd});
+       j=await r.json(); }
+  catch(e){ $d("driveStatus").textContent="upload failed: "+e; return; }
+  if(!r.ok){ $d("driveStatus").textContent="upload refused: "+(j.error||r.status); return; }
+  const id=j.id;
+  const timer=setInterval(async()=>{
+    try{
+      const rr=await fetch("/api/jobs?id="+id,{headers:h});
+      const jj=await rr.json();
+      $d("driveProg").value=Math.round((jj.progress||0)*100);
+      const last=(jj.log_tail||[]).slice(-1)[0]||"";
+      $d("driveStatus").textContent=jj.state+(last?" — "+last:"");
+      if(jj.state==="done"){
+        clearInterval(timer);
+        let href="/api/jobs/file?id="+id+"&name="+encodeURIComponent(jj.output_name);
+        if(t) href+="&token="+encodeURIComponent(t);
+        const a=$d("driveDl"); a.href=href;
+        a.textContent="Download "+jj.output_name; a.style.display="inline-block";
+        $d("driveStatus").textContent="done — "+jj.output_name;
+      } else if(jj.state==="error"){
+        clearInterval(timer);
+        $d("driveStatus").textContent="failed: "+jj.error;
+      }
+    }catch(e){ /* keep polling */ }
+  },1000);
+};
+(async()=>{
+  try{
+    const h={}; const t=$d("token").value.trim();
+    if(t) h["X-Video-Enhancer-Token"]=t;
+    const r=await fetch("/api/drive/info",{headers:h});
+    const j=await r.json();
+    if(!r.ok) throw new Error(j.error||r.status);
+    $d("driveInfo").textContent="backend: ffmpeg="
+      +(j.ffmpeg_available?j.ffmpeg:"NOT FOUND")
+      +" · NVENC="+(j.nvenc_ok?"ok":"no (software fallback)")
+      +" · RVE backend="+(j.rve_configured?j.rve_backend:"not configured (no interpolation)")
+      +" · image upscaler="+(j.upscale_command_configured?"operator command":"lanczos template")
+      +" · upload cap "+Math.round(j.max_upload_bytes/1048576)+" MB · 1 job at a time";
+  }catch(e){ $d("driveInfo").textContent="backend info unavailable (token?)"; }
+})();
 })();
 </script></body></html>
 """
@@ -365,6 +465,89 @@ class _Handler(BaseHTTPRequestHandler):
             return None
         return data
 
+    def _drive_get(self, path: str, query: dict) -> None:
+        job_id = (query.get("id") or [None])[0]
+        if not job_id:
+            self._error(400, "id query parameter required")
+            return
+        job = self._slot.drive.get(job_id)
+        if job is None:
+            self._error(404, f"unknown job {job_id!r}")
+            return
+        if path.endswith("/file"):
+            name = (query.get("name") or [None])[0]
+            if not name or name != job.output_name \
+                    or not job.output_path \
+                    or not Path(job.output_path).is_file():
+                self._error(404, "job has no such finished output")
+                return
+            self._send_file(job.output_path, job.output_name)
+            return
+        self._json(200, job.public())
+
+    def _send_file(self, path, download_name: str) -> None:
+        size = Path(path).stat().st_size
+        self.send_response(200)
+        origin = self.headers.get("Origin")
+        self.send_header("Access-Control-Allow-Origin", origin or "*")
+        self.send_header("Vary", "Origin")
+        for key, value in _CORS_HEADERS.items():
+            self.send_header(key, value)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Disposition",
+                         f'attachment; filename="{download_name}"')
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        with open(path, "rb") as fh:
+            shutil.copyfileobj(fh, self.wfile, length=64 * 1024)
+
+    def _handle_job_upload(self) -> None:
+        """POST /api/jobs — drive-thru upload (multipart, spooled)."""
+        slot = self._slot
+        ctype = self.headers.get("Content-Type", "")
+        match = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', ctype)
+        if not match or "multipart/form-data" not in ctype:
+            self._error(400, "expected multipart/form-data with a "
+                             "boundary (file field + enum fields)")
+            return
+        boundary = (match.group(1) or match.group(2)).encode()
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            self._error(400, "Content-Length required (chunked uploads "
+                             "are not supported)")
+            return
+        if length > slot.drive.max_upload_bytes:
+            self.close_connection = True
+            self._error(413, f"upload exceeds the {slot.drive.max_upload_bytes} "
+                             "byte cap (see /api/drive/info)")
+            return
+        job_id = new_job_id()
+        incoming = slot.drive.new_upload(job_id)
+        try:
+            fields, filename = parse_multipart(
+                self.rfile, length, boundary, incoming,
+                slot.drive.max_upload_bytes)
+            if not filename:
+                slot.drive.discard_upload(incoming)
+                self._error(400, "no file part in the upload "
+                                 "(field name for the file is free, the "
+                                 "part must carry a filename)")
+                return
+            job = slot.drive.register(job_id, fields, filename, incoming)
+        except UploadTooLarge as exc:
+            slot.drive.discard_upload(incoming)
+            self._error(413, str(exc))
+            return
+        except (MultipartError, ValueError) as exc:
+            slot.drive.discard_upload(incoming)
+            self._error(400, str(exc))
+            return
+        self._json(201, {"id": job.id, "state": job.state,
+                         "kind": job.kind, "filename": job.filename})
+
     # -- routes ----------------------------------------------------------
     def do_OPTIONS(self):
         self._send(204)
@@ -385,10 +568,33 @@ class _Handler(BaseHTTPRequestHandler):
                              "version": VERSION, "slot": SLOT_NAME})
         elif path == "/api/presets":
             self._json(200, _presets_payload())
+        elif path == "/api/drive/info":
+            self._json(200, self._slot.drive.info())
+        elif path in ("/api/jobs", "/api/jobs/file"):
+            self._drive_get(path, query)
         elif path.startswith("/api/"):
             self._error(404, f"no such route: {path}")
         else:
             self._error(404, f"no such route: {path}")
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        path = parsed.path.rstrip("/") or "/"
+        if path != "/api/jobs":
+            self._error(404, f"no such route: {path}")
+            return
+        if not self._authorized(query):
+            self._error(401, "missing or wrong X-Video-Enhancer-Token")
+            return
+        job_id = (query.get("id") or [None])[0]
+        if not job_id:
+            self._error(400, "id query parameter required")
+            return
+        if self._slot.drive.delete(job_id):
+            self._json(200, {"deleted": job_id})
+        else:
+            self._error(404, f"unknown job {job_id!r}")
 
     def do_POST(self):
         parsed = urlparse(self.path)
@@ -399,6 +605,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if not self._authorized(query):
             self._error(401, "missing or wrong X-Video-Enhancer-Token")
+            return
+        if path == "/api/jobs":
+            self._handle_job_upload()
             return
         body = self._read_json()
         if body is None:
@@ -425,10 +634,20 @@ class VideoEnhancerSlot:
     """The plan-builder slot as a start/stop object (tests, embedding)."""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 5011,
-                 token: str | None = None):
+                 token: str | None = None, *,
+                 jobs_dir: str | None = None,
+                 max_upload_mb: float = 512,
+                 upscale_command: str | None = None,
+                 backend_py: str | None = None,
+                 models_dir: str | None = None):
         self.host = host
         self.port = port
         self.token = token or None
+        self.drive = DriveThru(
+            jobs_dir=jobs_dir,
+            max_upload_bytes=int(float(max_upload_mb) * 1024 * 1024),
+            upscale_command=upscale_command,
+            backend_py=backend_py, models_dir=models_dir)
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -438,6 +657,7 @@ class VideoEnhancerSlot:
         return f"http://{self.host}:{port}"
 
     def start(self) -> "VideoEnhancerSlot":
+        self.drive.start()
         httpd = ThreadingHTTPServer((self.host, self.port), _Handler)
         httpd.slot = self  # type: ignore[attr-defined]
         httpd.daemon_threads = True
@@ -449,6 +669,7 @@ class VideoEnhancerSlot:
         return self
 
     def stop(self) -> None:
+        self.drive.stop()
         if self._httpd is not None:
             self._httpd.shutdown()
             self._httpd.server_close()
@@ -471,8 +692,10 @@ def main(argv: list[str] | None = None) -> int:
         description="Run the video-enhancer slot (Translator-shaped plan "
                     "builder API). Defaults bind localhost on port 5011; "
                     "--config reads the slot block from a config file "
-                    "(flag > file > default). The slot builds commands; "
-                    "it never renders video.")
+                    "(flag > file > default). The slot builds commands "
+                    "and, drive-thru style, processes uploaded "
+                    "videos/images itself (FFmpeg template, or the "
+                    "operator-configured RVE backend / upscaler).")
     parser.add_argument("--config", type=Path, default=None,
                         help="JSON config file; reads the slot block "
                              "(host/port/token)")
@@ -483,6 +706,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--token", default=None,
                         help="optional shared secret "
                              "(X-Video-Enhancer-Token)")
+    parser.add_argument("--jobs-dir", default=None,
+                        help="drive-thru job storage directory "
+                             "(default: fresh temp dir)")
+    parser.add_argument("--max-upload-mb", type=float, default=512,
+                        help="drive-thru upload cap in MB "
+                             "(default: %(default)s)")
+    parser.add_argument("--upscale-command", default=None,
+                        help="operator upscaler template for image jobs "
+                             "({input}/{output} placeholders); never "
+                             "accepted from uploaders")
+    parser.add_argument("--backend-py", default=None,
+                        help="operator path to rve-backend.py; enables "
+                             "interpolation jobs (default: $RVE_BACKEND_PY)")
+    parser.add_argument("--models-dir", default=None,
+                        help="operator RVE models directory")
     if not any(a in ("-h", "--help") for a in argv):
         pre = argparse.ArgumentParser(add_help=False)
         pre.add_argument("--config", type=Path, default=None)
@@ -498,13 +736,20 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
     args = parser.parse_args(argv)
 
-    slot = VideoEnhancerSlot(host=args.host, port=args.port, token=args.token)
+    slot = VideoEnhancerSlot(
+        host=args.host, port=args.port, token=args.token,
+        jobs_dir=args.jobs_dir, max_upload_mb=args.max_upload_mb,
+        upscale_command=args.upscale_command,
+        backend_py=args.backend_py or os.environ.get("RVE_BACKEND_PY"),
+        models_dir=args.models_dir or os.environ.get("RVE_MODELS_DIR"))
     slot.start()
     print(f"RealVideoEnhancer slot listening on {slot.base_url} "
           f"(slot={SLOT_NAME}, version={VERSION}, "
           f"token={'set' if args.token else 'none'})")
     print("health: GET /api/extra/version   lint: POST /api/lint   "
-          "build: POST /api/build   encode: POST /api/encode")
+          "build: POST /api/build   encode: POST /api/encode   "
+          "image: POST /api/image   drive-thru: POST /api/jobs "
+          "(upload -> process -> GET /api/jobs/file)")
     try:
         threading.Event().wait()
     except KeyboardInterrupt:

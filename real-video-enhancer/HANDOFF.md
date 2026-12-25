@@ -259,3 +259,33 @@ Still not verified: learned-upscaler quality on real manga/manhwa
 (no external binary run here), RVE-backend internal tiling (V-11),
 video resume manifest (V-8), enforced model pinning (V-9), HDR
 pix_fmt preservation (V-10), and everything in §8.
+
+---
+
+## 12. Update 2026-12-25 (3) — drive-thru frontend ↔ backend
+
+Owner's question — *the plan talks about processing video; what about
+the frontend talking to the backend, drive-thru style: upload →
+process → download?* — turned out to be the plan's missing half
+(PLAN §10). The slot was a command-string printer; it is now also an
+actual drive-thru, modelled on `manga-translator/`'s Translator slot:
+
+- `drive.py`: spooled multipart uploads (cap default 512 MB),
+  single-worker job queue, enum-only upload fields (never commands —
+  interpolation requires an operator-configured `--backend-py`, else
+  a plain 400), ffmpeg-`time=` progress, cancel/delete, job registry.
+- Server: `POST /api/jobs`, `GET /api/jobs?id=`, `GET /api/jobs/file`,
+  `DELETE /api/jobs?id=`, `GET /api/drive/info`; UI gains a
+  drive-thru section (file pick → presets → Upload & process →
+  progress bar → download link).
+- Operator flags/config: `--jobs-dir`, `--max-upload-mb`,
+  `--upscale-command`, `--backend-py`, `--models-dir` (slot same-name
+  keys). **Token recommended before any tunnel exposure** — the
+  Colab cell tunnels this slot; uploads execute real encodes on the
+  host.
+- Tests: 140 green (125 + 15 drive-thru incl. live video/image
+  round-trips). Protocol table: [RESEARCH.md](RESEARCH.md) §11.
+
+Still not verified: resumable uploads (V-12), multi-worker (V-13),
+GPU interpolation through the slot (needs a configured backend +
+CP-0 evidence), and everything in §8/§11.

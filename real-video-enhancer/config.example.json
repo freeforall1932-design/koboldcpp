@@ -4,7 +4,7 @@
     "host": "127.0.0.1",
     "port": 5011,
     "token": "",
-    "note": "5011 is the next slot port after Translator (5002) and redraw (5010). Set a token before exposing this through a public tunnel; callers then send X-Video-Enhancer-Token."
+    "note": "5011 is the next slot port after Translator (5002) and redraw (5010). Set a token before exposing this through a public tunnel; callers then send X-Video-Enhancer-Token. Drive-thru (upload->process->download) optional slot keys: jobs_dir, max_upload_mb, upscale_command ({input}/{output} template, operator-set only), backend_py, models_dir."
   },
   "plan": {
     "name": "anime-2x-pytorch",

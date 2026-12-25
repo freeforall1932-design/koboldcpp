@@ -39,7 +39,9 @@ PLAN_KEYS = {
 }
 _KNOWN_TOP = {"schema_version", "slot", "plan"}
 _KNOWN_NESTED = {
-    "slot": {"host", "port", "token", "note"},
+    "slot": {"host", "port", "token", "note",
+             "jobs_dir", "max_upload_mb", "upscale_command",
+             "backend_py", "models_dir"},
     "plan": PLAN_KEYS,
 }
 
@@ -97,6 +99,17 @@ def load_slot_defaults(path: Path | str) -> dict[str, Any]:
         if not isinstance(slot["token"], str):
             raise ConfigError("slot.token must be a string")
         defaults["token"] = slot["token"] or None
+    for key in ("jobs_dir", "upscale_command", "backend_py", "models_dir"):
+        if key in slot:
+            if not isinstance(slot[key], str) or not slot[key]:
+                raise ConfigError(f"slot.{key} must be a non-empty string")
+            defaults[key] = slot[key]
+    if "max_upload_mb" in slot:
+        cap = slot["max_upload_mb"]
+        if isinstance(cap, bool) or not isinstance(cap, (int, float)) \
+                or cap <= 0:
+            raise ConfigError("slot.max_upload_mb must be a positive number")
+        defaults["max_upload_mb"] = float(cap)
     return defaults
 
 

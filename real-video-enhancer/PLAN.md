@@ -233,3 +233,57 @@ Oracle/Actions pairing, no VPN evasion. CP-0…CP-4 gates are *not*
 retroactively passed — they still describe real T4 evidence, now
 simply as the Colab/Kaggle profile's checklist rather than the only
 path in the plan.
+
+---
+
+## 10. Drive-thru frontend ↔ backend (owner question, 2026-12-25)
+
+The owner asked: the plan talks about processing video — what about
+the frontend talking to the backend? Can it be drive-thru simple:
+*I hand over (upload) a video, it processes it, and spits it back for
+me to download?*
+
+**Yes — and that asymmetry was the plan's real gap.** §§1–9 described
+the kitchen (runbook, presets, cloud GPUs) in detail and the counter
+(dropping a file in, getting the result out) not at all: the slot
+built command strings for a human to paste into a notebook. This
+section adds the counter. It mirrors the proven Translator-slot shape
+in `manga-translator/` (drop files in the browser → download outputs)
+adapted for payloads three orders of magnitude larger.
+
+```
+browser ──POST /api/jobs (multipart: file + enum fields)──▶ slot
+browser ◀──201 {id, state: queued}────────────────────────── slot
+browser ──GET  /api/jobs?id=… (poll)───────────────────────▶ slot worker
+        queued → running (progress 0..1 from ffmpeg time= markers)
+              → done {output_name, probe} | error {message, log tail}
+browser ◀──GET /api/jobs/file?id=…&name=… (the result)───── slot
+browser ──DELETE /api/jobs?id=… (cancel + cleanup)────────▶ slot
+```
+
+Three design decisions worth recording, because the naive version of
+"just upload and process" gets each of them wrong:
+
+1. **What runs is decided by the operator, not the uploader.**
+   Uploads carry only validated enum fields (runbook presets, scale
+   1–4, fixed containers). A command-supplying field would be remote
+   code execution the moment this slot is tunnelled. The interpolation
+   case makes this concrete: asking for RIFE on a slot with no
+   `--backend-py` configured is refused (400, plainly worded), not
+   silently degraded to a lanczos resize.
+2. **Uploads are spooled to disk, never RAM.** Videos are GB-scale;
+   the multipart parser streams to a temp file under a configurable
+   cap (default 512 MB → 413 past it) and walks boundary offsets.
+3. **One job at a time, honestly.** A single worker queue; the UI and
+   `/api/drive/info` say so. Parallel encodes on one host mostly buy
+   contention, and a second worker is a config decision (backlog
+   V-13), not a default.
+
+Proven end-to-end in `tests/test_drive_thru.py` (15 tests): video
+round-trip (upload 640×360 mp4 → 1280×720 mkv download, probed),
+image round-trip, traversal filename sanitized, oversize 413,
+token auth, interpolation-without-backend 400, wrong-name download
+404. **Not** claimed: resumable/chunked uploads (V-12), multi-worker
+execution (V-13), or any GPU interpolation through the slot (needs an
+operator-configured backend on the host — the T4 evidence is still
+CP-0's to produce).

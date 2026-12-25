@@ -4,7 +4,7 @@
 side template: plan linter + RVE/FFmpeg command builders +
 `video-enhancer` CLI + plan-builder slot on port **5011**, **plus image
 upscaling for manga/manhwa** (still-image mode, tall-strip slicing,
-batch + `.cbz`). 125 tests green including live synthetic encode proofs
+batch + `.cbz`). 140 tests green including live synthetic encode proofs
 (video testsrc → 2× with NVENC-probe fallback; image strip
 320×2400 → verified 640×4800). **No GPU render has ever run**: no
 Colab/Kaggle session, no model downloaded, no upstream
@@ -65,8 +65,22 @@ video-enhancer verify -i in.mp4 -o out.mkv --scale 2 --fps-factor 2   # assert t
 video-enhancer image -i page.png -o page_2x.png --scale 2x            # manga page upscale (lanczos template)
 video-enhancer images ./chapter_pages -o ./upscaled --strip-height 2048 --archive chapter.cbz --execute
 video-enhancer-slot                         # plan-builder UI/API on http://127.0.0.1:5011
-python3 -m unittest discover -s tests -t .  # 125 tests (live encode skips only if no ffmpeg)
+python3 -m unittest discover -s tests -t .  # 140 tests (live encode skips only if no ffmpeg)
 ```
+
+**Drive-thru (the frontend half):** start `video-enhancer-slot`, open
+`http://127.0.0.1:5011`, and use the *Drive-thru* section — upload a
+video or image, pick presets/scale, press **Upload & process**, watch
+progress, download the result. That is the whole loop
+(`POST /api/jobs` → poll `GET /api/jobs?id=` → `GET /api/jobs/file`),
+the slot-host twin of manga-translator's Translator page. Processing
+runs where the slot runs: FFmpeg template by default; interpolation
+only if the operator started the slot with `--backend-py` (see
+`GET /api/drive/info`), image upscaling via the operator's
+`--upscale-command` if set, else lanczos. Uploads carry presets only,
+never commands; set a token (`--token`) before exposing the slot
+through any tunnel. Full protocol: [RESEARCH.md](RESEARCH.md) §11 ·
+design rationale: [PLAN.md](PLAN.md) §10.
 
 | Piece | What it is |
 |---|---|
@@ -75,7 +89,8 @@ python3 -m unittest discover -s tests -t .  # 125 tests (live encode skips only 
 | `real_video_enhancer/encode.py` | Command builders: RVE backend argv (runbook Cell 4 flag-for-flag, `--help`-gated optional flags), plain FFmpeg encode/scale argv with preset→encoder mapping + NVENC fallback, two-GPU split/concat/remux, ffmpeg/NVENC probes |
 | `real_video_enhancer/cli.py` | `lint \| build \| encode \| probe \| smoke \| split \| concat` (dry-run by default) |
 | `real_video_enhancer/image_upscale.py` | Still-image builders: ffmpeg-lanczos upscale or a caller-supplied `{input}/{output}` upscaler command (realesrgan/waifu2x/…), tall-strip slicing with overlap + `vstack` stitch, batch listing, `.cbz` packing |
-| `real_video_enhancer/server.py` | Slot on **5011**: `GET /` plan-builder page (video/image mode), `GET /api/extra/version`, `GET /api/presets`, `POST /api/lint\|/api/build\|/api/encode\|/api/image`; Translator-shaped CORS + optional `X-Video-Enhancer-Token` auth; executes nothing |
+| `real_video_enhancer/drive.py` | Drive-thru engine: spooled multipart uploads (disk, capped), single-worker job queue, enum-only job fields, ffmpeg-progress tracking, cancel/delete; operator-configured RVE backend / upscaler only |
+| `real_video_enhancer/server.py` | Slot on **5011**: `GET /` plan-builder + drive-thru page, `GET /api/extra/version`, `GET /api/presets`, `GET /api/drive/info`, `POST /api/lint\|/api/build\|/api/encode\|/api/image`, `POST/GET/DELETE /api/jobs` (+ `/file` download); Translator-shaped CORS + optional `X-Video-Enhancer-Token` auth |
 | `plans/` | Example plans: the two Dionysus video plans (anime 2× PyTorch; live-action 4K TensorRT two-GPU) + `manhwa-strip-2x.json` (image mode, strip-banded) |
 | `config.example.json` · `pyproject.toml` · `requirements.txt` | Strict `--config` (flag > file > default, unknown keys → exit 2); console scripts; **zero runtime dependencies** |
 | `.github/workflows/real-video-enhancer.yml` · last `colab.ipynb` cell | CI (incl. apt-ffmpeg so the live encode proof runs, not skips) · Colab launcher for the slot |
@@ -185,7 +200,7 @@ Colab for commercial clips already in Drive, Kaggle for personal/overnight rende
 
 ## Not verified here
 
-The template code (linter, builders, slot, CLI) is tested — 125 tests
+The template code (linter, builders, slot, CLI) is tested — 140 tests
 including a live synthetic-clip FFmpeg encode — but **no GPU render has
 been executed**. Specifically unproven: that the stack
 boots on a T4; that the pinned `RVEColab.ipynb` strings still match the upstream

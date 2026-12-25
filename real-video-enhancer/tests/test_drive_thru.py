@@ -1,0 +1,296 @@
+"""Drive-thru tests: upload → process → poll → download (slot host).
+
+The flow under test is the literal drive-thru: a multipart POST with a
+file + validated enum fields only, a queued job executed by the slot's
+single worker, progress/state polling, and the processed file back
+over GET. Live classes need a real ffmpeg (skipped only when none
+exists anywhere, like the other live tests); validation/413/auth
+behaviour is pinned without one.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from real_video_enhancer import drive as drive_mod  # noqa: E402
+from real_video_enhancer import encode as enc  # noqa: E402
+from real_video_enhancer.server import VideoEnhancerSlot  # noqa: E402
+
+FFMPEG = enc.find_ffmpeg()
+HAVE_FFMPEG = bool(FFMPEG and Path(FFMPEG).exists())
+BOUNDARY = "----RveTestBoundary7f3a"
+
+
+def multipart_body(fields: dict, filename: str | None, data: bytes) -> bytes:
+    parts = []
+    for key, value in fields.items():
+        parts.append(
+            f"--{BOUNDARY}\r\n"
+            f'Content-Disposition: form-data; name="{key}"\r\n\r\n'
+            f"{value}\r\n".encode())
+    if filename is not None:
+        parts.append(
+            f"--{BOUNDARY}\r\n"
+            f'Content-Disposition: form-data; name="file"; '
+            f'filename="{filename}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n".encode()
+            + data + b"\r\n")
+    parts.append(f"--{BOUNDARY}--\r\n".encode())
+    return b"".join(parts)
+
+
+def http(base, method, path, body=None, headers=None, content_type=None):
+    req = urllib.request.Request(base + path, data=body, method=method)
+    if content_type:
+        req.add_header("Content-Type", content_type)
+    for key, value in (headers or {}).items():
+        req.add_header(key, value)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, resp.headers, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers, exc.read()
+
+
+def post_job(base, fields, filename, data, headers=None):
+    body = multipart_body(fields, filename, data)
+    status, _h, raw = http(
+        base, "POST", "/api/jobs", body=body, headers=headers,
+        content_type=f"multipart/form-data; boundary={BOUNDARY}")
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        payload = {"raw": raw[:200]}
+    return status, payload
+
+
+def wait_job(base, job_id, timeout=90):
+    deadline = time.time() + timeout
+    last = {}
+    while time.time() < deadline:
+        status, _h, raw = http(base, "GET", f"/api/jobs?id={job_id}")
+        if status != 200:
+            return {"state": "missing", "status": status}
+        last = json.loads(raw)
+        if last["state"] in ("done", "error"):
+            return last
+        time.sleep(0.25)
+    return {**last, "state": "timeout"}
+
+
+class TestMultipartParser(unittest.TestCase):
+    def test_fields_and_file_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "file.bin"
+            body = multipart_body({"scale": "2", "note": "hi"},
+                                  "clip.mp4", b"\x00\x01binary\xff")
+            fields, filename = drive_mod.parse_multipart(
+                io.BytesIO(body), len(body), BOUNDARY.encode(), dest,
+                max_bytes=10_000)
+            self.assertEqual(fields, {"scale": "2", "note": "hi"})
+            self.assertEqual(filename, "clip.mp4")
+            self.assertEqual(dest.read_bytes(), b"\x00\x01binary\xff")
+
+    def test_oversize_raises(self):
+        body = multipart_body({}, "clip.mp4", b"x" * 5000)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(drive_mod.UploadTooLarge):
+                drive_mod.parse_multipart(
+                    io.BytesIO(body), len(body), BOUNDARY.encode(),
+                    Path(tmp) / "f", max_bytes=1024)
+
+    def test_truncated_raises(self):
+        body = multipart_body({}, "clip.mp4", b"data")[:20]
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(drive_mod.MultipartError):
+                drive_mod.parse_multipart(
+                    io.BytesIO(body), len(body), BOUNDARY.encode(),
+                    Path(tmp) / "f", max_bytes=10_000)
+
+
+class SlotFixture(unittest.TestCase):
+    slot_kwargs: dict = {}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.jobs_dir = tempfile.mkdtemp(prefix="rve-drive-test-")
+        cls.slot = VideoEnhancerSlot(host="127.0.0.1", port=0,
+                                     jobs_dir=cls.jobs_dir,
+                                     **cls.slot_kwargs).start()
+        cls.base = cls.slot.base_url
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.slot.stop()
+        shutil.rmtree(cls.jobs_dir, ignore_errors=True)
+
+
+class TestDriveValidation(SlotFixture):
+    def test_info_reports_host_capabilities(self):
+        status, _h, raw = http(self.base, "GET", "/api/drive/info")
+        self.assertEqual(status, 200)
+        info = json.loads(raw)
+        self.assertTrue(info["drive_thru"])
+        self.assertEqual(info["concurrent_jobs"], 1)
+        self.assertFalse(info["rve_configured"])
+        self.assertGreater(info["max_upload_bytes"], 0)
+
+    def test_unsupported_extension_refused(self):
+        status, payload = post_job(self.base, {}, "evil.exe", b"MZ")
+        self.assertEqual(status, 400)
+        self.assertIn("unsupported", payload["error"])
+
+    def test_interpolation_without_backend_refused(self):
+        status, payload = post_job(
+            self.base, {"interpolate_model": "rife4.25.pkl"},
+            "clip.mp4", b"not-a-video")
+        self.assertEqual(status, 400)
+        self.assertIn("backend", payload["error"])
+
+    def test_ffmpeg_encoder_name_refused_as_preset(self):
+        status, payload = post_job(
+            self.base, {"video_encoder": "h264_nvenc"}, "clip.mp4", b"x")
+        self.assertEqual(status, 400)
+        self.assertIn("video_encoder", payload["error"])
+
+    def test_missing_file_part_refused(self):
+        status, payload = post_job(self.base, {"scale": "2"}, None, b"")
+        self.assertEqual(status, 400)
+        self.assertIn("no file part", payload["error"])
+
+    def test_unknown_job_404(self):
+        status, _h, _raw = http(self.base, "GET", "/api/jobs?id=nope123")
+        self.assertEqual(status, 404)
+
+    def test_traversal_filename_sanitized_and_deletable(self):
+        status, payload = post_job(
+            self.base, {"video_encoder": "libx264"},
+            "../../evil.mp4", b"not-a-video")
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload["filename"], "evil.mp4")
+        job = self.slot.drive.get(payload["id"])
+        self.assertIsNotNone(job)
+        self.assertTrue(job.src_path.startswith(self.jobs_dir))
+        status, _h, raw = http(
+            self.base, "DELETE", f"/api/jobs?id={payload['id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["deleted"], payload["id"])
+        status, _h, _raw = http(
+            self.base, "GET", f"/api/jobs?id={payload['id']}")
+        self.assertEqual(status, 404)
+
+    def test_ui_page_mentions_drive_thru(self):
+        status, _h, raw = http(self.base, "GET", "/")
+        self.assertEqual(status, 200)
+        html = raw.decode()
+        for marker in ("Drive-thru", "driveFile", "/api/jobs",
+                       "Upload &amp; process"):
+            self.assertIn(marker, html)
+
+
+class TestDriveOversize(SlotFixture):
+    slot_kwargs = {"max_upload_mb": 0.001}  # ~1 KB cap
+
+    def test_oversize_upload_413(self):
+        status, payload = post_job(
+            self.base, {}, "clip.mp4", b"x" * 5000)
+        self.assertEqual(status, 413, payload)
+
+
+class TestDriveAuth(SlotFixture):
+    slot_kwargs = {"token": "s3cret"}
+
+    def test_upload_requires_token(self):
+        status, _payload = post_job(self.base, {}, "clip.mp4", b"x")
+        self.assertEqual(status, 401)
+        status, payload = post_job(
+            self.base, {"video_encoder": "libx264"}, "clip.mp4", b"x",
+            headers={"X-Video-Enhancer-Token": "s3cret"})
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(self.slot.drive.delete(payload["id"]), True)
+
+
+def _make_png(ffmpeg, path, size):
+    subprocess.run([ffmpeg, "-y", "-f", "lavfi",
+                    "-i", f"testsrc=size={size}:rate=1:duration=1",
+                    "-frames:v", "1", str(path)],
+                   check=True, capture_output=True, timeout=60)
+
+
+@unittest.skipUnless(HAVE_FFMPEG, f"no ffmpeg binary found ({FFMPEG!r})")
+class TestDriveThruLive(SlotFixture):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.assets = tempfile.mkdtemp(prefix="rve-drive-assets-")
+        cls.video = str(Path(cls.assets) / "clip.mp4")
+        enc.make_test_clip(cls.video, ffmpeg=FFMPEG)  # 640x360, 3s
+        cls.page = Path(cls.assets) / "page.png"
+        _make_png(FFMPEG, cls.page, "320x200")
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        shutil.rmtree(cls.assets, ignore_errors=True)
+
+    def _download(self, job_id, name):
+        status, _h, raw = http(
+            self.base, "GET", f"/api/jobs/file?id={job_id}&name={name}")
+        return status, raw
+
+    def test_video_drive_thru_roundtrip(self):
+        data = Path(self.video).read_bytes()
+        status, payload = post_job(
+            self.base,
+            {"video_encoder": "libx264", "scale": "2"},
+            "clip.mp4", data)
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload["kind"], "video")
+        final = wait_job(self.base, payload["id"])
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(final["output_name"], "clip_enhanced.mkv")
+        self.assertGreater(final["output_size"], 0)
+        self.assertEqual(final["probe"]["width"], 1280)
+        # Wrong name is not downloadable; right name round-trips.
+        status, _raw = self._download(payload["id"], "clip.mp4")
+        self.assertEqual(status, 404)
+        status, raw = self._download(payload["id"], final["output_name"])
+        self.assertEqual(status, 200)
+        out = Path(self.assets) / "downloaded.mkv"
+        out.write_bytes(raw)
+        info = enc.probe_output(FFMPEG, out)
+        self.assertEqual((info["width"], info["height"]), (1280, 720))
+        self.assertEqual(info["codec_name"], "h264")
+
+    def test_image_drive_thru_roundtrip(self):
+        status, payload = post_job(
+            self.base, {"scale": "2", "format": "png"},
+            "page.png", self.page.read_bytes())
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload["kind"], "image")
+        final = wait_job(self.base, payload["id"])
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(final["output_name"], "page_upscaled.png")
+        status, raw = self._download(payload["id"], final["output_name"])
+        self.assertEqual(status, 200)
+        out = Path(self.assets) / "page_downloaded.png"
+        out.write_bytes(raw)
+        info = enc.probe_output(FFMPEG, out)
+        self.assertEqual((info["width"], info["height"]), (640, 400))
+
+
+if __name__ == "__main__":
+    unittest.main()

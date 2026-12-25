@@ -209,3 +209,39 @@ path proven is lanczos + slice/stitch mechanics), optimal
 `strip_height` vs VRAM per GPU (2048-row bands in the example plan
 are a starting point, not a measurement), and colour-shift deltas
 between anime vs live-action weights on flat-colour art.
+
+## 11. Drive-thru protocol (frontend ↔ backend, 2026-12-25)
+
+The slot page's drive-thru section is the whole UX: pick a file,
+pick presets (the same selects the plan builder uses), press
+*Upload & process*, watch progress, download. Underneath
+(`drive.py`, protocol recorded here so other frontends — e.g. an
+nh-dw-side button — can speak it):
+
+| Call | Body / params | Returns |
+|---|---|---|
+| `POST /api/jobs` | multipart: `file` part (video mp4/mkv/mov/webm/avi/m4v or image png/jpg/webp/bmp) + optional enum fields `video_encoder`, `audio_encoder`, `subtitle_encoder`, `output_container` (mkv/mp4), `scale` (1–4), `interpolate_model`+`interpolate_factor`, image: `format`, `strip_height` | `201 {id, state, kind, filename}`; 400 validation (incl. interpolation without a configured backend), 401 token, 413 over cap |
+| `GET /api/jobs?id=` | — | `{state: queued\|running\|done\|error, progress 0..1, warnings, output_name, output_size, probe, error, log_tail}` |
+| `GET /api/jobs/file?id=&name=` | name must equal the recorded `output_name` | the processed file (`application/octet-stream`, attachment) |
+| `DELETE /api/jobs?id=` | — | cancels the running command if any, deletes the job dir |
+| `GET /api/drive/info` | — | host capabilities: ffmpeg path/availability, cached NVENC probe, RVE backend path or null, operator-upscaler configured?, upload cap, concurrency=1 |
+
+Facts worth knowing before building a frontend on this:
+
+- **Kind is detected from the filename extension**, and the two kinds
+  validate different fields (image jobs reject attention to
+  video-only fields by simply not using them; video jobs reject
+  unknown presets by name with the valid list).
+- **Progress is real but coarse**: ffmpeg `time=` stderr markers
+  against the probed input duration for video; per-command fractions
+  for multi-command image jobs. Treat it as a heartbeat, not a metronome.
+- **The host decides capability.** `/api/drive/info` is the contract a
+  frontend should render from (grey out interpolation when
+  `rve_configured` is false instead of letting users discover the 400).
+- **Jobs are ephemeral by default** (temp jobs dir; `--jobs-dir` to
+  persist). A done job's output lives until DELETE or restart — fine
+  for a personal slot, not a public service (no auth beyond the shared
+  token, no per-user isolation; see V-12/V-13).
+- **Uploads spool to disk** under `--max-upload-mb` (default 512);
+  the parser rejects chunked bodies (fetch/FormData always send
+  `Content-Length`, so browsers are unaffected).
