@@ -266,5 +266,76 @@ class TestStreamParsing(unittest.TestCase):
         self.assertEqual(enc.find_ffmpeg("/opt/bin/ffmpeg"), "/opt/bin/ffmpeg")
 
 
+class TestMinterpolateTemplate(unittest.TestCase):
+    """Explicit FFmpeg-minterpolate interpolation (never silent RIFE)."""
+
+    def test_parse_frame_rate_spellings(self):
+        self.assertEqual(enc.parse_frame_rate("24/1"), 24.0)
+        self.assertEqual(enc.parse_frame_rate("30000/1001"), 30000 / 1001)
+        self.assertEqual(enc.parse_frame_rate("23.976"), 23.976)
+        self.assertEqual(enc.parse_frame_rate(48), 48.0)
+        self.assertIsNone(enc.parse_frame_rate(None))
+        self.assertIsNone(enc.parse_frame_rate("0/0"))
+        self.assertIsNone(enc.parse_frame_rate("fast"))
+        self.assertIsNone(enc.parse_frame_rate(-24))
+
+    def test_target_fps_resolution(self):
+        self.assertEqual(enc.minterpolate_target_fps(
+            interpolate_factor=2, input_fps=24), 48.0)
+        self.assertEqual(enc.minterpolate_target_fps(
+            interpolate_factor=3, input_fps="30000/1001"), 30000 / 1001 * 3)
+        # An absolute output fps wins over the factor math.
+        self.assertEqual(enc.minterpolate_target_fps(
+            interpolate_factor=2, input_fps=24, output_fps=60), 60.0)
+        self.assertIsNone(enc.minterpolate_target_fps(interpolate_factor=1,
+                                                      input_fps=24))
+        self.assertIsNone(enc.minterpolate_target_fps())
+        with self.assertRaises(ValueError):
+            enc.minterpolate_target_fps(interpolate_factor=2)
+        with self.assertRaises(ValueError):
+            enc.minterpolate_target_fps(output_fps="soon")
+
+    def test_filter_text(self):
+        text = enc.minterpolate_filter(48)
+        self.assertTrue(text.startswith("minterpolate=fps=48:"))
+        self.assertIn("mi_mode=mci", text)
+        with self.assertRaises(ValueError):
+            enc.minterpolate_filter(0)
+
+    def test_builder_adds_minterpolate_before_scale(self):
+        build = enc.build_ffmpeg_encode_command(
+            "in.mp4", "out.mkv", scale_factor=2,
+            interpolate_factor=2, input_fps=24)
+        vf = build.argv[build.argv.index("-vf") + 1]
+        self.assertIn("minterpolate=fps=48", vf)
+        self.assertIn("scale=iw*2:ih*2:flags=lanczos", vf)
+        self.assertLess(vf.index("minterpolate="), vf.index("scale="))
+        joined = " ".join(build.warnings)
+        self.assertIn("minterpolate", joined)
+        self.assertIn("NOT RIFE", joined)
+
+    def test_builder_refuses_factor_without_fps(self):
+        with self.assertRaises(ValueError):
+            enc.build_ffmpeg_encode_command(
+                "in.mp4", "out.mkv", interpolate_factor=2)
+
+    def test_plan_explicit_ffmpeg_interp_keeps_rife_warning(self):
+        build = enc.plan_to_ffmpeg_command(
+            _plan(), "in.mp4", "out.mkv",
+            ffmpeg_interpolate_factor=2, input_fps=24)
+        self.assertTrue(any(a.startswith("minterpolate=")
+                            or "minterpolate=" in a for a in build.argv))
+        joined = " ".join(build.warnings)
+        self.assertIn("cannot interpolate frames with RIFE", joined)
+        self.assertIn("NOT applied", joined)
+
+    def test_template_quality_constants_match_labels(self):
+        self.assertEqual(enc.TEMPLATE_CRF, 18)
+        self.assertEqual(enc.TEMPLATE_X26X_PRESET, "medium")
+        self.assertEqual(enc.TEMPLATE_NVENC_PRESET, "p4")
+        build = enc.build_ffmpeg_encode_command("in.mp4", "out.mkv")
+        self.assertEqual(build.argv[build.argv.index("-crf") + 1], "18")
+
+
 if __name__ == "__main__":
     unittest.main()

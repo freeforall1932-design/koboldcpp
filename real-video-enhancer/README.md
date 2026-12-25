@@ -4,7 +4,7 @@
 side template: plan linter + RVE/FFmpeg command builders +
 `video-enhancer` CLI + plan-builder slot on port **5011**, **plus image
 upscaling for manga/manhwa** (still-image mode, tall-strip slicing,
-batch + `.cbz`). 140 tests green including live synthetic encode proofs
+batch + `.cbz`). 161 tests green including live synthetic encode proofs
 (video testsrc → 2× with NVENC-probe fallback; image strip
 320×2400 → verified 640×4800). **No GPU render has ever run**: no
 Colab/Kaggle session, no model downloaded, no upstream
@@ -59,13 +59,14 @@ python3 -m pip install .                      # video-enhancer{,-slot} scripts
 video-enhancer lint plans/anime-2x-pytorch.json
 video-enhancer build plans/anime-2x-pytorch.json -i in.mp4 -o out.mkv   # print rve-backend.py cmd
 video-enhancer encode -i in.mp4 -o out.mkv --video-encoder x264_nvenc --no-nvenc --scale 2x
-video-enhancer probe                        # ffmpeg encoders + 3s NVENC preflight
+video-enhancer encode -i in.mp4 -o out.mkv --interpolate-factor 2 --input-fps 24   # FFmpeg minterpolate 24->48fps (NOT RIFE)
+video-enhancer probe                        # ffmpeg encoders + 3s NVENC preflight + labelled presets/numbering guide
 video-enhancer smoke -o /tmp/rve_smoke      # LIVE proof: synthetic clip -> 2x encode -> verify
 video-enhancer verify -i in.mp4 -o out.mkv --scale 2 --fps-factor 2   # assert the output contract
 video-enhancer image -i page.png -o page_2x.png --scale 2x            # manga page upscale (lanczos template)
 video-enhancer images ./chapter_pages -o ./upscaled --strip-height 2048 --archive chapter.cbz --execute
 video-enhancer-slot                         # plan-builder UI/API on http://127.0.0.1:5011
-python3 -m unittest discover -s tests -t .  # 140 tests (live encode skips only if no ffmpeg)
+python3 -m unittest discover -s tests -t .  # 161 tests (live encode skips only if no ffmpeg)
 ```
 
 **Drive-thru (the frontend half):** start `video-enhancer-slot`, open
@@ -74,19 +75,25 @@ video or image, pick presets/scale, press **Upload & process**, watch
 progress, download the result. That is the whole loop
 (`POST /api/jobs` → poll `GET /api/jobs?id=` → `GET /api/jobs/file`),
 the slot-host twin of manga-translator's Translator page. Processing
-runs where the slot runs: FFmpeg template by default; interpolation
-only if the operator started the slot with `--backend-py` (see
-`GET /api/drive/info`), image upscaling via the operator's
-`--upscale-command` if set, else lanczos. Uploads carry presets only,
-never commands; set a token (`--token`) before exposing the slot
-through any tunnel. Full protocol: [RESEARCH.md](RESEARCH.md) §11 ·
-design rationale: [PLAN.md](PLAN.md) §10.
+runs where the slot runs: FFmpeg template by default; frame
+interpolation via FFmpeg `minterpolate` on any ffmpeg host
+(`interpolate_mode=ffmpeg`, ×2–4 the probed fps — CPU, NOT RIFE), or
+RIFE-style models only if the operator started the slot with
+`--backend-py` (see `GET /api/drive/info`); image upscaling via the
+operator's `--upscale-command` if set, else lanczos. Uploads carry
+presets only, never commands; set a token (`--token`) before exposing
+the slot through any tunnel. Every preset/model dropdown is labelled
+with what its numbers mean (speed/quality/scale/version — CRF,
+NVENC p1–p7, upscale ×N, RIFE versions…): see the page's numbering
+guide, [RESEARCH.md](RESEARCH.md) §12. Full protocol:
+[RESEARCH.md](RESEARCH.md) §11 · design rationale: [PLAN.md](PLAN.md)
+§§10–11.
 
 | Piece | What it is |
 |---|---|
-| `real_video_enhancer/runbook.py` | The runbook's verified enums/thresholds as data (migrated verbatim from Dionysus) |
+| `real_video_enhancer/runbook.py` | The runbook's verified enums/thresholds as data (migrated verbatim from Dionysus) + human labels/`NUMBERING_GUIDE` decoding every preset/model number |
 | `real_video_enhancer/lint.py` | Render-plan linter: presets must be RVE strings (not `h264_nvenc`), models/disk/backend rules |
-| `real_video_enhancer/encode.py` | Command builders: RVE backend argv (runbook Cell 4 flag-for-flag, `--help`-gated optional flags), plain FFmpeg encode/scale argv with preset→encoder mapping + NVENC fallback, two-GPU split/concat/remux, ffmpeg/NVENC probes |
+| `real_video_enhancer/encode.py` | Command builders: RVE backend argv (runbook Cell 4 flag-for-flag, `--help`-gated optional flags), plain FFmpeg encode/scale argv with preset→encoder mapping + NVENC fallback, optional `minterpolate` frame interpolation, two-GPU split/concat/remux, ffmpeg/NVENC probes |
 | `real_video_enhancer/cli.py` | `lint \| build \| encode \| probe \| smoke \| split \| concat` (dry-run by default) |
 | `real_video_enhancer/image_upscale.py` | Still-image builders: ffmpeg-lanczos upscale or a caller-supplied `{input}/{output}` upscaler command (realesrgan/waifu2x/…), tall-strip slicing with overlap + `vstack` stitch, batch listing, `.cbz` packing |
 | `real_video_enhancer/drive.py` | Drive-thru engine: spooled multipart uploads (disk, capped), single-worker job queue, enum-only job fields, ffmpeg-progress tracking, cancel/delete; operator-configured RVE backend / upscaler only |
@@ -200,7 +207,7 @@ Colab for commercial clips already in Drive, Kaggle for personal/overnight rende
 
 ## Not verified here
 
-The template code (linter, builders, slot, CLI) is tested — 140 tests
+The template code (linter, builders, slot, CLI) is tested — 161 tests
 including a live synthetic-clip FFmpeg encode — but **no GPU render has
 been executed**. Specifically unproven: that the stack
 boots on a T4; that the pinned `RVEColab.ipynb` strings still match the upstream

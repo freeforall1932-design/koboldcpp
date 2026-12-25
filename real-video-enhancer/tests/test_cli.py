@@ -125,6 +125,28 @@ class TestEncodeCommand(unittest.TestCase):
         # Scale came from the plan's 2x upscale model.
         self.assertIn("scale=iw*2:ih*2:flags=lanczos", out)
 
+    def test_encode_interpolate_factor_with_explicit_fps(self):
+        rc, out, err = run_cli([
+            "encode", "-i", "in.mp4", "-o", "out.mkv",
+            "--interpolate-factor", "2", "--input-fps", "24"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("minterpolate=fps=48", out)
+        self.assertIn("NOT RIFE", err)
+
+    def test_encode_interpolate_factor_without_fps_fails(self):
+        rc, out, err = run_cli([
+            "encode", "-i", "/nonexistent/in.mp4", "-o", "out.mkv",
+            "--interpolate-factor", "2"])
+        self.assertEqual(rc, 2)
+        self.assertIn("absolute frame rate", err)
+
+    def test_encode_output_fps_overrides_factor(self):
+        rc, out, err = run_cli([
+            "encode", "-i", "in.mp4", "-o", "out.mkv",
+            "--interpolate-factor", "2", "--output-fps", "60"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("minterpolate=fps=60", out)
+
     def test_encode_json(self):
         rc, out, _ = run_cli(["encode", "-i", "in.mp4", "-o", "out.mkv",
                               "--json"])

@@ -183,34 +183,55 @@ def _cmd_encode(args) -> int:
               file=sys.stderr)
         return 2
     ffmpeg = enc.find_ffmpeg(args.ffmpeg) or "ffmpeg"
-    build = enc.plan_to_ffmpeg_command(
-        plan, args.input, args.output,
-        nvenc_ok=args.nvenc_ok, ffmpeg=ffmpeg, scale_factor=scale,
-    ) if (args.plan or args.config or args.video_encoder is None
-          ) else enc.build_ffmpeg_encode_command(
-        args.input, args.output,
-        video_preset=args.video_encoder or "libx264",
-        audio_preset=args.audio_encoder or "copy_audio",
-        subtitle_preset=args.subtitle_encoder or "copy_subtitle",
-        scale_factor=scale, nvenc_ok=args.nvenc_ok, ffmpeg=ffmpeg,
-    )
-    # Explicit flags win over the plan (flag > plan > default).
-    # Rebuild once if any encoder flag was typed alongside a plan, so
-    # the printed command never silently ignores what the user asked for.
-    if (args.plan or args.config) and (args.video_encoder
-                                       or args.audio_encoder
-                                       or args.subtitle_encoder):
-        merged = dict(plan)
-        if args.video_encoder:
-            merged["video_encoder"] = args.video_encoder
-        if args.audio_encoder:
-            merged["audio_encoder"] = args.audio_encoder
-        if args.subtitle_encoder:
-            merged["subtitle_encoder"] = args.subtitle_encoder
+    # --interpolate-factor needs an absolute fps for minterpolate:
+    # explicit flags win, else probe the input when it is a real file.
+    input_fps = args.input_fps
+    if (args.interpolate_factor is not None and input_fps is None
+            and args.output_fps is None and Path(args.input).is_file()):
+        try:
+            probed = enc.probe_output(ffmpeg, args.input)
+            input_fps = enc.parse_frame_rate(probed.get("r_frame_rate"))
+        except RuntimeError:
+            input_fps = None
+    plan_interp = dict(ffmpeg_interpolate_factor=args.interpolate_factor,
+                       input_fps=input_fps, output_fps=args.output_fps)
+    direct_interp = dict(interpolate_factor=args.interpolate_factor,
+                         input_fps=input_fps, output_fps=args.output_fps)
+    try:
         build = enc.plan_to_ffmpeg_command(
-            merged, args.input, args.output,
+            plan, args.input, args.output,
             nvenc_ok=args.nvenc_ok, ffmpeg=ffmpeg, scale_factor=scale,
+            **plan_interp,
+        ) if (args.plan or args.config or args.video_encoder is None
+              ) else enc.build_ffmpeg_encode_command(
+            args.input, args.output,
+            video_preset=args.video_encoder or "libx264",
+            audio_preset=args.audio_encoder or "copy_audio",
+            subtitle_preset=args.subtitle_encoder or "copy_subtitle",
+            scale_factor=scale, nvenc_ok=args.nvenc_ok, ffmpeg=ffmpeg,
+            **direct_interp,
         )
+        # Explicit flags win over the plan (flag > plan > default).
+        # Rebuild once if any encoder flag was typed alongside a plan, so
+        # the printed command never silently ignores what the user asked for.
+        if (args.plan or args.config) and (args.video_encoder
+                                           or args.audio_encoder
+                                           or args.subtitle_encoder):
+            merged = dict(plan)
+            if args.video_encoder:
+                merged["video_encoder"] = args.video_encoder
+            if args.audio_encoder:
+                merged["audio_encoder"] = args.audio_encoder
+            if args.subtitle_encoder:
+                merged["subtitle_encoder"] = args.subtitle_encoder
+            build = enc.plan_to_ffmpeg_command(
+                merged, args.input, args.output,
+                nvenc_ok=args.nvenc_ok, ffmpeg=ffmpeg, scale_factor=scale,
+                **plan_interp,
+            )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     executed = False
     rc = 0
     if args.execute:
@@ -249,6 +270,22 @@ def _cmd_probe(args) -> int:
     report["recommended_video_preset"] = "x264_nvenc" if nvenc_ok else "libx264"
     report["note"] = ("T4 has no hardware AV1 encode; av1 preset is "
                       "software-only (runbook §2.1)")
+    report["video_encoders_labeled"] = runbook.labeled_values(
+        runbook.VIDEO_ENCODER_PRESETS, runbook.describe_video_encoder)
+    report["upscale_models_labeled"] = runbook.labeled_values(
+        runbook.UPSCALE_MODELS, runbook.describe_upscale_model)
+    report["interpolate_models_labeled"] = runbook.labeled_values(
+        runbook.INTERPOLATE_MODELS, runbook.describe_interpolate_model)
+    report["interpolate_modes_labeled"] = runbook.labeled_values(
+        runbook.INTERPOLATE_MODES, runbook.describe_interpolate_mode)
+    report["template_quality"] = {
+        "crf": enc.TEMPLATE_CRF,
+        "x26x_preset": enc.TEMPLATE_X26X_PRESET,
+        "nvenc_preset": enc.TEMPLATE_NVENC_PRESET,
+        "note": "plain-FFmpeg template dials: CRF lower = higher "
+                "quality/bigger/slower; NVENC p1 fastest..p7 slowest",
+    }
+    report["numbering_guide"] = dict(runbook.NUMBERING_GUIDE)
     print(json.dumps(report, indent=2))
     return 0 if report["available"] else 2
 
@@ -670,7 +707,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="config file whose plan block supplies presets")
     p.add_argument("--video-encoder", default=None,
                    choices=list(runbook.VIDEO_ENCODER_PRESETS),
-                   help="RVE video preset (overrides plan)")
+                   help="RVE video preset = codec + speed class "
+                        "(264/265 name the codec generation, not quality; "
+                        "template quality dials are -crf 18 / -preset "
+                        "medium or NVENC p4 — see 'probe' labels) "
+                        "(overrides plan)")
     p.add_argument("--audio-encoder", default=None,
                    choices=list(runbook.AUDIO_ENCODER_PRESETS),
                    help="RVE audio preset (overrides plan)")
@@ -678,8 +719,21 @@ def build_parser() -> argparse.ArgumentParser:
                    choices=list(runbook.SUBTITLE_ENCODER_PRESETS),
                    help="RVE subtitle preset (overrides plan)")
     p.add_argument("--scale", default=None,
-                   help="integer upscale factor like 2 or 2x (default: "
+                   help="integer upscale factor like 2 or 2x — the "
+                        "leading Nx in upscale model names is this "
+                        "magnification, not a quality score (default: "
                         "from the plan's upscale model, else none)")
+    p.add_argument("--interpolate-factor", type=int, default=None,
+                   help="FFmpeg minterpolate frame-rate multiplier "
+                        "(2 turns 24fps into 48fps): CPU "
+                        "motion-compensated interpolation, NOT RIFE. "
+                        "Needs --input-fps or --output-fps, unless the "
+                        "-i file exists and can be probed")
+    p.add_argument("--input-fps", type=float, default=None,
+                   help="input frame rate for --interpolate-factor")
+    p.add_argument("--output-fps", type=float, default=None,
+                   help="absolute minterpolate target fps (overrides "
+                        "the factor × input-fps math)")
     p.add_argument("--nvenc-ok", dest="nvenc_ok", action="store_true",
                    default=None, help="record a passed NVENC preflight")
     p.add_argument("--no-nvenc", dest="nvenc_ok", action="store_false",

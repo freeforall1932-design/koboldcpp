@@ -154,8 +154,10 @@ Audio: `aac→aac`, `libmp3lame→libmp3lame`, `opus→libopus`,
 `srt/ass/webvtt` pass through, `copy_subtitle→copy`. Scale (the plain
 template's upscaling half) is `scale=iw*N:ih*N:flags=lanczos` with `N`
 from the plan's upscale model name — a lanczos resize, **not** a learned
-upscaler; interpolation has no FFmpeg equivalent and the builder warns
-instead of faking it with an `fps` filter.
+upscaler; RIFE-style interpolation has no FFmpeg equivalent and the
+builder warns instead of substituting anything for a named RIFE model.
+(Explicit opt-in FFmpeg `minterpolate` — a different, CPU
+motion-compensated algorithm — was added later; see §12.)
 
 **Measured, 2026-12-25** (sandbox, imageio-ffmpeg bundled
 `ffmpeg n9.0.2`, no NVIDIA GPU/driver): all twelve mapped encoders are
@@ -220,11 +222,11 @@ nh-dw-side button — can speak it):
 
 | Call | Body / params | Returns |
 |---|---|---|
-| `POST /api/jobs` | multipart: `file` part (video mp4/mkv/mov/webm/avi/m4v or image png/jpg/webp/bmp) + optional enum fields `video_encoder`, `audio_encoder`, `subtitle_encoder`, `output_container` (mkv/mp4), `scale` (1–4), `interpolate_model`+`interpolate_factor`, image: `format`, `strip_height` | `201 {id, state, kind, filename}`; 400 validation (incl. interpolation without a configured backend), 401 token, 413 over cap |
-| `GET /api/jobs?id=` | — | `{state: queued\|running\|done\|error, progress 0..1, warnings, output_name, output_size, probe, error, log_tail}` |
+| `POST /api/jobs` | multipart: `file` part (video mp4/mkv/mov/webm/avi/m4v or image png/jpg/webp/bmp) + optional enum fields `video_encoder`, `audio_encoder`, `subtitle_encoder`, `output_container` (mkv/mp4), `scale` (1–4), `interpolate_mode` (`none`\|`ffmpeg`\|`rve`) + `interpolate_factor` (ffmpeg: 2–4; optional absolute `interpolate_fps`), `interpolate_model` (rve mode / legacy shorthand), image: `format`, `strip_height` | `201 {id, state, kind, filename}`; 400 validation (incl. RVE interpolation without a configured backend, or ffmpeg+rve together), 401 token, 413 over cap |
+| `GET /api/jobs?id=` | — | `{state: queued\|running\|done\|error, progress 0..1, warnings, fields, output_name, output_size, probe, error, log_tail}` (`fields.target_fps` for minterpolate jobs) |
 | `GET /api/jobs/file?id=&name=` | name must equal the recorded `output_name` | the processed file (`application/octet-stream`, attachment) |
 | `DELETE /api/jobs?id=` | — | cancels the running command if any, deletes the job dir |
-| `GET /api/drive/info` | — | host capabilities: ffmpeg path/availability, cached NVENC probe, RVE backend path or null, operator-upscaler configured?, upload cap, concurrency=1 |
+| `GET /api/drive/info` | — | host capabilities: ffmpeg path/availability, cached NVENC probe, `ffmpeg_minterpolate_available`, labelled `interpolate_modes`, template quality dials, RVE backend path or null, operator-upscaler configured?, upload cap, concurrency=1 |
 
 Facts worth knowing before building a frontend on this:
 
@@ -236,8 +238,10 @@ Facts worth knowing before building a frontend on this:
   against the probed input duration for video; per-command fractions
   for multi-command image jobs. Treat it as a heartbeat, not a metronome.
 - **The host decides capability.** `/api/drive/info` is the contract a
-  frontend should render from (grey out interpolation when
-  `rve_configured` is false instead of letting users discover the 400).
+  frontend should render from (grey out the `rve` interpolation mode
+  when `rve_configured` is false, and `ffmpeg` when minterpolate is
+  unavailable, instead of letting users discover the 400). The slot
+  page does exactly this.
 - **Jobs are ephemeral by default** (temp jobs dir; `--jobs-dir` to
   persist). A done job's output lives until DELETE or restart — fine
   for a personal slot, not a public service (no auth beyond the shared
@@ -245,3 +249,58 @@ Facts worth knowing before building a frontend on this:
 - **Uploads spool to disk** under `--max-upload-mb` (default 512);
   the parser rejects chunked bodies (fetch/FormData always send
   `Content-Length`, so browsers are unaffected).
+
+## 12. Reading the numbers + FFmpeg interpolation (2026-12-25, owner follow-up)
+
+The owner asked whether the numbering was properly labelled — which
+numbers mean speed, which quality, for encoders and upscalers — and
+whether frame interpolation (supposed to be there) could be added.
+Honest audit: the machine values were exact but the UI showed them
+raw, the speed/quality meaning lived scattered across §1–§4/§9, and
+drive-thru interpolation required an operator RVE backend, so a plain
+ffmpeg host could not interpolate at all. Both are fixed;
+`runbook.NUMBERING_GUIDE` + the `describe_*` label helpers are now the
+single source, surfaced via `/api/presets` `*_labeled` lists (exact
+`value` + decoding `label`), the slot page dropdowns + numbering
+guide box, and the CLI `probe` report.
+
+**The numbers, decoded:**
+
+| Number(s) | Means | NOT |
+|---|---|---|
+| `264`/`265` in `libx264`/`x265_nvenc`… | codec generation (H.264 vs H.265/HEVC) | a speed/quality score |
+| template `-crf 18` (sw x264/x265 only) | quality dial 0..51: **lower = higher quality**, bigger, slower; 18 ≈ visually lossless | part of the RVE preset string (it carries no CRF) |
+| template `-preset medium` (words) | `ultrafast→…→veryslow`: rightward = slower, better compression at same quality | a numeric score |
+| template NVENC `-preset p4` | `p1` fastest/lowest quality … `p7` slowest/highest; p4 = middle | — |
+| preset family (`*_nvenc`, `av1`, `prores`…) | speed class: GPU-NVENC fast; CPU x264 < x265 < vp9 ≪ av1; ProRes/FFV1 huge-file quality/lossless | — |
+| leading `2x`/`3x`/`4x` in upscale names | **magnification** (2× = 2× width & height = 4× pixels) | a quality ranking |
+| `V2/V3`, `36k`/`430k`, `8k`, `Sharp1`/`Light` | upstream variant/generation tags in the filename | dials we set (36k/430k are not the scale) |
+| Nomos `weak/medium/strong` | restoration strength ∝ input roughness (weak=HQ input, strong=LQ) | a pure speed dial |
+| `rife4.25/4.6/4.7/4.18/4.22` | RIFE **version** numbers (§1: 4.6 = speed pick, 4.7 = smoothness…) | the frame-rate factor; bigger ≠ universally better |
+| `interpolate_factor` | fps multiplier (2: 24→48 fps, 3: →72, 4: →96) | — |
+| scene threshold `3.5` | sensitivity: lower = detects more cuts (2.5–3.0 subtle anime) | quality |
+
+**Frame interpolation paths (three, honestly distinct):**
+
+1. **RVE models** (plan `interpolate_model` + factor, drive-thru
+   `interpolate_mode=rve`) — RIFE/GMFSS/GIMMVFI via the operator's
+   `rve-backend.py`. GPU-class host; refused (400) without a
+   configured backend. Unchanged.
+2. **FFmpeg minterpolate** (new: drive-thru `interpolate_mode=ffmpeg`,
+   CLI `encode --interpolate-factor N`) — FFmpeg's motion-compensated
+   (`mci`/`aobmc`/`bilat`) CPU interpolator to `input_fps × factor`
+   (factor 2–4) or an absolute `--output-fps`/`interpolate_fps`. Runs
+   before any scale filter. **Not RIFE**: slower than a plain encode,
+   artifact-prone on cuts/fast motion — every job/command built with
+   it carries that warning. Asking for minterpolate *and* a named RIFE
+   model together is a 400 (different algorithms; pick one), and the
+   plan template still warns that a named RIFE model is not applied by
+   the FFmpeg path even when minterpolate runs.
+3. **None** — keep the input frame rate (the old default).
+
+**Measured, 2026-12-25:** live drive-thru round-trip on the synthetic
+24 fps clip (`tests/test_drive_thru.py`): upload → minterpolate ×2 →
+download probed 640×360 at **48/1 fps**, `fields.target_fps=48.0`.
+Not measured: minterpolate quality/speed vs RIFE on real footage
+(backlog V-14), and the filter's tuning knobs (`mb_size`, `me`) remain
+template defaults.

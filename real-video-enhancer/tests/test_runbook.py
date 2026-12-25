@@ -253,5 +253,78 @@ class TestEntryPoint(unittest.TestCase):
         self.assertEqual(status, 1)
 
 
+class TestHumanLabels(unittest.TestCase):
+    """Every preset/model number must be decoded for humans, exactly."""
+
+    def test_every_value_has_an_exact_label(self):
+        groups = [
+            (runbook.VIDEO_ENCODER_PRESETS, runbook.describe_video_encoder),
+            (runbook.AUDIO_ENCODER_PRESETS, runbook.describe_audio_encoder),
+            (runbook.SUBTITLE_ENCODER_PRESETS,
+             runbook.describe_subtitle_encoder),
+            (runbook.BACKENDS, runbook.describe_backend),
+            (runbook.SCENE_DETECT_METHODS,
+             runbook.describe_scene_detect_method),
+            (runbook.INTERPOLATE_MODELS, runbook.describe_interpolate_model),
+            (runbook.UPSCALE_MODELS, runbook.describe_upscale_model),
+            (runbook.INTERPOLATE_MODES, runbook.describe_interpolate_mode),
+        ]
+        for values, describe in groups:
+            labeled = runbook.labeled_values(values, describe)
+            self.assertEqual([d["value"] for d in labeled], list(values))
+            for entry in labeled:
+                self.assertTrue(entry["label"].startswith(entry["value"] + " — "),
+                                entry)
+                self.assertGreater(len(entry["label"]), len(entry["value"]) + 10)
+
+    def test_encoder_labels_decode_codec_and_dials(self):
+        av1 = runbook.describe_video_encoder("av1")
+        self.assertIn("slowest", av1)
+        self.assertIn("NO hardware AV1", av1)
+        nvenc = runbook.describe_video_encoder("x264_nvenc")
+        self.assertIn("h264_nvenc", nvenc)
+        self.assertIn("p4", nvenc)
+        self.assertIn("falls back to libx264", nvenc)
+        self.assertIn("-crf 18", runbook.describe_video_encoder("libx264"))
+        self.assertIn("copy the original audio",
+                      runbook.describe_audio_encoder("copy_audio"))
+
+    def test_upscale_labels_decode_scale_not_quality(self):
+        strong = runbook.describe_upscale_model(
+            "4xNomos8k_span_otf_strong.pth")
+        self.assertIn("4×", strong)
+        self.assertIn("strong restoration", strong)
+        self.assertIn("3×", runbook.describe_upscale_model(
+            "up3x-latest-conservative.pth"))
+        kompakt = runbook.describe_upscale_model(
+            "2x_AnimeJaNai_V2_Compact_36k.pth")
+        self.assertIn("not the scale", kompakt)
+
+    def test_interpolate_labels_decode_versions(self):
+        self.assertIn("faster", runbook.describe_interpolate_model("rife4.6.pkl"))
+        self.assertIn("smoother", runbook.describe_interpolate_model("rife4.7.pkl"))
+        self.assertIn("anime", runbook.describe_interpolate_model("rife4.22.pkl"))
+        ffmpeg_mode = runbook.describe_interpolate_mode("ffmpeg")
+        self.assertIn("minterpolate", ffmpeg_mode)
+        self.assertIn("NOT RIFE", ffmpeg_mode)
+
+    def test_numbering_guide_covers_every_dial(self):
+        guide = runbook.NUMBERING_GUIDE
+        for key in ("encoder_codec_numbers",
+                    "encoder_quality_template_crf",
+                    "encoder_quality_template_nvenc_p",
+                    "upscale_scale_numbers",
+                    "upscale_variant_tags",
+                    "interpolate_model_numbers",
+                    "interpolate_factor",
+                    "scene_detect_threshold"):
+            self.assertIn(key, guide)
+            self.assertGreater(len(guide[key]), 40)
+        self.assertIn("LOWER number = higher quality",
+                      guide["encoder_quality_template_crf"])
+        self.assertIn("p1 fastest", guide["encoder_quality_template_nvenc_p"])
+        self.assertIn("24 fps into 48 fps", guide["interpolate_factor"])
+
+
 if __name__ == "__main__":
     unittest.main()

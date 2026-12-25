@@ -287,3 +287,48 @@ token auth, interpolation-without-backend 400, wrong-name download
 execution (V-13), or any GPU interpolation through the slot (needs an
 operator-configured backend on the host — the T4 evidence is still
 CP-0's to produce).
+
+---
+
+## 11. Label the numbers + interpolation for everyone (owner follow-up, 2026-12-25)
+
+Two owner questions landed together: *did you properly label the
+numbering — which numbers mean speed or quality, for encoders and
+upscalers?* and *can frame interpolation be added — it was supposed
+to be there too?*
+
+**Audit answer to the first: no, not in the UI.** The exact strings
+were pinned by tests and the meanings sat in RESEARCH tables, but
+every dropdown showed raw tokens (`x264_nvenc`,
+`2x_AnimeJaNai_…_430k.pth`, `rife4.25.pkl`, bare `1 2 3 4` scales),
+and the template's actual quality dials (`-crf 18`, `-preset medium`,
+NVENC `-preset p4`) were hardcoded constants nobody saw explained.
+Fixed with one decode table in code — `runbook.NUMBERING_GUIDE` +
+`describe_*` helpers — surfaced identically in `/api/presets`
+(`*_labeled`, wire values unchanged), the slot page (labelled
+dropdowns, scale/interpolation-factor wording, a "How to read the
+numbers" box rendered from the API), and CLI `probe`. The short
+version: 264/265 = codec generation; CRF lower-number = higher
+quality; NVENC p1→p7 = fastest→slowest/best; x264 preset words the
+same direction; upscale leading Nx = magnification, other filename
+numbers = upstream variant tags; RIFE numbers = versions;
+`interpolate_factor` = fps multiplier. Full table: RESEARCH §12.
+
+**Answer to the second: yes — it was there, but gated.** RIFE-style
+interpolation existed in the plan/linter/RVE-command builder and in
+drive-thru *only* behind an operator-configured `--backend-py`
+(otherwise a plain 400). A slot host with just ffmpeg — the common
+case — could not interpolate at all. Added as a third, explicitly
+distinct mode rather than a silent substitution: FFmpeg's
+`minterpolate` (drive-thru `interpolate_mode=ffmpeg`, factor 2–4 on
+the probed input fps; CLI `encode --interpolate-factor`). It is CPU,
+slower than a plain encode, and artifact-prone next to RIFE — so it
+is labelled NOT-RIFE in every warning, refused when combined with a
+named RIFE model (400: pick one algorithm), and unavailable modes are
+greyed out in the UI from `/api/drive/info`. Live-proven:
+24 fps synthetic → 48 fps download.
+
+What did *not* change: naming a RIFE model in a plan still warns
+that the plain FFmpeg template does not apply it (minterpolate even
+when also requested does not count as applying it), and the GPU/RVE
+evidence gates (CP-0…) are untouched.

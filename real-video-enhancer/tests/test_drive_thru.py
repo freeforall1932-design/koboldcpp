@@ -146,6 +146,10 @@ class TestDriveValidation(SlotFixture):
         self.assertTrue(info["drive_thru"])
         self.assertEqual(info["concurrent_jobs"], 1)
         self.assertFalse(info["rve_configured"])
+        self.assertIn("ffmpeg_minterpolate_available", info)
+        modes = {d["value"] for d in info["interpolate_modes"]}
+        self.assertEqual(modes, {"none", "ffmpeg", "rve"})
+        self.assertEqual(info["template_quality"]["crf"], 18)
         self.assertGreater(info["max_upload_bytes"], 0)
 
     def test_unsupported_extension_refused(self):
@@ -159,6 +163,45 @@ class TestDriveValidation(SlotFixture):
             "clip.mp4", b"not-a-video")
         self.assertEqual(status, 400)
         self.assertIn("backend", payload["error"])
+
+    def test_ffmpeg_mode_and_rve_model_together_refused(self):
+        status, payload = post_job(
+            self.base,
+            {"interpolate_mode": "ffmpeg",
+             "interpolate_model": "rife4.25.pkl"},
+            "clip.mp4", b"x")
+        self.assertEqual(status, 400)
+        self.assertIn("different algorithms", payload["error"])
+
+    def test_invalid_interpolate_mode_refused(self):
+        status, payload = post_job(
+            self.base, {"interpolate_mode": "magic"}, "clip.mp4", b"x")
+        self.assertEqual(status, 400)
+        self.assertIn("interpolate_mode", payload["error"])
+
+    def test_rve_mode_without_model_refused(self):
+        status, payload = post_job(
+            self.base, {"interpolate_mode": "rve"}, "clip.mp4", b"x")
+        self.assertEqual(status, 400)
+        self.assertIn("needs an interpolate_model", payload["error"])
+
+    def test_ffmpeg_factor_out_of_range_refused(self):
+        status, payload = post_job(
+            self.base,
+            {"interpolate_mode": "ffmpeg", "interpolate_factor": "9"},
+            "clip.mp4", b"x")
+        self.assertEqual(status, 400)
+        self.assertIn("between 2 and 4", payload["error"])
+
+    def test_ffmpeg_mode_accepted_without_backend(self):
+        status, payload = post_job(
+            self.base,
+            {"interpolate_mode": "ffmpeg", "interpolate_factor": "2"},
+            "clip.mp4", b"not-a-video")
+        self.assertEqual(status, 201, payload)
+        status, _h, _raw = http(
+            self.base, "DELETE", f"/api/jobs?id={payload['id']}")
+        self.assertEqual(status, 200)
 
     def test_ffmpeg_encoder_name_refused_as_preset(self):
         status, payload = post_job(
@@ -197,7 +240,9 @@ class TestDriveValidation(SlotFixture):
         self.assertEqual(status, 200)
         html = raw.decode()
         for marker in ("Drive-thru", "driveFile", "/api/jobs",
-                       "Upload &amp; process"):
+                       "Upload &amp; process", "driveInterpMode",
+                       "minterpolate", "numberingGuide",
+                       "48fps"):
             self.assertIn(marker, html)
 
 
@@ -274,6 +319,32 @@ class TestDriveThruLive(SlotFixture):
         info = enc.probe_output(FFMPEG, out)
         self.assertEqual((info["width"], info["height"]), (1280, 720))
         self.assertEqual(info["codec_name"], "h264")
+
+    def test_video_minterpolate_roundtrip(self):
+        # 24 fps synthetic clip ×2 → 48 fps via FFmpeg minterpolate
+        # (no RVE backend configured on this slot — that is the point).
+        data = Path(self.video).read_bytes()
+        status, payload = post_job(
+            self.base,
+            {"video_encoder": "libx264", "scale": "1",
+             "interpolate_mode": "ffmpeg", "interpolate_factor": "2"},
+            "clip.mp4", data)
+        self.assertEqual(status, 201, payload)
+        final = wait_job(self.base, payload["id"])
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(final["fields"]["interpolate_mode"], "ffmpeg")
+        self.assertEqual(final["fields"]["target_fps"], 48.0)
+        self.assertTrue(any("minterpolate" in w
+                            for w in final["warnings"]))
+        self.assertEqual((final["probe"]["width"],
+                          final["probe"]["height"]), (640, 360))
+        self.assertEqual(final["probe"]["r_frame_rate"], "48/1")
+        status, raw = self._download(payload["id"], final["output_name"])
+        self.assertEqual(status, 200)
+        out = Path(self.assets) / "clip_interpolated.mkv"
+        out.write_bytes(raw)
+        info = enc.probe_output(FFMPEG, out)
+        self.assertEqual(info["r_frame_rate"], "48/1")
 
     def test_image_drive_thru_roundtrip(self):
         status, payload = post_job(

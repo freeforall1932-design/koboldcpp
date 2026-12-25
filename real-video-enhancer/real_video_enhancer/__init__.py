@@ -16,7 +16,9 @@ is the runnable half of that template:
 * ``image_upscale`` — image command builders: ffmpeg lanczos scale or a
   caller-supplied upscaler template, tall-strip slicing/stitching,
   batch report + ``.cbz`` packing,
-* ``server`` — Translator-shaped plan-builder slot on port 5011,
+* ``drive`` — drive-thru job engine (upload → process → download;
+  FFmpeg template incl. minterpolate, or operator-configured RVE),
+* ``server`` — Translator-shaped plan-builder + drive-thru slot on 5011,
 * ``config`` — strict ``--config`` handling (flag > file > default).
 
 Stdlib-only at runtime. FFmpeg is an external binary (discovered by
@@ -28,13 +30,15 @@ ffmpeg does; cloud (Colab/Kaggle) is one deployment profile among
 several, with its account rules unchanged when used.
 """
 
-from . import image_upscale, lint, runbook
+from . import drive, image_upscale, lint, runbook
 from .encode import (
     PRESET_TO_FFMPEG_ENCODER,
     CommandBuild,
     build_ffmpeg_encode_command,
     build_rve_command,
     find_ffmpeg,
+    minterpolate_filter,
+    parse_frame_rate,
     plan_to_ffmpeg_command,
     probe_nvenc,
     resolve_video_preset,
@@ -54,10 +58,13 @@ __all__ = [
     "build_ffmpeg_encode_command",
     "build_image_upscale",
     "build_rve_command",
+    "drive",
     "find_ffmpeg",
     "image_upscale",
     "lint",
     "make_cbz",
+    "minterpolate_filter",
+    "parse_frame_rate",
     "plan_to_ffmpeg_command",
     "probe_nvenc",
     "resolve_video_preset",

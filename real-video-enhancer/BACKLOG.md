@@ -87,6 +87,8 @@ section F). The runbook is captured; no GPU render has been executed. See
 | **T-11** | Drive-thru slot: upload → queued job → progress poll → download (+ cancel/delete, `/api/drive/info`) | **done** | T-5 | `drive.py` + server glue + UI section. Enum-fields-only uploads; operator-configured backend/upscaler; spooled uploads with cap; 1 worker |
 | **V-12** | Resumable/chunked uploads for multi-GB sources on slow links | **none** | T-11 | Current parser needs one complete multipart body under the cap |
 | **V-13** | Multi-worker job execution (configurable concurrency) | **none** | T-11 | Single worker by design (PLAN §10 decision 3); revisit with measured contention |
+| **T-12** | Label every preset/model number (speed/quality/scale/version) + FFmpeg `minterpolate` interpolation mode | **done** | T-11 | `runbook.NUMBERING_GUIDE`/`describe_*` → `/api/presets` `*_labeled`, slot UI, CLI probe; drive-thru `interpolate_mode=ffmpeg|rve|none` + CLI `encode --interpolate-factor`; live 24→48 fps proof (RESEARCH §12, PLAN §11) |
+| **V-14** | Minterpolate quality/speed tuning vs RIFE on real footage | **none** | T-12 | Template defaults (`mci`/`aobmc`/`bilat`, `mb_size` default); measure artifacts + wall time before exposing knobs |
 
 ---
 

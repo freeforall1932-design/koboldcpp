@@ -9,7 +9,9 @@ slot (5010). ``--config`` reads the ``slot`` block from
 * ``GET /api/extra/version`` → instant health, no backend probing:
   ``{"result":"RealVideoEnhancer","version":"…","slot":"video-enhancer"}``
 * ``GET /api/presets`` → every enum the UI (and callers) offer: RVE
-  presets, model filenames, the preset→FFmpeg-encoder mapping.
+  presets, model filenames, the preset→FFmpeg-encoder mapping, plus
+  ``*_labeled`` twins (exact value + human label decoding the
+  speed/quality/scale/version numbers) and ``numbering_guide``.
 * ``POST /api/lint`` — JSON render plan → ``{findings, errors, warnings}``
   (the same linter as the CLI; HTTP 200 with findings, 400 only for a
   malformed body).
@@ -33,7 +35,9 @@ slot (5010). ``--config`` reads the ``slot`` block from
   ``GET /api/jobs/file?id=&name=`` → processed file;
   ``DELETE /api/jobs?id=`` → cancel + cleanup;
   ``GET /api/drive/info`` → what the host can actually run (ffmpeg,
-  NVENC probe, operator RVE backend / upscaler). One concurrent job.
+  NVENC probe, minterpolate availability, operator RVE backend /
+  upscaler). Video jobs accept ``interpolate_mode``
+  (none|ffmpeg-minterpolate|rve-model). One concurrent job.
 * ``GET /`` → the plan-builder + drive-thru page, no external assets.
 * **CORS on every response** (origin echoed, methods ``GET, POST,
   OPTIONS``, headers ``Content-Type, X-Video-Enhancer-Token,
@@ -115,11 +119,16 @@ UI_HTML = """<!DOCTYPE html>
  pre{white-space:pre-wrap;word-break:break-word;background:#09090b;border:1px solid #3f3f46;
    border-radius:8px;padding:10px;min-height:120px;font-size:12px}
  .err{color:#f87171}.ok{color:#a3e635}
+ .hint{font-size:11px;color:#71717a;margin-top:2px}
+ details{margin-top:14px;font-size:12px;color:#a1a1aa}
+ summary{cursor:pointer;color:#e4e4e7;font-size:12px}
+ #numberingGuide div{margin-top:6px;line-height:1.45}
 </style></head><body>
 <header><h1>REAL-Video-Enhancer — plan builder</h1>
 <div style="font-size:12px;color:#a1a1aa">Lint a render plan, then build the
-rve-backend.py command or the plain FFmpeg encode command. This page never
-renders: real renders run in the Colab/Kaggle notebook (see PLAN.md).</div></header>
+rve-backend.py command or the plain FFmpeg encode command (the plan
+builder itself renders nothing). The drive-thru section below does
+process uploads on this slot's host (see PLAN.md §10).</div></header>
 <main>
  <section class="card">
   <label>Slot token (only if the slot was started with one)</label>
@@ -128,15 +137,16 @@ renders: real renders run in the Colab/Kaggle notebook (see PLAN.md).</div></hea
     <option value="video">video (interpolate + upscale + encode)</option>
     <option value="image">image (manga page / manhwa strip upscale)</option></select>
   <label>Backend</label><select id="backend"></select>
-  <label>Video encoder preset (RVE string, not an FFmpeg name)</label>
+  <label>Video encoder preset (RVE string, not an FFmpeg name; 264/265 = codec generation, not quality)</label>
   <select id="video_encoder"></select>
+  <div class="hint">Preset = codec + speed class (NVENC/Vulkan = GPU-fast; av1 = slowest CPU). Quality dials live in the FFmpeg template (-crf 18, -preset medium/p4) — see numbering guide below.</div>
   <label>Audio encoder preset</label><select id="audio_encoder"></select>
   <label>Subtitle encoder preset</label><select id="subtitle_encoder"></select>
-  <label>Interpolate model</label><select id="interpolate_model"></select>
-  <label>Interpolate factor</label><input id="interpolate_factor" type="number" value="2" min="1">
-  <label>Upscale model</label><select id="upscale_model"></select>
+  <label>Interpolate model (RVE path; numbers are model versions, not the factor)</label><select id="interpolate_model"></select>
+  <label>Interpolate factor (frame-rate multiplier: 2 → 24fps becomes 48fps, 3 → 72, 4 → 96)</label><input id="interpolate_factor" type="number" value="2" min="1">
+  <label>Upscale model (leading 2x/3x/4x = magnification/size, not a quality score)</label><select id="upscale_model"></select>
   <label>Scene detect method</label><select id="scene_detect_method"></select>
-  <label>Scene detect threshold</label><input id="scene_detect_threshold" type="number" step="0.1" value="3.5">
+  <label>Scene detect threshold (lower = more sensitive cut detection; default 3.5)</label><input id="scene_detect_threshold" type="number" step="0.1" value="3.5">
   <label>Output container</label><select id="output_container">
     <option>mkv</option><option>mp4</option></select>
   <label>Free disk GB (scratch)</label><input id="free_disk_gb" type="number" value="48">
@@ -148,6 +158,8 @@ renders: real renders run in the Colab/Kaggle notebook (see PLAN.md).</div></hea
     <button id="buildBtn" class="secondary">Build RVE command</button>
     <button id="encodeBtn" class="secondary">Build FFmpeg command</button>
   </div>
+  <details><summary>How to read the numbers (speed / quality / scale / versions)</summary>
+  <div id="numberingGuide">loading numbering guide from /api/presets…</div></details>
  </section>
  <section class="card"><label>Result</label><pre id="out">Pick options and press Lint plan.</pre></section>
 </main>
@@ -156,12 +168,18 @@ renders: real renders run in the Colab/Kaggle notebook (see PLAN.md).</div></hea
  <div id="driveInfo" style="font-size:12px;color:#a1a1aa">checking backend…</div>
  <label>File (video: mp4/mkv/mov/webm/avi/m4v · image: png/jpg/webp/bmp)</label>
  <input id="driveFile" type="file">
- <label>Scale</label><select id="driveScale">
-   <option>1</option><option selected>2</option><option>3</option><option>4</option></select>
+ <label>Scale (upscale magnification: 2× = double width/height; bigger = slower + larger file, not automatically better)</label><select id="driveScale">
+   <option value="1">1× — no upscale (same size)</option><option value="2" selected>2× — double width/height</option><option value="3">3× — triple width/height</option><option value="4">4× — quadruple width/height (slowest, biggest)</option></select>
+ <label>Video/audio/subtitle presets (same labelled selects as the plan builder above)</label>
+ <div class="hint">Your picks above are reused for drive-thru video jobs.</div>
+ <label>Frame interpolation (video only)</label><select id="driveInterpMode">
+   <option value="none">none — keep the input frame rate</option>
+   <option value="ffmpeg">ffmpeg minterpolate — CPU motion-compensated ×factor (works on any ffmpeg host; NOT RIFE)</option>
+   <option value="rve">RVE model (RIFE/GMFSS/GIMMVFI from the plan-builder select) — needs an RVE backend on this slot, see backend line</option></select>
+ <label>Interpolation factor (frame-rate multiplier: 2× turns 24fps into 48fps, 3× → 72, 4× → 96)</label><select id="driveInterpFactor">
+   <option value="2" selected>2×</option><option value="3">3×</option><option value="4">4×</option></select>
  <label>Image output format (image uploads)</label><select id="driveFormat">
    <option>png</option><option>webp</option><option>jpg</option></select>
- <label><input type="checkbox" id="driveInterp" style="width:auto">
-   interpolate frames (video only; needs an RVE backend on this slot — see backend line)</label>
  <div><button id="driveBtn">Upload &amp; process</button></div>
  <label>Progress</label>
  <progress id="driveProg" value="0" max="100" style="width:100%"></progress>
@@ -175,8 +193,14 @@ renders: real renders run in the Colab/Kaggle notebook (see PLAN.md).</div></hea
 const $=id=>document.getElementById(id);
 function fill(id, values, current){
   const el=$(id); el.innerHTML="";
-  for(const v of values){const o=document.createElement("option");
-    o.value=o.textContent=(v==="null"||v===null)?"none":v; if(v===current)o.selected=true; el.append(o);}
+  for(const v of values){
+    const isObj=v&&typeof v==="object";
+    const val=isObj?v.value:v;
+    const o=document.createElement("option");
+    o.value=(val==="null"||val===null)?"none":val;
+    o.textContent=isObj?v.label:String(val);
+    if(val===current)o.selected=true;
+    el.append(o);}
 }
 async function api(path, body){
   const h={"Content-Type":"application/json"};
@@ -219,13 +243,22 @@ $("encodeBtn").onclick=async()=>{
 (async()=>{
   const{r,j}=await api("/api/presets",null);
   if(!r.ok){show("could not load /api/presets",j,false);return;}
-  fill("backend",j.backends,"pytorch");
-  fill("video_encoder",j.video_encoder_presets,"libx264");
-  fill("audio_encoder",j.audio_encoder_presets,"copy_audio");
-  fill("subtitle_encoder",j.subtitle_encoder_presets,"copy_subtitle");
-  fill("interpolate_model",["none",...j.interpolate_models],"rife4.25.pkl");
-  fill("upscale_model",["none",...j.upscale_models],"2x_AnimeJaNai_V2_Compact_36k.pth");
-  fill("scene_detect_method",j.scene_detect_methods,"pyscenedetect");
+  fill("backend",j.backends_labeled||j.backends,"pytorch");
+  fill("video_encoder",j.video_encoders_labeled||j.video_encoder_presets,"libx264");
+  fill("audio_encoder",j.audio_encoders_labeled||j.audio_encoder_presets,"copy_audio");
+  fill("subtitle_encoder",j.subtitle_encoders_labeled||j.subtitle_encoder_presets,"copy_subtitle");
+  fill("interpolate_model",[{value:"none",label:"none — no interpolation model"},...(j.interpolate_models_labeled||j.interpolate_models)],"rife4.25.pkl");
+  fill("upscale_model",[{value:"none",label:"none — no upscale model (no scale filter)"},...(j.upscale_models_labeled||j.upscale_models)],"2x_AnimeJaNai_V2_Compact_36k.pth");
+  fill("scene_detect_method",j.scene_detect_methods_labeled||j.scene_detect_methods,"pyscenedetect");
+  const guide=$("numberingGuide");
+  if(guide&&j.numbering_guide){
+    guide.innerHTML="";
+    for(const[k,v]of Object.entries(j.numbering_guide)){
+      const d=document.createElement("div");
+      const b=document.createElement("b"); b.textContent=k; d.append(b);
+      d.append(document.createTextNode(": "+v)); guide.append(d);
+    }
+  }
 })();
 </script>
 <script>
@@ -242,8 +275,12 @@ $d("driveBtn").onclick=async()=>{
   fd.append("subtitle_encoder",$d("subtitle_encoder").value);
   fd.append("format",$d("driveFormat").value);
   const isImg=/\.(png|jpe?g|webp|bmp)$/i.test(file.name);
-  if(!isImg && $d("driveInterp").checked)
-    fd.append("interpolate_model",$d("interpolate_model").value);
+  if(!isImg){
+    const mode=$d("driveInterpMode").value;
+    fd.append("interpolate_mode",mode);
+    fd.append("interpolate_factor",$d("driveInterpFactor").value);
+    if(mode==="rve") fd.append("interpolate_model",$d("interpolate_model").value);
+  }
   const h={}; const t=$d("token").value.trim();
   if(t) h["X-Video-Enhancer-Token"]=t;
   $d("driveStatus").textContent="uploading "+file.name+" …";
@@ -282,10 +319,18 @@ $d("driveBtn").onclick=async()=>{
     const r=await fetch("/api/drive/info",{headers:h});
     const j=await r.json();
     if(!r.ok) throw new Error(j.error||r.status);
+    const modeSel=$d("driveInterpMode");
+    if(modeSel){
+      const rveOpt=modeSel.querySelector('option[value="rve"]');
+      if(rveOpt&&!j.rve_configured) rveOpt.disabled=true;
+      const ffOpt=modeSel.querySelector('option[value="ffmpeg"]');
+      if(ffOpt&&!j.ffmpeg_minterpolate_available) ffOpt.disabled=true;
+    }
     $d("driveInfo").textContent="backend: ffmpeg="
       +(j.ffmpeg_available?j.ffmpeg:"NOT FOUND")
       +" · NVENC="+(j.nvenc_ok?"ok":"no (software fallback)")
-      +" · RVE backend="+(j.rve_configured?j.rve_backend:"not configured (no interpolation)")
+      +" · RVE backend="+(j.rve_configured?j.rve_backend:"not configured")
+      +" · ffmpeg interpolation="+(j.ffmpeg_minterpolate_available?"minterpolate available":"unavailable")
       +" · image upscaler="+(j.upscale_command_configured?"operator command":"lanczos template")
       +" · upload cap "+Math.round(j.max_upload_bytes/1048576)+" MB · 1 job at a time";
   }catch(e){ $d("driveInfo").textContent="backend info unavailable (token?)"; }
@@ -308,6 +353,36 @@ def _presets_payload() -> dict:
         "model_releases_url": runbook.MODEL_RELEASES_URL,
         "modes": list(lint_mod.MODES),
         "image_output_formats": list(img.IMAGE_OUTPUT_FORMATS),
+        # Labelled twins of the lists above: `value` stays the exact
+        # runbook string, `label` decodes the speed/quality/scale/
+        # version numbers hiding inside it (runbook.describe_*).
+        "video_encoders_labeled": runbook.labeled_values(
+            runbook.VIDEO_ENCODER_PRESETS, runbook.describe_video_encoder),
+        "audio_encoders_labeled": runbook.labeled_values(
+            runbook.AUDIO_ENCODER_PRESETS, runbook.describe_audio_encoder),
+        "subtitle_encoders_labeled": runbook.labeled_values(
+            runbook.SUBTITLE_ENCODER_PRESETS,
+            runbook.describe_subtitle_encoder),
+        "backends_labeled": runbook.labeled_values(
+            runbook.BACKENDS, runbook.describe_backend),
+        "scene_detect_methods_labeled": runbook.labeled_values(
+            runbook.SCENE_DETECT_METHODS,
+            runbook.describe_scene_detect_method),
+        "interpolate_models_labeled": runbook.labeled_values(
+            runbook.INTERPOLATE_MODELS, runbook.describe_interpolate_model),
+        "upscale_models_labeled": runbook.labeled_values(
+            runbook.UPSCALE_MODELS, runbook.describe_upscale_model),
+        "interpolate_modes_labeled": runbook.labeled_values(
+            runbook.INTERPOLATE_MODES, runbook.describe_interpolate_mode),
+        "numbering_guide": dict(runbook.NUMBERING_GUIDE),
+        "template_quality": {
+            "crf": enc.TEMPLATE_CRF,
+            "x26x_preset": enc.TEMPLATE_X26X_PRESET,
+            "nvenc_preset": enc.TEMPLATE_NVENC_PRESET,
+            "note": "plain-FFmpeg template dials (software -crf/-preset "
+                    "word; NVENC p1 fastest..p7 slowest) — an RVE preset "
+                    "string itself carries no CRF",
+        },
         "version": VERSION,
     }
 

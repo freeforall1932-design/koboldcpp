@@ -23,16 +23,25 @@ Two honesty rules are built in rather than left to the caller:
   exactly like the runbook's auto-fallback.  With the preflight simply
   *unknown* (``nvenc_ok=None``) the preset is kept and a warning is
   returned recording that it is unverified.
-* The FFmpeg builder does **not** interpolate frames.  FFmpeg has no RIFE;
-  if a plan names an interpolation model, a warning says so and points at
-  :func:`build_rve_command`.  A ``scale`` filter is a lanczos upscale,
-  not a learned upscaler — the anime/live-action models still belong to
-  the RVE path.
+* The FFmpeg builder does **not** do RIFE.  If a plan names an RIFE-style
+  interpolation model, a warning says the template cannot do that and
+  points at :func:`build_rve_command`.  Separately — and only when a
+  caller explicitly asks via ``interpolate_factor``/``output_fps`` — the
+  template can apply FFmpeg's own ``minterpolate`` filter (CPU
+  motion-compensated frame interpolation).  That is a different,
+  lower-quality algorithm than RIFE and is always labelled as such in
+  the returned warnings; it is never silently substituted for a named
+  RIFE model.  A ``scale`` filter is a lanczos upscale, not a learned
+  upscaler — the anime/live-action models still belong to the RVE path.
 
 Quality flags are template defaults for the x264/x265 family only
 (``-crf 18 -preset medium`` software, bare ``-preset p4`` for NVENC);
 every other preset passes through bare, because neither the runbook nor
-a render plan carries a CRF concept to translate.
+a render plan carries a CRF concept to translate.  The numbers mean:
+CRF lower = higher quality/bigger/slower (0..51); the x264 preset
+words run ultrafast→veryslow (right = slower, better compression);
+NVENC ``p1``..``p7`` runs fastest/lowest quality → slowest/highest.
+See ``runbook.NUMBERING_GUIDE``.
 
 Nothing here downloads models or clones the upstream tool, and nothing
 runs a command unless a caller executes the returned argv (the CLI's
@@ -60,10 +69,16 @@ __all__ = [
     "AUDIO_PRESET_TO_FFMPEG_ENCODER",
     "SUBTITLE_PRESET_TO_FFMPEG_ENCODER",
     "NVENC_FALLBACK_PRESETS",
+    "TEMPLATE_CRF",
+    "TEMPLATE_X26X_PRESET",
+    "TEMPLATE_NVENC_PRESET",
     "CommandBuild",
     "resolve_video_preset",
     "scale_factor_from_upscale_model",
     "scale_filter",
+    "parse_frame_rate",
+    "minterpolate_filter",
+    "minterpolate_target_fps",
     "build_rve_command",
     "build_ffmpeg_encode_command",
     "plan_to_ffmpeg_command",
@@ -115,6 +130,17 @@ SUBTITLE_PRESET_TO_FFMPEG_ENCODER = {
 
 #: What the runbook falls back to when the NVENC preflight fails.
 NVENC_FALLBACK_PRESETS = {"x264_nvenc": "libx264", "x265_nvenc": "libx265"}
+
+#: Plain-FFmpeg template quality dials (single source: the labels in
+#: ``runbook.NUMBERING_GUIDE`` describe exactly these values). Software
+#: x264/x265 get CRF + preset word; NVENC gets the p-number preset.
+#: CRF: lower = higher quality/bigger/slower, 0..51 (18 ≈ visually
+#: lossless). Preset words: ultrafast→…→veryslow (right = slower,
+#: better compression). NVENC p1 = fastest/lowest quality …
+#: p7 = slowest/highest quality; the template sits mid-dial at p4.
+TEMPLATE_CRF = 18
+TEMPLATE_X26X_PRESET = "medium"
+TEMPLATE_NVENC_PRESET = "p4"
 
 
 @dataclass
@@ -182,6 +208,103 @@ def scale_filter(factor) -> str | None:
     if value <= 1:
         return None
     return f"scale=iw*{value}:ih*{value}:flags=lanczos"
+
+
+def parse_frame_rate(value) -> float | None:
+    """``"24/1"`` / ``"30000/1001"`` / ``"23.976"`` / ``24`` → fps float.
+
+    Banner lines and probe dicts spell frame rates all of these ways;
+    returns None for anything missing, unparseable or non-positive so
+    callers can demand an explicit fps instead of guessing one.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    text = str(value).strip()
+    if not text:
+        return None
+    if "/" in text:
+        num, _, den = text.partition("/")
+        try:
+            denominator = float(den)
+            numerator = float(num)
+        except ValueError:
+            return None
+        if denominator <= 0:
+            return None
+        fps = numerator / denominator
+        return fps if fps > 0 else None
+    try:
+        fps = float(text)
+    except ValueError:
+        return None
+    return fps if fps > 0 else None
+
+
+def _fps_text(fps: float) -> str:
+    """Compact fps spelling for filter args (``48``, not ``48.0``)."""
+    if abs(fps - round(fps)) < 1e-9:
+        return str(int(round(fps)))
+    return f"{fps:.3f}".rstrip("0").rstrip(".")
+
+
+def minterpolate_target_fps(interpolate_factor=None, input_fps=None,
+                            output_fps=None) -> float | None:
+    """Resolve the absolute target fps for the minterpolate option.
+
+    ``output_fps`` wins when given; otherwise the target is
+    ``input_fps × interpolate_factor`` (factor 1/<1 means "no
+    interpolation" → None). Raises ``ValueError`` when interpolation
+    was requested but neither an explicit output fps nor a usable
+    input fps is known — the filter needs an absolute rate, and
+    inventing one (say, always 60) would silently retime the video.
+    """
+    if output_fps is not None:
+        target = parse_frame_rate(output_fps)
+        if target is None:
+            raise ValueError(
+                f"output_fps must be a positive frame rate, got {output_fps!r}")
+        return target
+    if interpolate_factor is None:
+        return None
+    try:
+        factor = int(interpolate_factor)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"interpolate_factor must be an integer, got {interpolate_factor!r}")
+    if factor < 1:
+        raise ValueError(
+            f"interpolate_factor must be at least 1, got {factor}")
+    if factor == 1:
+        return None
+    source = parse_frame_rate(input_fps)
+    if source is None:
+        raise ValueError(
+            "FFmpeg minterpolate needs an absolute frame rate: pass "
+            "output_fps, or input_fps (probe the input; factor "
+            f"{factor}× a known input fps gives the target)")
+    return source * factor
+
+
+def minterpolate_filter(output_fps) -> str:
+    """FFmpeg ``minterpolate`` filter for an absolute target fps.
+
+    Motion-compensated interpolation (mci + adaptive overlapped block
+    compensation + bilateral motion estimation, scene-change detection
+    on) — FFmpeg's built-in frame interpolator. This is NOT RIFE: it
+    is CPU-only, slower than a plain encode, and can artifact on scene
+    cuts / fast or occluded motion. Callers must say so (the builders
+    below add that warning automatically).
+    """
+    target = parse_frame_rate(output_fps)
+    if target is None:
+        raise ValueError(
+            f"minterpolate output fps must be positive, got {output_fps!r}")
+    return (
+        f"minterpolate=fps={_fps_text(target)}:mi_mode=mci"
+        ":mc_mode=aobmc:me_mode=bilat:scd=fdiff:scd_threshold=10"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -268,12 +391,23 @@ def build_ffmpeg_encode_command(
     nvenc_ok=None,
     ffmpeg: str = "ffmpeg",
     duration=None,
+    interpolate_factor=None,
+    input_fps=None,
+    output_fps=None,
 ) -> CommandBuild:
     """Build a plain FFmpeg re-encode argv from RVE preset strings.
 
     Translates each preset through the mapping tables above, applies the
     NVENC fallback rule, and adds an optional lanczos ``scale`` filter
     (the template's *upscaling* half when no learned upscaler is used).
+
+    Frame interpolation (explicit opt-in only): pass
+    ``interpolate_factor`` with a known ``input_fps``, or an absolute
+    ``output_fps``, to add FFmpeg ``minterpolate`` (motion-compensated,
+    CPU, NOT RIFE) ahead of any scale. Interpolation runs before the
+    scale so the new frames are synthesized at input resolution.
+    ``ValueError`` when interpolation is requested without a usable
+    frame rate (see :func:`minterpolate_target_fps`).
     """
     effective, warnings = resolve_video_preset(video_preset, nvenc_ok)
     encoder = PRESET_TO_FFMPEG_ENCODER.get(effective, effective)
@@ -281,14 +415,27 @@ def build_ffmpeg_encode_command(
     argv = [str(ffmpeg), "-y", "-i", str(input_path)]
     if duration is not None:
         argv += ["-t", str(duration)]
+    filters = []
+    target_fps = minterpolate_target_fps(
+        interpolate_factor=interpolate_factor,
+        input_fps=input_fps, output_fps=output_fps)
+    if target_fps is not None:
+        filters.append(minterpolate_filter(target_fps))
+        warnings.append(
+            "using FFmpeg minterpolate (CPU motion-compensated frame "
+            f"interpolation to {_fps_text(target_fps)} fps) — this is "
+            "NOT RIFE; expect slower processing and possible artifacts "
+            "on scene cuts/fast motion (the RVE backend path does RIFE)")
     vf = scale_filter(scale_factor)
     if vf:
-        argv += ["-vf", vf]
+        filters.append(vf)
+    if filters:
+        argv += ["-vf", ",".join(filters)]
     argv += ["-c:v", encoder]
     if encoder in ("libx264", "libx265"):
-        argv += ["-crf", "18", "-preset", "medium"]
+        argv += ["-crf", str(TEMPLATE_CRF), "-preset", TEMPLATE_X26X_PRESET]
     elif encoder in ("h264_nvenc", "hevc_nvenc"):
-        argv += ["-preset", "p4"]
+        argv += ["-preset", TEMPLATE_NVENC_PRESET]
 
     audio = AUDIO_PRESET_TO_FFMPEG_ENCODER.get(str(audio_preset), str(audio_preset))
     argv += ["-c:a", audio]
@@ -322,13 +469,22 @@ def plan_to_ffmpeg_command(
     nvenc_ok=None,
     ffmpeg: str = "ffmpeg",
     scale_factor=None,
+    ffmpeg_interpolate_factor=None,
+    input_fps=None,
+    output_fps=None,
 ) -> CommandBuild:
     """FFmpeg template command for a render *plan*.
 
     Presets come from the plan; the scale factor defaults to the one in
     the plan's upscale model name (``2x_…`` → 2× lanczos). An interpolation
-    model in the plan produces a warning, never a filter: FFmpeg cannot
-    do RIFE-style interpolation — that path is :func:`build_rve_command`.
+    model in the plan produces a warning: the FFmpeg template cannot do
+    RIFE-style interpolation — that path is :func:`build_rve_command`.
+
+    *Separately*, a caller may explicitly request the template's own
+    interpolation via ``ffmpeg_interpolate_factor`` (+ ``input_fps`` or
+    ``output_fps``): that adds FFmpeg ``minterpolate`` and is labelled
+    as such. It never replaces the named RIFE model — if both are
+    present the warning says the RIFE model is still not applied.
     """
     if scale_factor is None:
         scale_factor = scale_factor_from_upscale_model(plan.get("upscale_model"))
@@ -340,13 +496,22 @@ def plan_to_ffmpeg_command(
         scale_factor=scale_factor,
         nvenc_ok=nvenc_ok,
         ffmpeg=ffmpeg,
+        interpolate_factor=ffmpeg_interpolate_factor,
+        input_fps=input_fps,
+        output_fps=output_fps,
     )
-    if _model_or_none(plan.get("interpolate_model")):
-        build.warnings.append(
+    model = _model_or_none(plan.get("interpolate_model"))
+    if model:
+        note = (
             "the plan names an interpolation model, but the plain FFmpeg "
-            "template cannot interpolate frames (no RIFE in FFmpeg); "
-            "use build_rve_command for the RVE backend path"
+            "template cannot interpolate frames with RIFE (no RIFE in "
+            "FFmpeg); use build_rve_command for the RVE backend path"
         )
+        if ffmpeg_interpolate_factor is not None or output_fps is not None:
+            note += ("; the explicitly requested FFmpeg minterpolate "
+                     "is applied instead — the named RIFE model itself "
+                     "is NOT applied by this template")
+        build.warnings.append(note)
     return build
 
 

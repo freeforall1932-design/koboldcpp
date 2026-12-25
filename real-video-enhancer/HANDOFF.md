@@ -289,3 +289,38 @@ actual drive-thru, modelled on `manga-translator/`'s Translator slot:
 Still not verified: resumable uploads (V-12), multi-worker (V-13),
 GPU interpolation through the slot (needs a configured backend +
 CP-0 evidence), and everything in §8/§11.
+
+---
+
+## 13. Update 2026-12-25 (4) — labelled numbers + interpolation for everyone
+
+Owner follow-ups: *label which numbers mean speed/quality (encoders
+and upscalers)* and *add frame interpolation — it was supposed to be
+there*. Audit: values were test-pinned but UI showed them raw, and
+interpolation was gated behind an operator RVE backend. Both fixed
+(PLAN §11, RESEARCH §12):
+
+- `runbook.NUMBERING_GUIDE` + `describe_*`/`labeled_values`: every
+  encoder preset, model filename, backend and mode decodes its
+  numbers (264/265 generation; CRF 18 lower=better; preset words /
+  NVENC p1–p7 speed↔quality; upscale Nx = magnification, 36k/430k/8k
+  = variant tags, Nomos strength = input-quality match; RIFE numbers
+  = versions; interpolate_factor = fps multiplier; scene threshold
+  lower = more sensitive). Surfaced in `/api/presets` `*_labeled` +
+  `numbering_guide` + `template_quality`, the slot page (labelled
+  selects, `driveInterpMode`/`driveInterpFactor`, guide box), and
+  CLI `probe`.
+- Interpolation is now three explicit modes: `none`, `rve` (named
+  model + operator backend, 400 without one — unchanged), and NEW
+  `ffmpeg` = FFmpeg `minterpolate` (drive-thru field or CLI
+  `encode --interpolate-factor`, factor 2–4 on probed fps, runs
+  before scale, always warned as NOT-RIFE; ffmpeg+rve together is a
+  400). `encode.parse_frame_rate`/`minterpolate_filter`/
+  `minterpolate_target_fps` are the builder pieces; `/api/drive/info`
+  reports `ffmpeg_minterpolate_available` and the UI greys out
+  unavailable modes.
+- Live proof: synthetic 24 fps clip drive-thru ×2 minterpolate →
+  48/1 fps download. Tests: 161 green (140 + 21 new).
+
+Still not verified: minterpolate vs RIFE quality/speed on real
+footage (V-14), GPU interpolation through the slot, and §8/§11 items.

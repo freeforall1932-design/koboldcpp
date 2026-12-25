@@ -15,10 +15,17 @@ What actually processes a job, in order of honesty about capability:
 * **Video, no interpolation model** — the plain FFmpeg template
   (``encode.plan_to_ffmpeg_command``): preset→encoder mapping, lanczos
   scale, NVENC kept only when the slot-host preflight passes.
-* **Video, with an interpolation model** — only when the *operator*
-  configured an RVE backend at slot startup (``--backend-py`` /
-  ``$RVE_BACKEND_PY``). Without one, job creation is refused with a
-  400 explaining why — the slot never pretends FFmpeg can RIFE.
+* **Video, ``interpolate_mode=ffmpeg``** — FFmpeg's own
+  ``minterpolate`` filter (CPU motion-compensated interpolation to
+  ``input_fps × interpolate_factor``, or an explicit
+  ``interpolate_fps``). Works on any host whose ffmpeg has the filter;
+  always labelled NOT-RIFE (slower, artifact-prone) in job warnings.
+* **Video, ``interpolate_mode=rve`` / a named interpolation model** —
+  only when the *operator* configured an RVE backend at slot startup
+  (``--backend-py`` / ``$RVE_BACKEND_PY``). Without one, job creation
+  is refused with a 400 explaining why — the slot never pretends
+  FFmpeg can RIFE, and never silently swaps minterpolate in for a
+  named RIFE model (asking for both is a 400 too).
 * **Images (manga/manhwa)** — lanczos template, or the operator's
   configured ``upscale_command`` template if one was supplied at
   startup (``image_upscale.build_image_upscale``).
@@ -191,7 +198,8 @@ class Job:
         return {
             "id": self.id, "state": self.state, "kind": self.kind,
             "filename": self.filename, "progress": round(self.progress, 4),
-            "warnings": self.warnings, "output_name": self.output_name,
+            "warnings": self.warnings, "fields": dict(self.fields),
+            "output_name": self.output_name,
             "output_size": (Path(self.output_path).stat().st_size
                             if self.output_path
                             and Path(self.output_path).is_file() else None),
@@ -227,6 +235,7 @@ class DriveThru:
         self._worker: threading.Thread | None = None
         self._nvenc_ok: bool | None = None
         self._nvenc_lock = threading.Lock()
+        self._minterpolate_ok: bool | None = None
 
     # -- lifecycle -----------------------------------------------------
     def start(self):
@@ -310,6 +319,16 @@ class DriveThru:
             "ffmpeg": ffmpeg,
             "ffmpeg_available": bool(ffmpeg),
             "nvenc_ok": self._probe_nvenc(ffmpeg),
+            "ffmpeg_minterpolate_available": self._probe_minterpolate(ffmpeg),
+            "interpolate_modes": runbook.labeled_values(
+                runbook.INTERPOLATE_MODES, runbook.describe_interpolate_mode),
+            "template_quality": {
+                "crf": enc.TEMPLATE_CRF,
+                "x26x_preset": enc.TEMPLATE_X26X_PRESET,
+                "nvenc_preset": enc.TEMPLATE_NVENC_PRESET,
+                "note": "plain-FFmpeg template dials only; the RVE "
+                        "preset string carries no CRF (see NUMBERING_GUIDE)",
+            },
             "rve_backend": self.backend_py,
             "rve_configured": bool(self.backend_py),
             "upscale_command_configured": bool(self.upscale_command),
@@ -329,6 +348,27 @@ class DriveThru:
             if self._nvenc_ok is None:
                 self._nvenc_ok = enc.probe_nvenc(ffmpeg)
             return self._nvenc_ok
+
+    def _probe_minterpolate(self, ffmpeg) -> bool:
+        """Whether this ffmpeg actually has the minterpolate filter.
+
+        Listing a binary is not having a feature (the NVENC lesson), so
+        ask the binary directly and cache the answer like the NVENC probe.
+        """
+        if not ffmpeg:
+            return False
+        with self._nvenc_lock:
+            if self._minterpolate_ok is None:
+                try:
+                    proc = subprocess.run(
+                        [str(ffmpeg), "-hide_banner", "-h",
+                         "filter=minterpolate"],
+                        capture_output=True, text=True, timeout=15)
+                    text = (proc.stdout or "") + (proc.stderr or "")
+                    self._minterpolate_ok = "minterpolate" in text
+                except (OSError, subprocess.TimeoutExpired):
+                    self._minterpolate_ok = False
+            return self._minterpolate_ok
 
     @staticmethod
     def _enum(fields, name, allowed, default):
@@ -365,6 +405,85 @@ class DriveThru:
             raise ValueError(f"{name} must be positive, got {value}")
         return value
 
+    def _validate_interpolation(self, job: Job) -> None:
+        """Normalise the three interpolation modes into ``job.fields``.
+
+        Modes (``runbook.INTERPOLATE_MODES``): ``none`` (default),
+        ``ffmpeg`` (FFmpeg minterpolate ×factor), ``rve`` (named model
+        via the operator backend). A named model with no explicit mode
+        implies ``rve`` (back-compat with the pre-mode upload form).
+        Asking for ``ffmpeg`` *and* a named RIFE-style model is refused
+        rather than silently choosing one — they are different
+        algorithms with different quality, and the uploader must say
+        which they mean.
+        """
+        f = job.fields
+        mode = str(f.get("interpolate_mode") or "").strip().lower()
+        if mode and mode not in runbook.INTERPOLATE_MODES:
+            raise ValueError(
+                f"interpolate_mode {mode!r} is not valid; choose one of "
+                f"{', '.join(runbook.INTERPOLATE_MODES)}")
+        model = str(f.get("interpolate_model") or "").strip()
+        has_model = model.lower() not in ("", "none")
+        if has_model:
+            filename = runbook.model_filename(model)
+            if filename not in runbook.INTERPOLATE_MODELS:
+                raise ValueError(
+                    f"interpolate_model {filename!r} is not a verified "
+                    "model filename (see RESEARCH.md §1)")
+            if mode == "ffmpeg":
+                raise ValueError(
+                    "interpolate_mode=ffmpeg (FFmpeg minterpolate) and "
+                    f"interpolate_model {filename!r} (an RVE model) are "
+                    "different algorithms — choose one: drop the model "
+                    "for minterpolate, or use interpolate_mode=rve")
+            if mode == "none":
+                raise ValueError(
+                    f"interpolate_model {filename!r} was sent with "
+                    "interpolate_mode=none — drop the model, or set "
+                    "interpolate_mode=rve")
+            if not self.backend_py:
+                raise ValueError(
+                    f"interpolation model {filename!r} needs an RVE "
+                    "backend configured on this slot (--backend-py / "
+                    "$RVE_BACKEND_PY); the FFmpeg template cannot do "
+                    "RIFE. Upload with interpolate_mode=ffmpeg for "
+                    "FFmpeg minterpolate, upload without interpolation, "
+                    "or ask the operator.")
+            f["interpolate_mode"] = "rve"
+            f["interpolate_model"] = filename
+            f["interpolate_factor"] = self._int_field(
+                f, "interpolate_factor", default=2)
+            return
+        f["interpolate_model"] = "none"
+        if mode == "rve":
+            raise ValueError(
+                "interpolate_mode=rve needs an interpolate_model "
+                "(verified filename from RESEARCH.md §1)")
+        if mode == "ffmpeg":
+            factor = self._int_field(f, "interpolate_factor", default=2)
+            if not (2 <= factor <= 4):
+                raise ValueError(
+                    "interpolate_factor for FFmpeg minterpolate must be "
+                    f"between 2 and 4 (e.g. 2 turns 24 fps into 48 fps), "
+                    f"got {factor}")
+            f["interpolate_mode"] = "ffmpeg"
+            f["interpolate_factor"] = factor
+            raw_fps = f.get("interpolate_fps")
+            if raw_fps not in (None, ""):
+                target = enc.parse_frame_rate(raw_fps)
+                if target is None:
+                    raise ValueError(
+                        f"interpolate_fps must be a positive frame rate "
+                        f"like 48, got {raw_fps!r}")
+                f["interpolate_fps"] = target
+            else:
+                f.pop("interpolate_fps", None)
+            return
+        f["interpolate_mode"] = "none"
+        f.pop("interpolate_factor", None)
+        f.pop("interpolate_fps", None)
+
     def _validate_fields(self, job: Job) -> None:
         f = job.fields
         if job.kind == "video":
@@ -379,25 +498,8 @@ class DriveThru:
             job.fields["output_container"] = self._enum(
                 f, "output_container", ("mkv", "mp4"), "mkv")
             job.fields["scale"] = self._scale(f)
-            model = str(f.get("interpolate_model") or "").strip()
-            if model.lower() in ("", "none"):
-                job.fields["interpolate_model"] = "none"
-            else:
-                filename = runbook.model_filename(model)
-                if filename not in runbook.INTERPOLATE_MODELS:
-                    raise ValueError(
-                        f"interpolate_model {filename!r} is not a verified "
-                        "model filename (see RESEARCH.md §1)")
-                if not self.backend_py:
-                    raise ValueError(
-                        f"interpolation model {filename!r} needs an RVE "
-                        "backend configured on this slot (--backend-py / "
-                        "$RVE_BACKEND_PY); the FFmpeg template cannot "
-                        "interpolate frames. Upload without an "
-                        "interpolation model, or ask the operator.")
-                job.fields["interpolate_model"] = filename
-                job.fields["interpolate_factor"] = self._int_field(
-                    f, "interpolate_factor", default=2)
+            self._validate_interpolation(job)
+            f = job.fields
         else:
             job.fields["scale"] = self._scale(f)
             job.fields["format"] = self._enum(
@@ -467,7 +569,10 @@ class DriveThru:
         dst = self.root / job.id / "output" / \
             f"{stem}_enhanced.{f['output_container']}"
         dst.parent.mkdir(parents=True, exist_ok=True)
-        if f.get("interpolate_model") not in (None, "none"):
+        mode = f.get("interpolate_mode") or (
+            "rve" if f.get("interpolate_model") not in (None, "none")
+            else "none")
+        if mode == "rve":
             plan = {
                 "backend": "pytorch",
                 "video_encoder": f["video_encoder"],
@@ -481,6 +586,44 @@ class DriveThru:
                 workdir=str(self.root / job.id / "rve_work"),
                 backend_py=self.backend_py, models_dir=self.models_dir)
             return [argv], dst
+        if mode == "ffmpeg":
+            if not self._probe_minterpolate(ffmpeg):
+                raise RuntimeError(
+                    "frame interpolation was requested (interpolate_mode="
+                    "ffmpeg) but this host's ffmpeg has no minterpolate "
+                    "filter; the job cannot be interpolated here")
+            try:
+                probe = enc.probe_output(ffmpeg, job.src_path)
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"cannot probe the uploaded video to compute the "
+                    f"interpolated frame rate: {exc}")
+            input_fps = enc.parse_frame_rate(probe.get("r_frame_rate"))
+            factor = f.get("interpolate_factor", 2)
+            explicit_fps = f.get("interpolate_fps")
+            try:
+                target_fps = enc.minterpolate_target_fps(
+                    interpolate_factor=factor, input_fps=input_fps,
+                    output_fps=explicit_fps)
+            except ValueError as exc:
+                raise RuntimeError(str(exc))
+            f["target_fps"] = target_fps
+            job.add_log(
+                f"interpolating with FFmpeg minterpolate (not RIFE): "
+                f"{input_fps:g} fps" + (f" ×{factor}" if not explicit_fps
+                                        else "") +
+                f" -> {target_fps:g} fps")
+            build = enc.plan_to_ffmpeg_command(
+                {"video_encoder": f["video_encoder"],
+                 "audio_encoder": f["audio_encoder"],
+                 "subtitle_encoder": f["subtitle_encoder"]},
+                job.src_path, str(dst),
+                nvenc_ok=self._probe_nvenc(ffmpeg), ffmpeg=ffmpeg,
+                scale_factor=f["scale"],
+                ffmpeg_interpolate_factor=factor,
+                input_fps=input_fps, output_fps=explicit_fps)
+            job.warnings += build.warnings
+            return [build.argv], dst
         build = enc.plan_to_ffmpeg_command(
             {"video_encoder": f["video_encoder"],
              "audio_encoder": f["audio_encoder"],

@@ -75,6 +75,27 @@ class TestSlot(unittest.TestCase):
         self.assertEqual(payload["preset_to_ffmpeg_encoder"]["x264_nvenc"],
                          "h264_nvenc")
         self.assertIn("rife4.25.pkl", payload["interpolate_models"])
+        # Labelled twins: exact values, human-decoded numbers.
+        labeled = payload["video_encoders_labeled"]
+        self.assertEqual([d["value"] for d in labeled],
+                         payload["video_encoder_presets"])
+        av1 = next(d for d in labeled if d["value"] == "av1")
+        self.assertIn("slowest", av1["label"])
+        upscale = payload["upscale_models_labeled"]
+        self.assertEqual([d["value"] for d in upscale],
+                         payload["upscale_models"])
+        nomos = next(d for d in upscale
+                     if d["value"] == "4xNomos8k_span_otf_strong.pth")
+        self.assertIn("4×", nomos["label"])
+        modes = {d["value"]: d["label"]
+                 for d in payload["interpolate_modes_labeled"]}
+        self.assertEqual(set(modes), {"none", "ffmpeg", "rve"})
+        self.assertIn("NOT RIFE", modes["ffmpeg"])
+        guide = payload["numbering_guide"]
+        self.assertIn("encoder_quality_template_crf", guide)
+        self.assertIn("p1 fastest", guide["encoder_quality_template_nvenc_p"])
+        self.assertEqual(payload["template_quality"]["crf"], 18)
+        self.assertEqual(payload["template_quality"]["nvenc_preset"], "p4")
 
     def test_lint_good_and_bad_plans(self):
         status, _, raw = _request(self.base, "POST", "/api/lint",
