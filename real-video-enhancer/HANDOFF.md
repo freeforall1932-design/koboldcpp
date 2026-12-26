@@ -469,3 +469,8 @@ KoboldCpp, provide direct downloads.
   builder Mode select removed (video-fixed; image plans via Picture
   drive-thru / CLI / `/api/image`); drive strip-height field wired
   for manhwa strips. Tests: 235 green.
+- §23 VideoProc/Topaz UI study: duplicate slider+select pairs
+  removed (one discrete select per number), "Best for:" clauses in
+  every option follower, profiles reframed as the starting point,
+  profile buttons + manga/manhwa content options template-gated.
+  Tests: 235 green (page test asserts sliders absent).

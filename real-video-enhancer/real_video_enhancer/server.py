@@ -180,18 +180,18 @@ process uploads on this slot's host (see PLAN.md §10).</div>
  <h2 style="font-size:15px;margin:0 0 4px;color:#a3e635">Drive-thru: upload → process → download</h2>
  <div id="driveInfo" style="font-size:12px;color:#a1a1aa">checking backend…</div>
  <div style="margin-top:6px">
-  <span style="font-size:12px;color:#a1a1aa">Pre-configured profiles — one click sets content + model + sliders + quality together (tweak anything after):</span>
-  <button class="secondary" data-profile="anime" type="button">Anime polish</button>
-  <button class="secondary" data-profile="live-action" type="button">Live-action restore</button>
-  <button class="secondary" data-profile="manga" type="button">Manga stills</button>
-  <button class="secondary" data-profile="manhwa" type="button">Manhwa strips</button>
+  <span style="font-size:12px;color:#a1a1aa">Not sure which options fit your video? Start with a profile — one click sets content + model + quality together (tweak anything after):</span>
+  <span class="tpl-video-only"><button class="secondary" data-profile="anime" type="button">Anime polish</button>
+  <button class="secondary" data-profile="live-action" type="button">Live-action restore</button></span>
+  <span class="tpl-image-only" style="display:none"><button class="secondary" data-profile="manga" type="button">Manga stills</button>
+  <button class="secondary" data-profile="manhwa" type="button">Manhwa strips</button></span>
   <button class="secondary" data-profile="balanced" type="button">Balanced default</button>
  </div>
  <div class="tpl-video-only">
  <label>Stage order (which step runs first when both steps are on)</label><select id="driveStageOrder" data-descout="driveStageOrderDesc">
-   <option value="interpolate_first" selected data-desc="Step 1 interpolate → Step 2 upscale (default: cheaper, motion from original pixels)">interpolate first (default)</option>
-   <option value="upscale_first" data-desc="Step 1 upscale → Step 2 interpolate (sharper frames feed motion estimation; costlier; FFmpeg template path)">upscale first</option></select>
- <div id="driveStageOrderDesc" class="hint">Step 1 interpolate → Step 2 upscale (default: cheaper, motion from original pixels)</div>
+   <option value="interpolate_first" selected data-desc="Step 1 interpolate → Step 2 upscale (default: cheaper, motion from original pixels). Best for: per-frame AI upscalers (SPAN/AnimeJaNai class).">interpolate first (default)</option>
+   <option value="upscale_first" data-desc="Step 1 upscale → Step 2 interpolate (sharper frames feed motion estimation; costlier; FFmpeg template path). Best for: temporal/video restorers that should clean real frames first.">upscale first</option></select>
+ <div id="driveStageOrderDesc" class="hint">Step 1 interpolate → Step 2 upscale (default: cheaper, motion from original pixels). Best for: per-frame AI upscalers (SPAN/AnimeJaNai class).</div>
  </div>
  <label>File (video: mp4/mkv/mov/webm/avi/m4v · image: png/jpg/webp/bmp)</label>
  <input id="driveFile" type="file">
@@ -200,26 +200,27 @@ process uploads on this slot's host (see PLAN.md §10).</div>
  <h3 style="font-size:14px;margin:14px 0 4px;color:#a3e635">Step 1 — Frame interpolation (new frames in between)</h3>
  <div class="hint">Traditional = FFmpeg minterpolate: motion-compensated blending on CPU, no learned model (NOT RIFE). AI = RIFE/GMFSS learned-flow model via the RVE backend (picked in the plan-builder select above).</div>
  <label>Frame interpolation (video only)</label><select id="driveInterpMode" data-descout="driveInterpModeDesc">
-   <option value="none" data-desc="none — keep the input frame rate">none</option>
+   <option value="none" data-desc="none — keep the input frame rate. Best for: anime on twos/threes, or when you want the original cadence untouched.">none</option>
    <optgroup label="Traditional">
-   <option value="ffmpeg" data-desc="ffmpeg minterpolate — CPU motion-compensated ×factor (works on any ffmpeg host; NOT RIFE)">ffmpeg minterpolate</option>
+   <option value="ffmpeg" data-desc="ffmpeg minterpolate — CPU motion-compensated ×factor, no learned model (works on any ffmpeg host; NOT RIFE). Best for: a quick ×2 without a GPU backend.">ffmpeg minterpolate</option>
    </optgroup>
    <optgroup label="AI model">
-   <option value="rve" data-desc="RVE model (RIFE/GMFSS/GIMMVFI from the plan-builder select) — needs an RVE backend on this slot, see backend line">RVE model (RIFE/GMFSS)</option>
+   <option value="rve" data-desc="RVE model (RIFE/GMFSS/GIMMVFI from the plan-builder select) — needs an RVE backend on this slot, see backend line. Best for: best motion quality on anime/fast motion when a backend exists.">RVE model (RIFE/GMFSS)</option>
    </optgroup></select>
- <div id="driveInterpModeDesc" class="hint">none — keep the input frame rate</div>
- <label>Interpolation factor (frame-rate multiplier: 2× turns 24fps into 48fps, 3× → 72, 4× → 96)</label><select id="driveInterpFactor">
-   <option value="2" selected>2×</option><option value="3">3×</option><option value="4">4×</option></select>
- <input id="driveInterpFactorRange" type="range" min="2" max="4" step="1" value="2"> <span id="driveInterpFactorRangeVal" style="font-size:12px;color:#a1a1aa">2×</span>
+ <div id="driveInterpModeDesc" class="hint">none — keep the input frame rate. Best for: anime on twos/threes, or when you want the original cadence untouched.</div>
+ <label>Interpolation factor (frame-rate multiplier: 2× turns 24fps into 48fps, 3× → 72, 4× → 96)</label><select id="driveInterpFactor" data-descout="driveInterpFactorDesc">
+   <option value="2" selected data-desc="2× — e.g. 24→48fps or 30→60fps. Best for: most videos; fewest invented frames, lowest artifact risk.">2×</option>
+   <option value="3" data-desc="3× — e.g. 24→72fps. Best for: noticeably smoother playback when 2× still stutters; more invented frames — check fast motion.">3×</option>
+   <option value="4" data-desc="4× — e.g. 24→96fps. Best for: sports/gaming-grade smoothness or slow-motion prep; slowest, highest artifact risk.">4×</option></select>
+ <div id="driveInterpFactorDesc" class="hint">2× — e.g. 24→48fps or 30→60fps. Best for: most videos; fewest invented frames, lowest artifact risk.</div>
  </div>
  <h3 style="font-size:14px;margin:14px 0 4px;color:#a3e635">Step 2 — Upscaling (bigger / sharper pixels)</h3>
  <div class="hint">Traditional = lanczos resampling: bigger pixels, no new detail invented. AI = learned SR model below: plausible detail synthesized by a trained model (needs a configured backend).</div>
  <label>Scale (upscale magnification: 2× = double width/height; bigger = slower + larger file, not automatically better)</label><select id="driveScale" data-descout="driveScaleDesc">
    <optgroup label="Traditional — lanczos resampling (bigger pixels, no new detail invented)">
-   <option value="1" data-desc="1× — no upscale (same size)">1×</option><option value="2" selected data-desc="2× — double width/height">2×</option><option value="3" data-desc="3× — triple width/height">3×</option><option value="4" data-desc="4× — quadruple width/height (slowest, biggest)">4×</option>
+   <option value="1" data-desc="1× — no size change. Best for: interpolation-only jobs, or cleanup without rescaling.">1×</option><option value="2" selected data-desc="2× — double width/height (e.g. 720p→1080p). Best for: most upscales — best quality/realism balance.">2×</option><option value="3" data-desc="3× — triple width/height (e.g. 480p→1440p). Best for: small/old sources; expect softer results and bigger files than 2×.">3×</option><option value="4" data-desc="4× — quadruple width/height (e.g. 480p→1080p+). Best for: tiny sources to large screens; slowest, largest files, most invented detail.">4×</option>
    </optgroup></select>
- <div id="driveScaleDesc" class="hint">2× — double width/height</div>
- <input id="driveScaleRange" type="range" min="1" max="4" step="1" value="2"> <span id="driveScaleRangeVal" style="font-size:12px;color:#a1a1aa">2×</span>
+ <div id="driveScaleDesc" class="hint">2× — double width/height (e.g. 720p→1080p). Best for: most upscales — best quality/realism balance.</div>
  <label>Content type (anime/live-action/manga/manhwa — auto-suggests the model family below)</label><select id="driveContent" data-descout="driveContentDesc">
    <option value="auto" data-desc="auto — general defaults">auto</option>
    <option value="anime" data-desc="anime — cel animation (GMFSS/RIFE-4.22 + AnimeJaNai/ModernSpanimation)">anime</option>
@@ -244,10 +245,10 @@ process uploads on this slot's host (see PLAN.md §10).</div>
  </div>
  <div class="tpl-video-only">
  <label>Output quality (auto CRF/CQ per encoder, e.g. AV1 high = CRF 18 — no bitrate to set)</label><select id="driveQuality" data-descout="driveQualityDesc">
-   <option value="high" data-desc="high — lowest CRF/CQ + slowest preset (biggest, slowest)">high</option>
-   <option value="balanced" selected data-desc="balanced — template defaults (CRF 18 · NVENC p4/CQ 19)">balanced</option>
-   <option value="compact" data-desc="compact — higher CRF/CQ + faster preset (smaller, faster)">compact</option></select>
- <div id="driveQualityDesc" class="hint">balanced — template defaults (CRF 18 · NVENC p4/CQ 19)</div>
+   <option value="high" data-desc="high — lowest CRF/CQ + slowest preset (biggest, slowest). Best for: final/archive copies.">high</option>
+   <option value="balanced" selected data-desc="balanced — template defaults (CRF 18 · NVENC p4/CQ 19). Best for: everyday use.">balanced</option>
+   <option value="compact" data-desc="compact — higher CRF/CQ + faster preset (smaller, faster). Best for: previews and sharing small files.">compact</option></select>
+ <div id="driveQualityDesc" class="hint">balanced — template defaults (CRF 18 · NVENC p4/CQ 19). Best for: everyday use.</div>
  <label>Video/audio/subtitle presets (same labelled selects as the plan builder above)</label>
  <div class="hint">Your picks above are reused for drive-thru video jobs.</div>
  </div>
@@ -338,6 +339,7 @@ function setTemplate(t){
     "Picture template: still-image upscaling (manga/manhwa) — upload a picture, get it back bigger/sharper.";
   if(fi)fi.accept=video?".mp4,.mkv,.mov,.webm,.avi,.m4v,video/*":".png,.jpg,.jpeg,.webp,.bmp,image/*";
   checkDriveFileType();
+  gateContentOptions();
 }
 // Wrong-kind file for the active template → inline warning (and the
 // upload handler refuses). The server still infers kind from the
@@ -354,6 +356,21 @@ function checkDriveFileType(){
   else if(driveTemplate==="video"&&isImg)
     hint.textContent="Picture file in the Video template — switch to the Picture template (top) for pictures.";
   else hint.textContent="";
+}
+// Manga/manhwa are still-image content types: disabled in the
+// Video template (both the drive and plan-builder content picks);
+// anime/live-action stay available in both (anime art / photos
+// are legitimate picture work).
+function gateContentOptions(){
+  ["driveContent","content_type"].forEach(id=>{
+    const sel=document.getElementById(id); if(!sel)return;
+    [...sel.options].forEach(o=>{
+      if(o.value==="manga"||o.value==="manhwa")o.disabled=(driveTemplate==="video");
+    });
+    if(sel.value==="manga"||sel.value==="manhwa"){
+      sel.value="auto"; sel.dispatchEvent(new Event("change"));
+    }
+  });
 }
 async function api(path, body){
   const h={"Content-Type":"application/json"};
@@ -417,6 +434,7 @@ $("encodeBtn").onclick=async()=>{
   // free_disk_gb_auto); prefilled once, still editable.
   const fdEl=$("free_disk_gb");
   if(fdEl&&j.free_disk_gb_auto!=null&&!fdEl.value)fdEl.value=Math.round(j.free_disk_gb_auto);
+  gateContentOptions();
   // Per-model detail cards (§21): what each model excels at, its
   // limits, and the direct download URL it loads from online.
   const __upDetail={}, __inDetail={};
@@ -599,17 +617,7 @@ $d("modelProbeBtn").onclick=async()=>{
     out.textContent=JSON.stringify(j,null,2);
   }catch(e){ out.textContent="check failed: "+e; }
 };
-// --- sliders tied two-way to the multiple-choice selects ----------
-function tieRange(rangeId, selId, valId){
-  const r=$d(rangeId), s=$d(selId), v=$d(valId);
-  if(!r||!s) return;
-  const sync=()=>{ if(v) v.textContent=s.value+"×"; r.value=s.value; };
-  r.addEventListener("input",()=>{ s.value=r.value; sync(); });
-  s.addEventListener("change",sync);
-  sync();
-}
-tieRange("driveScaleRange","driveScale","driveScaleRangeVal");
-tieRange("driveInterpFactorRange","driveInterpFactor","driveInterpFactorRangeVal");
+// --- description followers + template switch (§22/§23) -------------
 wireFollowers();
 setTemplate("video");
 {const vb=document.getElementById("tplVideoBtn"), ib=document.getElementById("tplImageBtn");
@@ -617,7 +625,7 @@ setTemplate("video");
  if(ib)ib.addEventListener("click",()=>setTemplate("image"));
  const fI=document.getElementById("driveFile");
  if(fI)fI.addEventListener("change",checkDriveFileType);}
-// --- pre-configured profiles: set content + sliders + quality -----
+// --- pre-configured profiles: set content + model + quality --------
 // (content change also fires the model auto-suggest, honouring the
 // backend gating above; manual tweaks afterwards stay manual.)
 function setSel(id,val){

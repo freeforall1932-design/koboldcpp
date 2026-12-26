@@ -504,12 +504,15 @@ class TestDrivePickingUX(SlotFixture):
         payload = json.loads(raw)
         self.assertIs(payload["learned_models_runnable"], False)
 
-    def test_page_has_tied_sliders_profiles_and_hint(self):
+    def test_page_has_profiles_followers_and_templates(self):
         status, _h, raw = http(self.base, "GET", "/")
         self.assertEqual(status, 200)
         html = raw.decode()
-        for marker in ("driveScaleRange", "driveInterpFactorRange",
-                       "driveStageOrder", "Step 1 — Frame interpolation",
+        # One discrete control per number (§23): no duplicate sliders.
+        self.assertNotIn('id="driveScaleRange"', html)
+        self.assertNotIn('id="driveInterpFactorRange"', html)
+        self.assertNotIn("tieRange", html)
+        for marker in ("driveStageOrder", "Step 1 — Frame interpolation",
                        "Step 2 — Upscaling",
                        '<optgroup label="Traditional">',
                        '<optgroup label="AI model">',
@@ -527,7 +530,9 @@ class TestDrivePickingUX(SlotFixture):
                        "Plan builder = video plans",
                        "driveModelHint", 'data-profile="anime"',
                        'data-profile="live-action"',
-                       "learned_models_runnable", "tieRange",
+                       "learned_models_runnable",
+                       "driveInterpFactorDesc", "Best for:",
+                       "gateContentOptions",
                        "PROFILES", "Offline own-file path"):
             self.assertIn(marker, html)
 

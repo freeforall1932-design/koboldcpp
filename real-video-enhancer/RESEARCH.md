@@ -1109,3 +1109,55 @@ The Picture template also gained the strip-height field for tall
 manhwa strips (server already accepted it; the UI never sent it).
 
 Tests: 235 green (+1: picture strip_height recorded on the job).
+
+## 23. VideoProc/Topaz UI study → one control per number, "Best for" guidance
+
+Owner question: why did interpolation have BOTH a slider and a
+2×/3×/4× select? Answer: they were tied two-way (follow-up 15's
+"multiple choice and/or slider"), which is two controls for one
+number — confusing. Studied the two polished apps before deciding:
+
+- **VideoProc Converter AI**: separate top-level tools — "Super
+  Resolution" and "Frame Interpolation" are different buttons
+  (validates our Video/Picture template split). Upscale = pick AI
+  model (Gen Detail/Real Smooth, chosen after an Anime-vs-Reality
+  type pick), then ONE discrete scale choice: 1× enhance-only,
+  2×/3×/4×, or a target-resolution preset. Their own guidance:
+  "2× delivers the best balance between quality and realism; 3×/4×
+  estimate more missing pixels → artifacts/over-sharpening risk."
+  Interpolation = ONE discrete FPS choice (2×/3×/4×/5× buttons)
+  plus toggles (Skip Scene Changes with sensitivity — our scene
+  detect is the same idea; Slow Motion is a separate playback
+  feature we do not offer). Export = codec/format/quality level,
+  no raw bitrate.
+- **Topaz Video**: right-hand module toggles — Enhancement
+  (model dropdown + output scale), Frame Interpolation (model
+  dropdown Apollo/Chronos/Aion + Fast variants, Slow-Mo multiplier
+  dropdown 2×/4×/8×/16×), Stabilization. A Presets dropdown up top
+  (e.g. "Proteus to 4K", "Proteus + Chronos Fast to 4K60") applies
+  a bundle you then tweak — our profiles. Their model docs carry a
+  "Best For" table per model (Apollo: slow-mo/general; Chronos:
+  linear/general conversion; Aion: high-res/large motion; Fast:
+  speed over precision) and the flow is preview-a-segment before
+  committing (we have estimate/ETA + model cards instead of a
+  rendered preview — honest difference).
+
+Adopted: (1) **one discrete select per parameter** — sliders and
+the tie logic removed (scale 1×–4×, interp factor 2×–4×). (2)
+**"Best for:" guidance** in every follower description, in their
+style: scale 2× = sweet spot / 3×–4× = softer+bigger; interp 2× =
+safest, 4× = sports-grade smoothness + artifact risk; interp
+mode none/ffmpeg/RVE by cadence/backend; quality tiers by
+archive/everyday/preview; stage order by model class (§22).
+(3) Profiles intro reframed ("Not sure which options fit your
+video? Start with a profile…"). (4) Leftover cross-template
+options gated: profiles are template-specific (anime/live-action
+vs manga/manhwa), and manga/manhwa content choices are disabled
+in the Video template (`gateContentOptions`).
+
+Not copied: proprietary models/credits/cloud (established §15–§18),
+slow-motion playback-rate change (different feature from fps
+multiplication), rendered previews (no GPU render in this slot).
+
+Tests: 235 green (page test now asserts the sliders are ABSENT and
+the Best-for followers/template gates are present).
