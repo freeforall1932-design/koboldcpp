@@ -1,0 +1,19 @@
+{
+  "name": "live-action-4k-tensorrt",
+  "description": "Live-action 4K clip on Kaggle GPU T4 x2: RIFE 4.18 interpolation, Nomos8k span 4x upscale, TensorRT backend, split across both GPUs.",
+  "backend": "tensorrt",
+  "video_encoder": "x264_nvenc",
+  "audio_encoder": "copy_audio",
+  "subtitle_encoder": "copy_subtitle",
+  "interpolate_model": "rife4.18.pkl",
+  "interpolate_factor": 2,
+  "upscale_model": "4xNomos8k_span_otf_medium.pth",
+  "scene_detect_method": "pyscenedetect",
+  "scene_detect_threshold": 3.0,
+  "output_container": "mkv",
+  "free_disk_gb": 57,
+  "is_4k": true,
+  "two_gpu": true,
+  "expected_parts": 2,
+  "nvenc_ok": true
+}

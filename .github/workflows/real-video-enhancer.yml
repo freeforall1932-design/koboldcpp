@@ -1,0 +1,80 @@
+# real-video-enhancer's own CI — fresh-environment pip install of the
+# package, the offline unit suite (plan linter, command builders, slot
+# API over local HTTP), the LIVE synthetic-clip encode proof
+# (testsrc -> 2x libx264 scale, NVENC probed with libx264 fallback),
+# entry-point smoke tests, and config/example parse.
+# Landed 2026-12-25 with the side template in real-video-enhancer/
+# (vendored from freeforall1932-design/dionysus
+# workbench/projects/real-video-enhancer/); shape follows
+# redraw-harness.yml. Matrix covers the declared requires-python
+# floor (3.11) upward.
+#
+# The apt ffmpeg step is deliberate: tests/test_live_encode.py SKIPS
+# when no ffmpeg binary exists, and a silently-skipped live proof is
+# worse than none. Installing ffmpeg makes the encode test run for
+# real on every matrix leg (NVENC encoder will be absent/probe-false
+# on hosted runners, which exercises the fallback path).
+
+name: real-video-enhancer
+
+on:
+  push:
+    paths:
+      - "real-video-enhancer/**"
+      - ".github/workflows/real-video-enhancer.yml"
+  pull_request:
+    paths:
+      - "real-video-enhancer/**"
+      - ".github/workflows/real-video-enhancer.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install ffmpeg (makes the live encode proof run, not skip)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          ffmpeg -version | head -1
+
+      - name: Install the package (pip, fresh environment)
+        working-directory: real-video-enhancer
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+
+      - name: Unit tests (incl. live synthetic encode; no GPU, no network)
+        working-directory: real-video-enhancer
+        run: python -m unittest discover -s tests -t .
+
+      - name: Console entry points respond
+        working-directory: real-video-enhancer
+        run: |
+          video-enhancer --help
+          video-enhancer lint plans/anime-2x-pytorch.json
+          video-enhancer-slot --help
+
+      - name: Example config parses and loads through the real loader
+        working-directory: real-video-enhancer
+        run: |
+          python -m json.tool config.example.json > /dev/null
+          python -c "from real_video_enhancer.config import load_plan_defaults, load_slot_defaults; load_plan_defaults('config.example.json'); load_slot_defaults('config.example.json'); print('config ok')"

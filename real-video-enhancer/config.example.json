@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "slot": {
+    "host": "127.0.0.1",
+    "port": 5011,
+    "token": "",
+    "note": "5011 is the next slot port after Translator (5002) and redraw (5010). Set a token before exposing this through a public tunnel; callers then send X-Video-Enhancer-Token. Drive-thru (upload->process->download) optional slot keys: jobs_dir, max_upload_mb, upscale_command ({input}/{output} template, operator-set only), backend_py, models_dir."
+  },
+  "plan": {
+    "name": "anime-2x-pytorch",
+    "description": "Anime clip: RIFE 4.25 interpolation at 2x, AnimeJaNai HD V3 2x upscale, software H.264 encode on a single T4.",
+    "backend": "pytorch",
+    "video_encoder": "libx264",
+    "audio_encoder": "copy_audio",
+    "subtitle_encoder": "copy_subtitle",
+    "interpolate_model": "rife4.25.pkl",
+    "interpolate_factor": 2,
+    "upscale_model": "2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth",
+    "scene_detect_method": "pyscenedetect",
+    "scene_detect_threshold": 3.5,
+    "output_container": "mkv",
+    "free_disk_gb": 48,
+    "two_gpu": false
+  }
+}

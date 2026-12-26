@@ -1,0 +1,6 @@
+# No runtime dependencies — the package is Python-stdlib only.
+# FFmpeg is an external binary, discovered at run time in this order:
+# --ffmpeg flag / $FFMPEG_BIN > PATH > the imageio-ffmpeg wheel's
+# bundled binary (tests/CI convenience only, not a runtime dependency).
+# The upstream REAL-Video-Enhancer backend and its model weights are
+# fetched on Colab/Kaggle at render time; nothing is vendored here.
