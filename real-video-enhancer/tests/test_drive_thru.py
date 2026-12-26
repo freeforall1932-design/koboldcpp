@@ -163,6 +163,19 @@ class TestDriveValidation(SlotFixture):
         self.assertEqual(status, 400)
         self.assertIn("unsupported", payload["error"])
 
+    def test_picture_strip_height_recorded(self):
+        # Picture-template field: strip_height reaches the job for
+        # image uploads (tall manhwa strip slicing).
+        status, payload = post_job(
+            self.base, {"scale": "2", "strip_height": "800",
+                        "format": "png"}, "page.png", b"x" * 64)
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload["kind"], "image")
+        status, _h, raw = http(self.base, "GET",
+                               f"/api/jobs?id={payload['id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["fields"]["strip_height"], 800)
+
     def test_interpolation_without_backend_refused(self):
         status, payload = post_job(
             self.base, {"interpolate_model": "rife4.25.pkl"},
@@ -508,6 +521,10 @@ class TestDrivePickingUX(SlotFixture):
                        "driveStageOrderDesc", "driveInterpModeDesc",
                        "auto-detected from this slot",
                        "free_disk_gb_auto",
+                       "driveStripHeight", "driveFileHint",
+                       "checkDriveFileType", "driveTemplate",
+                       "Picture template only processes pictures",
+                       "Plan builder = video plans",
                        "driveModelHint", 'data-profile="anime"',
                        'data-profile="live-action"',
                        "learned_models_runnable", "tieRange",

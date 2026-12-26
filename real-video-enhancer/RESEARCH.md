@@ -1095,3 +1095,17 @@ interpolation/encode rows; picture: still-image rows), toggled by
 CSS hiding only, so all JS wiring keeps working in both.
 
 Tests: 234 green (+1: no RESEARCH refs in any user-facing label).
+
+Addendum 3 (owner called the switcher cosmetic — fair): the
+template toggle only hid rows while the drive-thru still sniffed
+the file extension and the plan builder still asked for a Mode.
+Now the template IS the mode: Video/Picture buttons set a
+`driveTemplate` state that filters the file picker (`accept`),
+warns inline + refuses upload of the wrong file kind, and the
+plan builder's Mode select is gone (video plans fixed; picture
+work goes through the Picture drive-thru or the CLI `image`
+command — `/api/image` still exists, its button path retired).
+The Picture template also gained the strip-height field for tall
+manhwa strips (server already accepted it; the UI never sent it).
+
+Tests: 235 green (+1: picture strip_height recorded on the job).

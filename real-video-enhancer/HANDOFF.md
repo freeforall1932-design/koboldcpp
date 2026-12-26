@@ -464,3 +464,8 @@ KoboldCpp, provide direct downloads.
   the header with an explanation; Video/Picture template switcher
   (`tpl-video-only`/`tpl-image-only` CSS toggle, one slot/API).
 - Tests: 234 green (+1 no-doc-refs-in-labels).
+- Template-becomes-mode fix: `driveTemplate` state gates file type
+  (picker accept filter, inline warning, upload refusal); plan
+  builder Mode select removed (video-fixed; image plans via Picture
+  drive-thru / CLI / `/api/image`); drive strip-height field wired
+  for manhwa strips. Tests: 235 green.

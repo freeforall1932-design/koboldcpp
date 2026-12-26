@@ -142,10 +142,7 @@ process uploads on this slot's host (see PLAN.md §10).</div>
 </div></header>
 <main>
  <section class="card tpl-video-only">
-  <label>Mode</label><select id="mode" data-descout="modeDesc">
-    <option value="video" data-desc="video — interpolate + upscale + encode">video</option>
-    <option value="image" data-desc="image — manga page / manhwa strip upscale">image</option></select>
-  <div id="modeDesc" class="hint">video — interpolate + upscale + encode</div>
+  <div class="hint">Plan builder = video plans (the template IS the mode now — no mode picker). Pictures: use the Picture template drive-thru below, or the CLI <span style="font-family:monospace">image</span> command.</div>
   <label>Content type (chooses the model family: anime ≠ live-action ≠ manga/manhwa stills)</label>
   <select id="content_type"></select>
   <label>Output quality (auto CRF/CQ per encoder — there is no bitrate to set)</label>
@@ -198,6 +195,7 @@ process uploads on this slot's host (see PLAN.md §10).</div>
  </div>
  <label>File (video: mp4/mkv/mov/webm/avi/m4v · image: png/jpg/webp/bmp)</label>
  <input id="driveFile" type="file">
+ <div id="driveFileHint" style="font-size:12px;color:#f87171"></div>
  <div class="tpl-video-only">
  <h3 style="font-size:14px;margin:14px 0 4px;color:#a3e635">Step 1 — Frame interpolation (new frames in between)</h3>
  <div class="hint">Traditional = FFmpeg minterpolate: motion-compensated blending on CPU, no learned model (NOT RIFE). AI = RIFE/GMFSS learned-flow model via the RVE backend (picked in the plan-builder select above).</div>
@@ -256,6 +254,7 @@ process uploads on this slot's host (see PLAN.md §10).</div>
  <div class="tpl-image-only" style="display:none">
  <label>Image output format (image uploads)</label><select id="driveFormat">
    <option>png</option><option>webp</option><option>jpg</option></select>
+ <label>Strip height px (tall manhwa strips: slice into bands and stitch back; blank = whole image at once)</label><input id="driveStripHeight" type="number" min="0" placeholder="auto (no slicing)">
  </div>
  <div><button id="driveBtn">Upload &amp; process</button></div>
  <label>Progress</label>
@@ -318,20 +317,43 @@ function wireFollowers(){
 }
 // Two distinct templates on one slot: Video (plan builder +
 // interpolation/encoding drive rows) vs Picture (still-image
-// drive rows). Hidden rows stay in the DOM, so drive submits and
+// drive rows). The template IS the mode: it filters the file
+// picker, gates uploads by file type, and the plan builder is
+// video-only. Hidden rows stay in the DOM, so drive submits and
 // profile picks keep working in either template.
+let driveTemplate="video";
 function setTemplate(t){
   const video=t==="video";
+  driveTemplate=video?"video":"image";
   document.querySelectorAll(".tpl-video-only").forEach(el=>{el.style.display=video?"":"none";});
   document.querySelectorAll(".tpl-image-only").forEach(el=>{el.style.display=video?"none":"";});
   const vb=document.getElementById("tplVideoBtn"),
         ib=document.getElementById("tplImageBtn"),
-        hint=document.getElementById("tplHint");
+        hint=document.getElementById("tplHint"),
+        fi=document.getElementById("driveFile");
   if(vb)vb.className=video?"":"secondary";
   if(ib)ib.className=video?"secondary":"";
   if(hint)hint.textContent=video?
     "Video template: plan builder + drive-thru with interpolation, upscaling and encoding.":
     "Picture template: still-image upscaling (manga/manhwa) — upload a picture, get it back bigger/sharper.";
+  if(fi)fi.accept=video?".mp4,.mkv,.mov,.webm,.avi,.m4v,video/*":".png,.jpg,.jpeg,.webp,.bmp,image/*";
+  checkDriveFileType();
+}
+// Wrong-kind file for the active template → inline warning (and the
+// upload handler refuses). The server still infers kind from the
+// extension as a backstop; the template gate catches it earlier.
+function checkDriveFileType(){
+  const fI=document.getElementById("driveFile"), hint=document.getElementById("driveFileHint");
+  if(!fI||!hint)return;
+  const file=fI.files&&fI.files[0];
+  if(!file){hint.textContent="";return;}
+  const isImg=/\.(png|jpe?g|webp|bmp)$/i.test(file.name);
+  const isVid=/\.(mp4|mkv|mov|webm|avi|m4v)$/i.test(file.name);
+  if(driveTemplate==="image"&&isVid)
+    hint.textContent="Video file in the Picture template — switch to the Video template (top) for videos, or pick a picture file.";
+  else if(driveTemplate==="video"&&isImg)
+    hint.textContent="Picture file in the Video template — switch to the Picture template (top) for pictures.";
+  else hint.textContent="";
 }
 async function api(path, body){
   const h={"Content-Type":"application/json"};
@@ -343,7 +365,7 @@ async function api(path, body){
 }
 function plan(){
   const num=(id)=>{const v=parseFloat($(id).value);return isNaN(v)?null:v;};
-  return {mode:$("mode").value, content_type:$("content_type").value, quality:$("quality").value, backend:$("backend").value, video_encoder:$("video_encoder").value,
+  return {mode:"video", content_type:$("content_type").value, quality:$("quality").value, backend:$("backend").value, video_encoder:$("video_encoder").value,
     audio_encoder:$("audio_encoder").value, subtitle_encoder:$("subtitle_encoder").value,
     interpolate_model:$("interpolate_model").value,
     interpolate_factor:parseInt($("interpolate_factor").value||"2",10),
@@ -359,15 +381,10 @@ function show(title, j, ok){
 $("lintBtn").onclick=async()=>{const{r,j}=await api("/api/lint",{plan:plan()});
   show(r.ok?"lint: no errors":"lint findings", j, r.ok && j.errors===0);};
 $("buildBtn").onclick=async()=>{
-  if($("mode").value==="image"){show("image mode has no rve-backend command; use Build FFmpeg/Image (upscale button) or the CLI 'images' batch",{mode:"image"},false);return;}
   const{r,j}=await api("/api/build",
   {plan:plan(),input:$("input").value,output:$("output").value});
   show(j.command?"rve-backend.py command (run this in the notebook)":"build refused", j, !!j.command);};
 $("encodeBtn").onclick=async()=>{
-  if($("mode").value==="image"){
-    const{r,j}=await api("/api/image",{input:$("input").value,output:$("output").value,
-      scale:parseInt($("interpolate_factor").value||"2",10)});
-    show(j.command_lines?"image upscale commands (template; not executed here)":"image build failed", j, !!j.command_lines);return;}
   const{r,j}=await api("/api/encode",
   {plan:plan(),input:$("input").value,output:$("output").value});
   show(j.command?"ffmpeg command (template; not executed here)":"encode build failed", j, !!j.command);};
@@ -449,7 +466,7 @@ $("encodeBtn").onclick=async()=>{
 const $d=id=>document.getElementById(id);
 $d("driveBtn").onclick=async()=>{
   const file=$d("driveFile").files[0];
-  if(!file){$d("driveStatus").textContent="pick a video or image first";return;}
+  if(!file){$d("driveStatus").textContent="pick a "+(driveTemplate==="image"?"picture":"video")+" first";return;}
   const fd=new FormData();
   fd.append("file",file);
   fd.append("scale",$d("driveScale").value);
@@ -461,12 +478,19 @@ $d("driveBtn").onclick=async()=>{
   fd.append("quality",$d("driveQuality").value);
   fd.append("upscale_model",$d("driveUpscaleModel").value);
   const isImg=/\.(png|jpe?g|webp|bmp)$/i.test(file.name);
+  // The template is the mode: refuse the wrong kind of file here
+  // (the server also infers kind from the extension, as a backstop).
+  if(driveTemplate==="image"&&!isImg){$d("driveStatus").textContent="Picture template only processes pictures — pick a png/jpg/webp/bmp file (or switch to the Video template).";return;}
+  if(driveTemplate==="video"&&isImg){$d("driveStatus").textContent="Video template only processes videos — pick a video file (or switch to the Picture template for pictures).";return;}
   if(!isImg){
     const mode=$d("driveInterpMode").value;
     fd.append("interpolate_mode",mode);
     fd.append("interpolate_factor",$d("driveInterpFactor").value);
     fd.append("stage_order",$d("driveStageOrder").value);
     if(mode==="rve") fd.append("interpolate_model",$d("interpolate_model").value);
+  }else{
+    const sh=$d("driveStripHeight").value.trim();
+    if(sh)fd.append("strip_height",sh);
   }
   const h={}; const t=$d("token").value.trim();
   if(t) h["X-Video-Enhancer-Token"]=t;
@@ -590,7 +614,9 @@ wireFollowers();
 setTemplate("video");
 {const vb=document.getElementById("tplVideoBtn"), ib=document.getElementById("tplImageBtn");
  if(vb)vb.addEventListener("click",()=>setTemplate("video"));
- if(ib)ib.addEventListener("click",()=>setTemplate("image"));}
+ if(ib)ib.addEventListener("click",()=>setTemplate("image"));
+ const fI=document.getElementById("driveFile");
+ if(fI)fI.addEventListener("change",checkDriveFileType);}
 // --- pre-configured profiles: set content + sliders + quality -----
 // (content change also fires the model auto-suggest, honouring the
 // backend gating above; manual tweaks afterwards stay manual.)
