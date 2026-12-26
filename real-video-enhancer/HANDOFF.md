@@ -451,3 +451,6 @@ KoboldCpp, provide direct downloads.
   upscale first. Neither order benchmarked on real footage (V-19).
 - Tests: 233 green (223 + 10: stage-order labels, filter order both
   ways, drive validation, live both-steps round-trips both orders).
+- Follow-up: Traditional/AI `<optgroup>` tag headers inside the
+  option slots themselves (drive interp mode + scale static;
+  model selects via JS `fillAI`), values unchanged.

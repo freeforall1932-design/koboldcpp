@@ -1066,3 +1066,11 @@ Tests: 233 green (+10: `STAGE_ORDERS` labels, filter-chain order
 both ways + invalid order, drive validation/default/recording,
 live both-steps round-trips `640×360@24 → 1280×720@48` in *both*
 orders, page markers for the two steps + order select).
+
+Addendum (same day): the Traditional/AI split is also tagged
+*inside* the dropdowns via `<optgroup>` headers — "Traditional"
+over the FFmpeg/lanczos entries, a line break, then "AI model"
+over the learned entries (drive interpolation mode, drive scale,
+and the JS-filled model selects via a `fillAI` helper). Values
+unchanged; the labels were hint text before, now they are part of
+the option slot itself.

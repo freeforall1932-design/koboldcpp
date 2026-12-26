@@ -191,15 +191,21 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
  <div class="hint">Traditional = FFmpeg minterpolate: motion-compensated blending on CPU, no learned model (NOT RIFE). AI = RIFE/GMFSS learned-flow model via the RVE backend (picked in the plan-builder select above).</div>
  <label>Frame interpolation (video only)</label><select id="driveInterpMode">
    <option value="none">none — keep the input frame rate</option>
+   <optgroup label="Traditional">
    <option value="ffmpeg">ffmpeg minterpolate — CPU motion-compensated ×factor (works on any ffmpeg host; NOT RIFE)</option>
-   <option value="rve">RVE model (RIFE/GMFSS/GIMMVFI from the plan-builder select) — needs an RVE backend on this slot, see backend line</option></select>
+   </optgroup>
+   <optgroup label="AI model">
+   <option value="rve">RVE model (RIFE/GMFSS/GIMMVFI from the plan-builder select) — needs an RVE backend on this slot, see backend line</option>
+   </optgroup></select>
  <label>Interpolation factor (frame-rate multiplier: 2× turns 24fps into 48fps, 3× → 72, 4× → 96)</label><select id="driveInterpFactor">
    <option value="2" selected>2×</option><option value="3">3×</option><option value="4">4×</option></select>
  <input id="driveInterpFactorRange" type="range" min="2" max="4" step="1" value="2"> <span id="driveInterpFactorRangeVal" style="font-size:12px;color:#a1a1aa">2×</span>
  <h3 style="font-size:14px;margin:14px 0 4px;color:#a3e635">Step 2 — Upscaling (bigger / sharper pixels)</h3>
  <div class="hint">Traditional = lanczos resampling: bigger pixels, no new detail invented. AI = learned SR model below: plausible detail synthesized by a trained model (needs a configured backend).</div>
  <label>Scale (upscale magnification: 2× = double width/height; bigger = slower + larger file, not automatically better)</label><select id="driveScale">
-   <option value="1">1× — no upscale (same size)</option><option value="2" selected>2× — double width/height</option><option value="3">3× — triple width/height</option><option value="4">4× — quadruple width/height (slowest, biggest)</option></select>
+   <optgroup label="Traditional — lanczos resampling (bigger pixels, no new detail invented)">
+   <option value="1">1× — no upscale (same size)</option><option value="2" selected>2× — double width/height</option><option value="3">3× — triple width/height</option><option value="4">4× — quadruple width/height (slowest, biggest)</option>
+   </optgroup></select>
  <input id="driveScaleRange" type="range" min="1" max="4" step="1" value="2"> <span id="driveScaleRangeVal" style="font-size:12px;color:#a1a1aa">2×</span>
  <label>Content type (anime/live-action/manga/manhwa — auto-suggests the model family below)</label><select id="driveContent">
    <option value="auto">auto — general defaults</option>
@@ -252,6 +258,27 @@ function fill(id, values, current){
     if(val===current)o.selected=true;
     el.append(o);}
 }
+// Learned-model selects: "none" on top, then every model under an
+// "AI model" tag header so the Traditional/AI split (§22) is visible
+// inside the dropdown itself, not just in the hint text above it.
+function fillAI(id, noneLabel, models, current){
+  const el=$(id); el.innerHTML="";
+  const o0=document.createElement("option");
+  o0.value="none"; o0.textContent=noneLabel;
+  if(current==="none")o0.selected=true;
+  el.append(o0);
+  const g=document.createElement("optgroup");
+  g.label="AI model — learned weights (needs a configured backend)";
+  for(const v of (models||[])){
+    const isObj=v&&typeof v==="object";
+    const val=isObj?v.value:v;
+    const o=document.createElement("option");
+    o.value=(val==="null"||val===null)?"none":val;
+    o.textContent=isObj?v.label:String(val);
+    if(val===current)o.selected=true;
+    g.append(o);}
+  el.append(g);
+}
 async function api(path, body){
   const h={"Content-Type":"application/json"};
   const t=$("token").value.trim(); if(t) h["X-Video-Enhancer-Token"]=t;
@@ -295,7 +322,7 @@ $("encodeBtn").onclick=async()=>{
   if(!r.ok){show("could not load /api/presets",j,false);return;}
   fill("content_type",j.content_types_labeled||["auto"],"auto");
   fill("quality",j.quality_tiers_labeled||["balanced"],"balanced");
-  fill("driveUpscaleModel",[{value:"none",label:"none — no learned upscale model (lanczos/scale only depends on path)"},...(j.upscale_models_labeled||j.upscale_models)],"none");
+  fillAI("driveUpscaleModel","none — no learned upscale model (lanczos/scale only depends on path)",j.upscale_models_labeled||j.upscale_models,"none");
   // KoboldCpp-style honesty: learned picks are only offered when this
   // slot can actually load them (backend/operator configured at start);
   // otherwise grey them out instead of refusing at upload time.
@@ -312,8 +339,8 @@ $("encodeBtn").onclick=async()=>{
   fill("video_encoder",j.video_encoders_labeled||j.video_encoder_presets,"libx264");
   fill("audio_encoder",j.audio_encoders_labeled||j.audio_encoder_presets,"copy_audio");
   fill("subtitle_encoder",j.subtitle_encoders_labeled||j.subtitle_encoder_presets,"copy_subtitle");
-  fill("interpolate_model",[{value:"none",label:"none — no interpolation model"},...(j.interpolate_models_labeled||j.interpolate_models)],"rife4.25.pkl");
-  fill("upscale_model",[{value:"none",label:"none — no upscale model (no scale filter)"},...(j.upscale_models_labeled||j.upscale_models)],"2x_AnimeJaNai_V2_Compact_36k.pth");
+  fillAI("interpolate_model","none — no interpolation model",j.interpolate_models_labeled||j.interpolate_models,"rife4.25.pkl");
+  fillAI("upscale_model","none — no upscale model (no scale filter)",j.upscale_models_labeled||j.upscale_models,"2x_AnimeJaNai_V2_Compact_36k.pth");
   fill("scene_detect_method",j.scene_detect_methods_labeled||j.scene_detect_methods,"pyscenedetect");
   // Per-model detail cards (§21): what each model excels at, its
   // limits, and the direct download URL it loads from online.
