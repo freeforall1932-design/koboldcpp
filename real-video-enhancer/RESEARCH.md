@@ -816,3 +816,82 @@ T4 at runtime — precisely the step prebuilt plans skip. Honest
 status for (3): designed-to-work on T4-class hardware, live
 verification on a real Colab run still pending (CP-0/V-16), not yet
 proven.
+
+## 18. Alternatives to VideoProc/Topaz (repos, Hugging Face, websites) + the "bare-metal app in Colab" question (2026-12-25, owner request)
+
+Owner asked for other repos / Hugging Face / websites that can
+replace the two proprietary apps, and whether the apps themselves
+could be brought "bare metal" into Colab — running just the model,
+decrypting it, using the app inside Colab. Short answers: a real
+open ecosystem exists (§18.1–18.3); the bare-metal/decrypt route is
+**no** — legally barred and technically impossible in Colab on
+three independent grounds (§18.4).
+
+### 18.1 Whole-app alternatives (open-source, file-in → file-out)
+
+| Project | What it is | Licence / platform | Colab? |
+|---|---|---|---|
+| **Video2X** (k4yt3x/video2x) | Closest one-app analogue to VideoProc: GUI + CLI + Docker; upscaling **and** RIFE interpolation; engines Anime4K v4, Real-ESRGAN, Real-CUGAN, RIFE via ncnn/Vulkan; custom mpv GLSL shaders; ~600 MB of bundled open weights | AGPL-3.0 (network-served modifications carry source duties); Windows/Linux, AVX2 CPU + any Vulkan GPU (GTX 600-class+) | **Yes — official Colab notebook linked in its README** (free T4/L4/A100 sessions) |
+| **SVFI** (Squirrel Video Frame Interpolation) | Interpolation-first GUI (Windows): RIFE, GMFSS/UMSS, DRBA bg-only mode, EMA-VFI, IFRNet; anime duplicate-frame ("on-twos") removal, scene-transition handling; also waifu2x/Real-ESRGAN upscale options | GPL-3.0 app over MIT/Apache model code (Steam paid edition exists under its own EULA); Windows, NVIDIA recommended | No (Windows GUI) — its *models* are the open ones our RVE presets already use |
+| **OpenFlowFrames / FlowFrames** | RIFE interpolation GUI/CLI (Windows; Python or portable exe); bundled RIFE 4.9–4.26, ncnn-Vulkan on any GPU vendor | Free fork, no tiers; model code MIT (RIFE) | No (desktop) — same RIFE family as the runbook |
+| **This template** (RVE slot 5011) | Browser drive-thru: upload → RVE/FFmpeg processing on the host GPU → download; anime/live-action/manga presets, quality tiers, estimator/ETA | MIT-style template code; models fetched per-runbook | **Yes — built for it** |
+
+### 18.2 Engines / model zoos (the reusable parts, incl. Hugging Face)
+
+- **Hugging Face:** official open weights live there — ByteDance-Seed
+  **SeedVR2-3B/7B** (Apache-2.0, with hosted Spaces for zero-install
+  trials), FlashVSR (Apache-2.0), plus countless Real-ESRGAN/BasicVSR
+  mirrors. Reality check from independent 5090 measurements: diffusion
+  VSR is *slow* — SeedVR2-3B FP8 ≈0.11 fps @1080p (~31 GB), ~0.13 fps
+  @4K tiled (~9 GB); FlashVSR-Tiny ≈0.80 fps @2× (~31 GB) — the
+  A100 marketing figures do not transfer to consumer/cloud cards.
+  Spaces are good for *trying* a clip, poor for batch work (queues,
+  size/length caps).
+- **OpenModelDB** — community model zoo (SPAN/ESRGAN-lineage anime
+  and photo models, per-model license shown on every page — check it;
+  some are NC). This is where runbook-adjacent models (\*Nomos\*,
+  AnimeJaNai lineage) circulate as `.pth` files our probe (§17)
+  recognises.
+- **Upstream repos:** Real-ESRGAN (BSD-3), Real-CUGAN / waifu2x /
+  Anime4K (MIT), BasicVSR++/RealBasicVSR (Apache-2.0), AnimeSR
+  (Apache-2.0), RIFE (MIT) — the same inventory as §13/§15.2, now
+  with several one-app front doors (§18.1) in front of them.
+
+### 18.3 Websites / hosted APIs (no hardware, pay-per-use)
+
+Topaz's own cloud rendering (credits, §16.3); SeedVR2/Topaz endpoints
+on fal.ai and Replicate, WaveSpeed's SeedVR2 (benchmarked ≈$3/min
+class in 2026 round-ups). Legitimate way to buy Topaz-class output
+without a GPU — per-minute cost, upload privacy to consider. Free
+tiers of HF Spaces (§18.2) are the no-cost trial version of the same
+idea.
+
+### 18.4 "Bring the bare-metal app into Colab and decrypt the model" — no
+
+Three independent blockers, any one of which is sufficient:
+
+1. **Licence.** Both apps' weights are proprietary and licensed for
+   use *inside the vendor's app only* (§15.1, §17 addendum 1).
+   Extracting, decrypting, and running them in another program is
+   exactly what the licence forbids, and defeating their
+   container/activation protections is circumvention — this project
+   will not do it or describe how. The extracted-weight archives
+   floating around change nothing (§17 addendum 1).
+2. **Colab cannot host it.** Colab is Google-hosted Linux containers
+   on Google's kernels — no nested virtualization/KVM, no booting a
+   custom OS ("bare metal") image, ephemeral sessions. Topaz
+   officially supports neither Linux nor VMs (§16.3); VideoProc is a
+   Windows/macOS GUI stack (Qt, D3D/Vulkan Windows paths, online
+   activation + model manager) with no Linux build. Wine-style
+   emulation would be unsupported, fragile, and still licence-hostile.
+3. **The weights don't survive the trip anyway.** Topaz `.tz`
+   containers have no independent loader; VideoProc's prebuilt
+   TensorRT plans are GPU-locked to RTX cards (§17 addendum 2); the
+   portable ONNX/NCNN subsets still lack the app's pipeline and any
+   right to use them. Decryption (even if it were permissible) would
+   land on problems 1–2 unchanged.
+
+The legitimate version of the owner's idea already exists: **bridge
+the file, not the app** — Video2X's own Colab notebook, or this
+slot's drive-thru (§16.3), run the open equivalents on Colab's GPU
+today. OwnerClip bake-off vs the real apps remains V-19.
