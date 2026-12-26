@@ -210,7 +210,8 @@ What landed beyond the six documents:
   synthetic 640×360 → verified 1280×720 H.264/AAC encode.
 - `.github/workflows/real-video-enhancer.yml` (apt-installs ffmpeg so
   the live proof runs in CI instead of skipping) and a Colab launcher
-  cell in `colab.ipynb` (slot only — it never renders).
+  cell in `colab.ipynb` (slot cell updated in §19 — drive-thru does
+  process uploads; plan builder remains dry-run).
 
 **Owner-rule tension, resolved deliberately:** `PLAN.md` §3 excludes
 local-GPU encoding of real videos. The live proof encodes only the
@@ -480,3 +481,153 @@ KoboldCpp, provide direct downloads.
   builder/drive/CLI/UI; JPEG qscale, WebP -quality, PNG warns),
   format Best-for follower; gaps documented (batch drive, 1× AI
   restore, HQ-engine toggle, preview). Tests: 236 green.
+
+## 19. Consolidated handoff — read this first next session (2026-12-26)
+
+Written after a full code↔UI sanity audit. Supersedes scattered
+notes above where they conflict.
+
+### Resume in 2 minutes
+- Branch `arena/7cd7fa4d-koboldcpp`, PR #6 open (base `concedo`).
+  **236 tests green** (`python3 -m unittest discover -s tests -t .`
+  from `real-video-enhancer/`; live tests need ffmpeg:
+  `pip install --target /tmp/ffmpeg_pkg imageio-ffmpeg` then
+  `PYTHONPATH=/tmp/ffmpeg_pkg FFMPEG_BIN=/tmp/ffmpeg_pkg/imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v9.0.2`
+  — `/tmp` may be wiped between sessions, reinstall if missing).
+- Drift check before editing: `git status` clean + local HEAD ==
+  `origin/arena/7cd7fa4d-koboldcpp`. If the tree looks stale,
+  back up to `/tmp/rve-backup-*`, fetch, `reset --hard origin/...`.
+- Preview the page: start the slot bound to 0.0.0.0 (default is
+  127.0.0.1): `PYTHONPATH=. python3 -m real_video_enhancer.server
+  --host 0.0.0.0 --port 5011` from `real-video-enhancer/`.
+
+### Architecture map (file → role)
+- `runbook.py` — verified enums + all user-facing labels
+  (`describe_*`, `model_detail`, `NUMBERING_GUIDE`, recommendations).
+  Single source of truth for picker values.
+- `encode.py` — RVE argv builder + FFmpeg template builder
+  (minterpolate/scale ordering via `stage_order`, quality tiers =
+  constant-quality CRF/CQ only, never bitrate targets).
+- `image_upscale.py` — still-image builder (lanczos or operator
+  `{model}` command, strip slicing, format args incl. quality %).
+- `drive.py` — upload→process→download jobs; validation refuses
+  cross-backend mixing (ffmpeg-interp + learned upscale_model).
+- `estimate.py` — T4-class crash/ETA heuristic (learned runtime
+  deliberately not estimated; live ETA instead).
+- `model_probe.py` — header-only BYO-model compatibility probe
+  (never unpickles/executes/stores uploads).
+- `server.py` — slot 5011: plan builder + Video/Picture templates,
+  `/api/presets|lint|build|encode|image|model-probe`, drive APIs.
+- `cli.py` — `video-enhancer` plans/encode/image/images/models/
+  model-probe. `lint.py`/`config.py` strict plan checking.
+- Colab: root `colab.ipynb` cell 9 (slot 5011); its PKG_FILES lists
+  exactly the 12 package modules — keep in sync when adding files.
+
+### UI ↔ logic contract (audit-verified 2026-12-26)
+- **Templates**: `driveTemplate` state (`setTemplate`) IS the mode.
+  Video-only rows carry `.tpl-video-only` (plan card, result card,
+  stage order, Step 1 interpolation, quality, encoder-preset hint,
+  anime/live-action profile buttons); picture-only rows carry
+  `.tpl-image-only` (format, image quality, strip height,
+  manga/manhwa profiles). Toggle is CSS-only — hidden fields still
+  readable by submit JS. File picker `accept` + wrong-kind gate
+  (`checkDriveFileType`, upload refusal) enforce the split;
+  server-side kind still inferred from extension as backstop.
+  `gateContentOptions()` disables manga/manhwa content in Video
+  (drive + plan builder); server also warns on manga/manhwa video
+  jobs (drive.py) — defence in depth, keep both.
+- **Plan builder is video-only** (Mode select removed; plan()
+  hardcodes mode:"video"). Picture plans: Picture drive-thru, CLI
+  `image`/`images`, or `/api/image` (endpoint kept, button retired).
+- **One control per number**: selects only; the tied sliders and
+  `tieRange` were DELETED in §23 — do not re-add. `fill()`/`fillAI()`
+  show short option text (= value) with full label as hover title.
+- **Description followers**: `select[data-descout]` + option
+  `data-desc` → follower div updated on change (profiles dispatch
+  change via setSel/setVal, so followers stay in sync). Model
+  detail cards under model selects follow the choice too
+  (content/pros/cons/download_url, `runbook.model_detail`).
+- **Drive submit fields** (all validated in drive.py): file, scale,
+  video/audio/subtitle_encoder, format, content_type, quality,
+  upscale_model, interpolate_mode/factor/model, stage_order,
+  strip_height + image_quality (image branch only, kind-guarded).
+  Unknown/extra fields are ignored server-side.
+- **Contracts runtime-checked**: every `j.*` key the presets JS
+  reads exists in `/api/presets`; drive/info keys match its JS;
+  single `id="token"` (header, optional `--token` gate → 401);
+  free disk auto-measured (`free_disk_gb_auto` presets,
+  `free_disk_gb` info) and prefilled once in the plan builder.
+- **Harmless residue (leave)**: presets `modes` key now unused by
+  UI (API compat); `interpolate_fps` drive field is API-only
+  (UI sends factor); `/api/image` kept for API/CLI users.
+
+### Sanity audit results (this pass)
+- PASS: presets/info key contracts, follower targets (8/8),
+  no stale mode/slider/tieRange references, image_quality
+  kind-guard, UI quality-tier claims vs `QUALITY_PROFILES` values,
+  Colab PKG_FILES (12/12) + entry points, token single-id.
+- FIXED: `colab.ipynb` cells 8/9 claimed the slot "never renders"
+  (stale since drive-thru) → rewritten to describe both templates
+  accurately. One stale HANDOFF parenthetical corrected.
+- No code-logic bugs found; the wiring matched the UI claims.
+
+### Research index (detail in RESEARCH.md; sources were live pages)
+- §1/§2 runbook model tables (TNTwise REAL-Video-Enhancer-Colab +
+  `MODEL_RELEASES_URL` releases) — verified filenames only.
+- §3 encoder presets; §4 backends: PyTorch (portable, ~10GB
+  scratch) vs TensorRT (per-GPU/resolution compile, ~16GB, faster
+  for batches) — template passes `--backend` through only.
+- §13 content model picks + quality tiers + estimator + why FSR
+  can't do offline video (gpuopen FSR3 manual: needs engine
+  MVs/depth/jitter).
+- §14 DLSS≠ ours parity; Lossless Scaling closed/realtime-only,
+  no integration (V-17 closed).
+- §15/§15.1/§16 VideoProc (Gen Detail V3 etc.) + Topaz
+  (Proteus/Iris/Gaia…, Apollo/Chronos/Aion FI) are proprietary,
+  GUI-bound; a visible "Anime" preset ≠ open weights. Open route:
+  Real-ESRGAN (BSD-3), Real-CUGAN/waifu2x/Anime4K (MIT), SPAN
+  (CC BY 4.0), AnimeSR (Apache-2.0), RIFE (MIT), GMFSS.
+  Sources: videoproc.com, docs.topazlabs.com, AppleInsider.
+- §17 BYO probe matrix + extracted-weights verdicts: HF
+  `Builderstar/videoproc-ai-model-zoo` = the apps' own stack
+  unpacked (ONNX licence-blocked; ~1,508 TensorRT engines
+  GPU-locked SM 8.6/8.9/12.0 + TRT-version stamps → no on T4,
+  Turing SM 7.5 per NVIDIA datasheet; TensorRT docs on engine
+  compat). Never download/run/wire those.
+- §18 alternatives: Video2X (k4yt3x/video2x, AGPL-3.0, official
+  Colab notebook — closest whole-app analogue), SVFI/OpenFlowFrames
+  (Windows GUIs over RIFE), SeedVR2/FlashVSR (Apache-2.0, measured
+  slow/heavy on 5090s — ai-upscaler benchmarks), hosted APIs;
+  bare-metal/decrypt-into-Colab = no (licence + platform + locks).
+- §19/§20 picking UX (KoboldCpp-style), §21 model detail cards,
+  §22 stage order (interp-first: Apatero + Medium Bonthous guides;
+  upscale-first: skillsdirectory SeedVR2→RIFE pipeline — order is
+  model-class-dependent, NOT universal law), §23 VideoProc/Topaz
+  video UI (videoproc.com guides; topazlabs.com/learn FI guide +
+  docs.topazlabs.com presets), §24 VideoProc image settings
+  (Type Anime/Reality, Anime-only denoise None/Low/High, 1×
+  Enhance, Image Quality slider, batch, preview — mysolutions.tech
+  + toolify.ai + digital-photography-school reviews).
+
+### Standing rules (do not regress)
+- NO internal doc refs ("RESEARCH §N") in any user-facing string —
+  test-pinned (`test_no_internal_doc_refs_in_user_facing_labels`).
+- Pinned label substrings in tests (3×, faster, smoother, anime,
+  NOT RIFE) — renaming labels breaks tests; update tests with care.
+- Sequential single edits per file (parallel edit_file calls on one
+  file clobber). PR comments via `gh pr comment --body-file`
+  (backticks get mangled in --body).
+- Never fake: compatibility verdicts, stage-order control over the
+  RVE backend (warn instead), quality claims, download URLs
+  (runbook-verified filenames only).
+- Numbers discipline: CRF lower=better; NVENC p1..p7 speed ladder;
+  model-name leading numbers = scale, trailing = variant/version;
+  quality tiers never become bitrate targets.
+
+### Open items
+BACKLOG: V-15 external backends (incl. Anime4K shader drive mode),
+V-16 estimator accuracy + CP-0 Colab verification, V-18 diffusion
+eval (SeedVR2/FlashVSR on T4), V-19 owner-clip bake-off
+(VideoProc vs Topaz vs open, both orders §22). CP-0..CP-4 remain
+human/todo (no T4/Colab run yet). §24 gaps: drive batch upload,
+denoise dial, 1× AI restore model, HQ-engine equivalent, preview.

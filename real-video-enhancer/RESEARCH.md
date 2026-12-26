@@ -1199,3 +1199,6 @@ Mapping to our Picture template:
 | Preview compare | none (no render in slot) | gap (known, §23) |
 
 Tests: 236 green (+1: quality % mapping JPEG/WebP/PNG-warn/range).
+
+Consolidated index (architecture map, UI↔logic contract, audit
+results, resume instructions): `HANDOFF.md` §19.
