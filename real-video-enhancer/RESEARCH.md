@@ -894,4 +894,25 @@ Three independent blockers, any one of which is sufficient:
 The legitimate version of the owner's idea already exists: **bridge
 the file, not the app** — Video2X's own Colab notebook, or this
 slot's drive-thru (§16.3), run the open equivalents on Colab's GPU
-today. OwnerClip bake-off vs the real apps remains V-19.
+today. Owner-clip bake-off vs the real apps remains V-19.
+
+## 19. Picking a model here vs KoboldCpp's picker (2026-12-25, owner question)
+
+Owner asked whether picking a model here works as easily as in the
+original KoboldCpp template. Picking itself: yes — same
+one-dropdown pattern, arguably one step further (content type
+auto-suggests the model). The honest differences are in what the
+dropdown lists and what happens right after the pick:
+
+| | KoboldCpp (original) | This slot (5011) |
+|---|---|---|
+| Picker contents | GGUF **files found** in the models folder | Runbook-**verified model names** (enums, with human labels) — the list is curated, not a disk scan |
+| Defaults / autopick | Remembers last loaded model | Plan builder preselects RIFE 4.25 + AnimeJaNai V2; drive-thru content type auto-suggests the family (only sets a learned model when this slot can actually run one) |
+| After the pick | Loads that file | Runs **if** this slot was started with an RVE backend / operator upscaler configured; otherwise the job is refused plainly (400) — never a silent lanczos fallback dressed up as the picked model |
+| No-pick paths | — | FFmpeg scale, minterpolate, and quality-tier encodes (incl. AV1) run with no learned model selected at all |
+| Your own file | Point the models folder at it | Compatibility check first (§17), then run via backend-by-name or operator command — check-only by design |
+
+So in the intended deployment — Colab slot started with the backend
+configured through slot defaults — the experience is pick-and-run
+like KoboldCpp. In a bare template start, learned picks refuse
+cleanly until configured: the picker never lies about what ran.
