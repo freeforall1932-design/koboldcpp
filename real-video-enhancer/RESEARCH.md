@@ -954,3 +954,39 @@ refuses learned picks on an unconfigured slot as the backstop):
 
 Tests: 213 green (210 + 3 picking-UX tests: gating flag both ways,
 page controls/profiles/sliders present).
+
+## 21. Per-model labels, pros/cons, and direct download links (2026-12-25, owner request)
+
+Owner asked that each model be labelled with what it excels at —
+their example: "Anime4K is for anime only" — with pros/cons, and,
+since picks load models online like KoboldCpp, a **direct download**
+for each model. Implemented as detail cards over the verified enums
+(existing one-line `describe_*` labels unchanged):
+
+- `runbook.model_detail(name)` returns `{value, kind, label,
+  content, pros, cons, download_url}` for every upscale and
+  interpolation model: what it's for (anime-only vs live-action vs
+  general), honest strengths, honest limits (per-frame flicker,
+  VRAM/time cost, invention risk on Nomos-strong, etc.), and
+  `MODEL_RELEASES_URL/<filename>` — the exact URL the backend
+  fetches at job start, so the owner can download the identical
+  file directly (e.g. into a Colab Drive BYO folder for the §17/§20
+  offline path).
+- Surfaced three ways: `/api/presets`
+  (`upscale_models_described`, `interpolate_models_described`),
+  CLI `video-enhancer models [upscale|interpolate|all]`, and live
+  detail panels under the page's model dropdowns (drive-thru +
+  plan builder) that update on selection and render the direct
+  download as a link.
+
+Note on the example: Anime4K itself is *not* a picker entry — it is
+a realtime playback shader family (anime-only by design, §18),
+not a loadable backend weight; in this slot the anime-only picks
+are the SPAN/AnimeJaNai upscale models and GMFSS/RIFE-4.22
+interpolators, now labelled as such. Adding shader playback as a
+drive mode would be a new operator-command shape (V-15 territory),
+not a label fix.
+
+Tests: 223 green (+10: detail completeness/download URLs for every
+enum model, anime/live-action labelling, CLI `models`, presets +
+page panels).

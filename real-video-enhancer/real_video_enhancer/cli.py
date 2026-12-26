@@ -14,6 +14,10 @@ Subcommands (all dry-run unless ``--execute`` is given):
 * ``probe`` — report the discovered ffmpeg, which template encoders it
   has, the runbook's 3-second NVENC preflight result, and the preset
   that result recommends.
+* ``model-probe FILE`` — check-only compatibility verdict for a
+  bring-your-own model file (headers only; never executed).
+* ``models [upscale|interpolate|all]`` — per-model detail cards: what
+  each verified model is for, pros/cons, and its direct download URL.
 * ``smoke -o DIR`` — end-to-end live proof on a synthetic clip:
   testsrc+sine → scaled re-encode (NVENC probed, falling back to
   libx264 exactly like the runbook) → ffprobe-style verification.
@@ -301,6 +305,16 @@ def _cmd_model_probe(args) -> int:
     print(json.dumps(report, indent=2))
     # 0 = a verdict was reached (compatible or locked); the verdict
     # itself is in the JSON. 2 stays reserved for usage errors.
+    return 0
+
+
+def _cmd_models(args) -> int:
+    names = []
+    if args.kind in ("upscale", "all"):
+        names += list(runbook.UPSCALE_MODELS)
+    if args.kind in ("interpolate", "all"):
+        names += list(runbook.INTERPOLATE_MODELS)
+    print(json.dumps([runbook.model_detail(n) for n in names], indent=2))
     return 0
 
 
@@ -791,6 +805,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="sibling ncnn pair file (.bin for a .param, "
                         "or .param for a .bin)")
     p.set_defaults(func=_cmd_model_probe)
+
+    p = sub.add_parser("models", help="list verified models with what "
+                                      "each excels at, pros/cons, and "
+                                      "direct download URLs")
+    p.add_argument("kind", nargs="?", default="all",
+                   choices=("upscale", "interpolate", "all"),
+                   help="which model family to list (default: all)")
+    p.set_defaults(func=_cmd_models)
 
     p = sub.add_parser("smoke", help="live synthetic encode proof "
                                      "(testsrc clip, scaled re-encode)")

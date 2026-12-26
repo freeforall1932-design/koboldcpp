@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from real_video_enhancer import cli  # noqa: E402
+from real_video_enhancer import cli, runbook  # noqa: E402
 
 PROJECT = Path(__file__).resolve().parents[1]
 ANIME_PLAN = PROJECT / "plans" / "anime-2x-pytorch.json"
@@ -195,6 +195,34 @@ class TestSplitConcatCommands(unittest.TestCase):
         rc, _, err = run_cli(["concat", "--part", "a.mkv", "-o", "m.mkv"])
         self.assertEqual(rc, 2)
         self.assertIn("exactly 2", err)
+
+
+class TestModelsCommand(unittest.TestCase):
+    """`models` lists per-model detail cards + direct download URLs."""
+
+    def test_models_all_lists_every_verified_model(self):
+        rc, out, _err = run_cli(["models"])
+        self.assertEqual(rc, 0)
+        entries = json.loads(out)
+        values = {e["value"] for e in entries}
+        self.assertTrue(set(runbook.UPSCALE_MODELS) <= values)
+        self.assertTrue(set(runbook.INTERPOLATE_MODELS) <= values)
+        for entry in entries:
+            self.assertTrue(entry["download_url"].endswith(entry["value"]))
+            self.assertTrue(entry["pros"])
+            self.assertTrue(entry["cons"])
+
+    def test_models_upscale_filter(self):
+        rc, out, _err = run_cli(["models", "upscale"])
+        self.assertEqual(rc, 0)
+        entries = json.loads(out)
+        self.assertEqual({e["kind"] for e in entries}, {"upscale"})
+
+    def test_models_subcommand_help_exits_zero(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                cli.main(["models", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
 
 
 if __name__ == "__main__":

@@ -65,6 +65,7 @@ __all__ = [
     "describe_quality",
     "recommended_models",
     "labeled_values",
+    "model_detail",
 ]
 
 # --- section 2.1: exact preset enums -------------------------------------
@@ -377,6 +378,134 @@ def describe_interpolate_mode(mode) -> str:
 def labeled_values(values, describe) -> list[dict]:
     """``[{value, label}]`` pairs for API/UI selects; values stay exact."""
     return [{"value": v, "label": describe(v)} for v in values]
+
+
+# ---------------------------------------------------------------------------
+# Per-model detail cards (2026-12-25, owner request): what each verified
+# model is FOR plus honest pros/cons, and its direct download URL (the
+# slot loads weights online by name at job start; the URL lets the owner
+# fetch the same file directly, e.g. into a Colab Drive BYO folder).
+# Content classes follow RESEARCH §1/§2; no rankings are invented beyond
+# the runbook's own notes. Per-frame flicker on video is a class limit of
+# every still-image SR model here (§13.2), stated where it applies.
+# ---------------------------------------------------------------------------
+
+_UPSCALE_MODEL_DETAILS = {
+    "2x_ModernSpanimationV2.pth": (
+        "Anime/cartoons — stills and per-frame video",
+        "Dedicated anime training: keeps flat colours and clean cel lines; compact and fast for a 2x model",
+        "Still-image model run per frame: can flicker on video motion; 2x only; mild on heavily compressed sources"),
+    "2x_ModernSpanimationV3.pth": (
+        "Anime/cartoons — stills and per-frame video",
+        "Newer generation with better detail retention than V2",
+        "Experimental, PyTorch-only per runbook; per-frame flicker limits remain"),
+    "2x_AnimeJaNai_V2_Compact_36k.pth": (
+        "Anime — manga pages and quick batches",
+        "Very compact/fast with strong line fidelity; safe default for B&W manga pages",
+        "Softer than the HD variants on fine detail; per-frame"),
+    "2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth": (
+        "Anime/manga — HD line reconstruction",
+        "Sharpest line rebuilding in the runbook set for HD anime and manga",
+        "Largest/slowest of the compact anime picks; can halo on noisy or aliased sources; per-frame"),
+    "up2x-latest-conservative.pth": (
+        "General/animation — cautious restoration",
+        "Invents the least new detail: safest when fidelity matters more than drama",
+        "Slow per runbook; gentle cleanup only, weak on heavy damage; per-frame"),
+    "up3x-latest-conservative.pth": (
+        "General/animation — cautious restoration at native 3x",
+        "Invents the least new detail at 3x magnification",
+        "Slow per runbook; gentle cleanup only; per-frame"),
+    "up4x-latest-conservative.pth": (
+        "General/animation — cautious restoration at native 4x",
+        "Invents the least new detail at 4x magnification",
+        "Slow per runbook and 4x costs far more compute than 2x; gentle cleanup only; per-frame"),
+    "4xNomos8k_span_otf_weak.pth": (
+        "Live-action/photos — gentle cleanup of clean input",
+        "Least invented texture; good for already-decent HQ footage",
+        "Won't fix rough sources; not anime-tuned (flat colours can suffer); per-frame"),
+    "4xNomos8k_span_otf_medium.pth": (
+        "Live-action/photos — balanced restoration",
+        "Balanced cleanup for mid-quality live-action and JPEG-damaged input",
+        "Not anime-tuned; can soften fine grain; per-frame flicker possible"),
+    "4xNomos8k_span_otf_strong.pth": (
+        "Live-action/photos — aggressive restoration of rough input",
+        "Strongest cleanup in the set for low-quality live-action sources",
+        "Highest invention risk (plastic/waxy textures possible); avoid anime line art; per-frame"),
+    "2x_BHI_SpanPlusDynamic_Light.pth": (
+        "Live-action/general — lightweight HQ-input variant",
+        "Light and fast dynamic SPAN variant for clean input",
+        "Experimental; generalist, not anime-specialised; per-frame"),
+}
+
+_INTERPOLATE_MODEL_DETAILS = {
+    "rife4.25.pkl": (
+        "General motion (live-action + animation) — default",
+        "Balanced quality/speed compromise; the runbook baseline",
+        "Can flicker or blur on extreme fast motion (RIFE-class limit)"),
+    "rife4.6.pkl": (
+        "General motion — speed pick",
+        "Fastest of the RIFE picks listed here",
+        "Older generation: weaker motion edges than 4.25"),
+    "rife4.7.pkl": (
+        "General motion — smoothness pick",
+        "Smoother transitions than 4.25",
+        "Heavier compute; can look jelly-like on chaotic motion"),
+    "rife4.18.pkl": (
+        "Live-action / realistic motion",
+        "Tuned for natural camera motion",
+        "Not anime-tuned; cel lines can wobble"),
+    "GIMMVFI_RAFT.pth": (
+        "Live-action — large motion",
+        "RAFT optical flow handles big displacements; alternative to RIFE 4.18",
+        "Heavier compute; flat anime areas less favoured"),
+    "rife4.22.pkl": (
+        "Animation / anime motion",
+        "Tuned for cel motion and held-frame timing",
+        "General footage less optimised than 4.18/4.25"),
+    "GMFSS.pkl": (
+        "Animation / anime motion",
+        "Flow-scale interpolation, strong on anime movement",
+        "Slower and more VRAM-hungry than the RIFE picks"),
+    "GMFSS_PRO.pkl": (
+        "Animation / anime motion — Pro variant",
+        "Best animation interpolation in the runbook set (fewest artifacts in RESEARCH §13 research)",
+        "Slowest/heaviest here; 4K VRAM-hungry — budget time and memory"),
+}
+
+
+def model_detail(name) -> dict:
+    """Detail card for one verified model filename.
+
+    Returns ``{value, kind, label, content, pros, cons, download_url}``:
+    what the model is for, its honest strengths/limits, and the direct
+    release URL the backend fetches it from (``MODEL_RELEASES_URL`` +
+    filename) so the owner can download the same file directly.
+    Unknown names return empty fields with ``download_url=None`` — the
+    picker only ever offers verified enums, so this is defensive.
+    """
+    base = model_filename(name)
+    if base in UPSCALE_MODELS:
+        content, pros, cons = _UPSCALE_MODEL_DETAILS.get(base, ("", "", ""))
+        return {
+            "value": str(name), "kind": "upscale",
+            "label": describe_upscale_model(name),
+            "content": content, "pros": pros, "cons": cons,
+            "download_url": f"{MODEL_RELEASES_URL}/{base}",
+        }
+    if base in INTERPOLATE_MODELS:
+        content, pros, cons = _INTERPOLATE_MODEL_DETAILS.get(
+            base, ("", "", ""))
+        return {
+            "value": str(name), "kind": "interpolate",
+            "label": describe_interpolate_model(name),
+            "content": content, "pros": pros, "cons": cons,
+            "download_url": f"{MODEL_RELEASES_URL}/{base}",
+        }
+    return {
+        "value": str(name), "kind": "unknown",
+        "label": str(name), "content": "", "pros": "", "cons": "",
+        "download_url": None,
+    }
 
 
 # ---------------------------------------------------------------------------

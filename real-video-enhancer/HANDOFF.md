@@ -410,5 +410,28 @@ multiple-choice + sliders.
 - BYO panel gained the offline-path note (checked file lives on
   host/Drive, backend/operator command runs it; probe uploads
   still discarded, §17).
-- Tests: 213 green (210 + 3 in `tests/test_drive_thru.py`
-  `TestDrivePickingUX*`: gating flag both ways, page markers).
+- Tests: 213 green at that point (210 + 3 in
+  `tests/test_drive_thru.py` `TestDrivePickingUX*`: gating flag
+  both ways, page markers); 223 after §17.
+
+## 17. Per-model detail cards + direct downloads (2026-12-25, owner request)
+
+Owner: label what each model excels at (their example: "Anime4K is
+for anime only") with pros/cons; since picks load online like
+KoboldCpp, provide direct downloads.
+
+- `runbook.model_detail(name)` → `{value, kind, label, content,
+  pros, cons, download_url}` for all 11 upscale + 8 interpolation
+  verified models (`MODEL_RELEASES_URL/<filename>`); existing
+  `describe_*` one-liners unchanged.
+- `/api/presets` gains `upscale_models_described` /
+  `interpolate_models_described`; page detail panels under the
+  drive + plan-builder model selects update on change (For/Pros/
+  Cons + direct-download link).
+- CLI `video-enhancer models [upscale|interpolate|all]` prints the
+  cards as JSON.
+- Anime4K note: playback shader, not a picker/backend weight here
+  (anime-only picks = SPAN/AnimeJaNai + GMFSS/RIFE-4.22, labelled
+  as such); shader drive mode would be V-15 territory.
+- Tests: 223 green (213 + 10: detail completeness for every enum,
+  download URLs, CLI, presets/page panels).

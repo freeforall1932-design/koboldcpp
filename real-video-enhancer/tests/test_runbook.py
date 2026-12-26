@@ -388,5 +388,50 @@ class TestContentQualityLint(unittest.TestCase):
         self.assertIn("content-mode-mismatch", codes(found))
 
 
+class TestModelDetails(unittest.TestCase):
+    """Per-model detail cards (§21): content/pros/cons + download URL
+    for every verified enum model; Anime4K-style labelling."""
+
+    def test_every_upscale_model_has_detail_and_download(self):
+        for name in runbook.UPSCALE_MODELS:
+            with self.subTest(model=name):
+                detail = runbook.model_detail(name)
+                self.assertEqual(detail["kind"], "upscale")
+                self.assertTrue(detail["content"])
+                self.assertTrue(detail["pros"])
+                self.assertTrue(detail["cons"])
+                self.assertEqual(
+                    detail["download_url"],
+                    f"{runbook.MODEL_RELEASES_URL}/{name}")
+
+    def test_every_interpolate_model_has_detail_and_download(self):
+        for name in runbook.INTERPOLATE_MODELS:
+            with self.subTest(model=name):
+                detail = runbook.model_detail(name)
+                self.assertEqual(detail["kind"], "interpolate")
+                self.assertTrue(detail["content"])
+                self.assertTrue(detail["pros"])
+                self.assertTrue(detail["cons"])
+                self.assertEqual(
+                    detail["download_url"],
+                    f"{runbook.MODEL_RELEASES_URL}/{name}")
+
+    def test_anime_models_are_labelled_anime(self):
+        for name in ("2x_ModernSpanimationV2.pth",
+                     "2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth",
+                     "rife4.22.pkl", "GMFSS_PRO.pkl"):
+            self.assertIn("anime", runbook.model_detail(name)["content"].lower())
+
+    def test_live_action_models_are_labelled_live_action(self):
+        for name in ("4xNomos8k_span_otf_medium.pth", "rife4.18.pkl"):
+            self.assertIn("live-action",
+                          runbook.model_detail(name)["content"].lower())
+
+    def test_unknown_model_has_no_download(self):
+        detail = runbook.model_detail("nope.pth")
+        self.assertEqual(detail["kind"], "unknown")
+        self.assertIsNone(detail["download_url"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -457,6 +457,30 @@ class TestDrivePickingUX(SlotFixture):
                        "PROFILES", "Offline own-file path"):
             self.assertIn(marker, html)
 
+    def test_presets_include_model_detail_cards_with_downloads(self):
+        status, _h, raw = http(self.base, "GET", "/api/presets")
+        self.assertEqual(status, 200)
+        payload = json.loads(raw)
+        for key in ("upscale_models_described",
+                    "interpolate_models_described"):
+            entries = payload[key]
+            self.assertTrue(entries)
+            for entry in entries:
+                self.assertTrue(entry["content"])
+                self.assertTrue(entry["pros"])
+                self.assertTrue(entry["cons"])
+                self.assertTrue(
+                    entry["download_url"].endswith(entry["value"]))
+
+    def test_page_has_model_detail_panels(self):
+        status, _h, raw = http(self.base, "GET", "/")
+        self.assertEqual(status, 200)
+        html = raw.decode()
+        for marker in ("driveModelDesc", "upscaleModelDesc",
+                       "interpModelDesc", "__wireDesc",
+                       "Direct download (online load source)"):
+            self.assertIn(marker, html)
+
 
 class TestDrivePickingUXConfigured(SlotFixture):
     slot_kwargs = {"upscale_command": "upscaler -i {input} -o {output}"}

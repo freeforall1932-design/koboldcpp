@@ -149,8 +149,10 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
   <label>Audio encoder preset</label><select id="audio_encoder"></select>
   <label>Subtitle encoder preset</label><select id="subtitle_encoder"></select>
   <label>Interpolate model (RVE path; numbers are model versions, not the factor)</label><select id="interpolate_model"></select>
+  <div id="interpModelDesc" class="hint">Pick a model to see what it excels at, its limits, and its direct download link.</div>
   <label>Interpolate factor (frame-rate multiplier: 2 → 24fps becomes 48fps, 3 → 72, 4 → 96)</label><input id="interpolate_factor" type="number" value="2" min="1">
   <label>Upscale model (leading 2x/3x/4x = magnification/size, not a quality score)</label><select id="upscale_model"></select>
+  <div id="upscaleModelDesc" class="hint">Pick a model to see what it excels at, its limits, and its direct download link.</div>
   <label>Scene detect method</label><select id="scene_detect_method"></select>
   <label>Scene detect threshold (lower = more sensitive cut detection; default 3.5)</label><input id="scene_detect_threshold" type="number" step="0.1" value="3.5">
   <label>Output container</label><select id="output_container">
@@ -194,6 +196,7 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
  <label>Learned upscale model (specific model for this content; needs a configured backend/upscaler on this slot — see backend line)</label>
  <select id="driveUpscaleModel"></select>
  <div id="driveModelHint" style="font-size:12px;color:#a1a1aa">KoboldCpp-style pick-and-load: when a backend is configured on this slot, picking a model loads it by name at job start (the backend fetches the weights then — no upload needed). Without a backend, learned picks are greyed out below; the FFmpeg paths still run.</div>
+ <div id="driveModelDesc" style="font-size:12px;color:#a1a1aa;margin-top:4px">Pick a model to see what it excels at, its limits, and its direct download link.</div>
  <label>Model source (default: open-source runbook models above)</label><select id="driveModelSource">
    <option value="open_source" selected>Open-source / runbook model (default) — licence-clean weights this workflow can run</option>
    <option value="custom_file">My own model file — check compatibility first (upload a file below)</option></select>
@@ -305,6 +308,39 @@ $("encodeBtn").onclick=async()=>{
   fill("interpolate_model",[{value:"none",label:"none — no interpolation model"},...(j.interpolate_models_labeled||j.interpolate_models)],"rife4.25.pkl");
   fill("upscale_model",[{value:"none",label:"none — no upscale model (no scale filter)"},...(j.upscale_models_labeled||j.upscale_models)],"2x_AnimeJaNai_V2_Compact_36k.pth");
   fill("scene_detect_method",j.scene_detect_methods_labeled||j.scene_detect_methods,"pyscenedetect");
+  // Per-model detail cards (§21): what each model excels at, its
+  // limits, and the direct download URL it loads from online.
+  const __upDetail={}, __inDetail={};
+  (j.upscale_models_described||[]).forEach(d=>__upDetail[d.value]=d);
+  (j.interpolate_models_described||[]).forEach(d=>__inDetail[d.value]=d);
+  function __showDetail(elId,detail){
+    const el=$(elId); if(!el) return;
+    el.textContent="";
+    if(!detail){
+      el.textContent="Pick a model to see what it excels at, its limits, and its direct download link.";
+      return;
+    }
+    ["For: "+detail.content,"Pros: "+detail.pros,"Cons: "+detail.cons]
+      .forEach((t,i)=>{
+        if(i) el.append(document.createElement("br"));
+        el.append(document.createTextNode(t));
+      });
+    if(detail.download_url){
+      el.append(document.createElement("br"));
+      const a=document.createElement("a");
+      a.href=detail.download_url; a.target="_blank"; a.rel="noopener";
+      a.textContent="Direct download (online load source): "+detail.value;
+      el.append(a);
+    }
+  }
+  function __wireDesc(selId,elId,map){
+    const s=$(selId); if(!s) return;
+    const upd=()=>__showDetail(elId,map[s.value]);
+    s.addEventListener("change",upd); upd();
+  }
+  __wireDesc("upscale_model","upscaleModelDesc",__upDetail);
+  __wireDesc("driveUpscaleModel","driveModelDesc",__upDetail);
+  __wireDesc("interpolate_model","interpModelDesc",__inDetail);
   const guide=$("numberingGuide");
   if(guide&&j.numbering_guide){
     guide.innerHTML="";
@@ -534,6 +570,12 @@ def _presets_payload() -> dict:
             runbook.INTERPOLATE_MODELS, runbook.describe_interpolate_model),
         "upscale_models_labeled": runbook.labeled_values(
             runbook.UPSCALE_MODELS, runbook.describe_upscale_model),
+        # Per-model detail cards: what each model is for, pros/cons,
+        # and the direct download URL (online load-by-name path).
+        "upscale_models_described": [
+            runbook.model_detail(m) for m in runbook.UPSCALE_MODELS],
+        "interpolate_models_described": [
+            runbook.model_detail(m) for m in runbook.INTERPOLATE_MODELS],
         "interpolate_modes_labeled": runbook.labeled_values(
             runbook.INTERPOLATE_MODES, runbook.describe_interpolate_mode),
         "content_types_labeled": runbook.labeled_values(
