@@ -607,3 +607,88 @@ Upscaling / video super-resolution:
 Honest line: on a decent local GPU those apps are easier and faster;
 ours is the free, no-install, anime-aware, scriptable route — not a
 quality-superiority claim. Any measured comparison is V-16/V-18 work.
+
+## 16. VideoProc vs Topaz vs open-source models (2026-12-25, owner owns both apps, no GPU)
+
+Owner follow-up: owns VideoProc and Topaz but has no hardware to run
+them, likes VideoProc's interpolation + upscaling, wants something
+professional like Topaz, and offers to bridge files to Colab if using
+outside-source (proprietary) weights is no-bueno. It is — §15.1 —
+and §16.3 shows the bridge that *does* work. Sources below are vendor
+docs plus independent tests/comparisons; none is a bake-off on the
+owner's clips (V-19).
+
+### 16.1 Upscaling
+
+| | VideoProc Converter AI | Topaz Video (ex-Video AI) | Open-source models |
+|---|---|---|---|
+| Models | Gen Detail V3, Real Smooth V3, Anime, Zyxt (proprietary) | 20+ proprietary: Proteus, Iris, Rhea/XL, Artemis, Gaia, Theia, Nyx; Starlight diffusion line | Real-ESRGAN / AnimeJaNai / ModernSpanimation (per-frame GAN); BasicVSR++ / RealBasicVSR / AnimeSR (video-native); SeedVR2 / FlashVSR (diffusion, §15.2) |
+| Scale / ceiling | 2×/3×/4× to 4K | encoder-dependent, listed to 16K | 2×–4× native model scale |
+| Temporal behaviour | motion/scene-aware per vendor; tests show clean skies, preserved film grain/texture | multi-frame; most natural preservation in tests, but can flatten texture (plastic gradients, procedural waves in one head-to-head) | per-frame models flicker (inherent); video-native/diffusion models are temporally stable |
+| Anime fit | dedicated **Anime** model | no dedicated anime model — **Gaia CG** (animation/CGI) is the recommendation | anime-specialised open models (AnimeJaNai, AnimeSR, Real-CUGAN…) |
+| Hardware floor | GTX 960-class GPU or newer (Vulkan/CUDA); 3.0–5.5 GB VRAM in tests | 6 GB VRAM min (8 GB for Aion/Hyperion/Rhea), RTX 30-series+ recommended; Starlight 10–16 GB | compact SPAN/ncnn models run on modest GPUs incl. T4-class; diffusion needs datacenter-class speed (§15.2) |
+| Runs in Colab (Linux)? | **No** — Windows/macOS GUI app, no Linux build/SDK | **No** — Linux unsupported, VMs unsupported (official requirements) | **Yes** — that is this template's RVE path |
+
+Speed spotlights (different testers/hardware — indicative, not a lab
+ranking): same 211-frame clip, VideoProc Gen Detail 84 s @2.51 fps /
+5.3 GB VRAM vs Topaz Proteus 258 s @0.82 fps / 6.7 GB; Topaz Proteus
+0.26–1.12 fps vs Gaia ~16.8 fps on one tester's hardware; Starlight
+models 0.04–0.41 fps on an RTX 4080; a 2026 panel put a 10-minute
+1080p→4K job on an RTX 5080 at ~45 min (VideoProc), ~70 min (Topaz),
+~60 min (tuned open stack)
+([Unifab comparison](https://unifab.ai/resource/videoproc-vs-topaz);
+[WinXDVD/VideoProc test](https://www.winxdvd.com/resource/videoproc-converter-ai-review.htm);
+[ProVideo Coalition Topaz review](https://www.provideocoalition.com/topaz-video-in-depth-review/);
+[Topaz system requirements](https://docs.topazlabs.com/video-ai/quick-start-guide/system-requirements)).
+
+### 16.2 Frame interpolation
+
+| | VideoProc FI | Topaz Apollo / Chronos / Aion | Open RIFE / GMFSS / FILM |
+|---|---|---|---|
+| Multipliers | ×2–×5 (marketing to 480 fps), scene-change skip, slow-mo modes | Apollo: exact 2×/4×/8× (builds 8 intermediates/pass); Chronos: general ratios, ~≤4× slow-mo guideline; Aion: large-motion/high-res | arbitrary factors; ×2 steps recommended for anime cadence (§13.1) |
+| Hard fast motion | no independent bake-off found — owner's hands-on favourite, unmeasured here (V-19) | Apollo repeatedly rated least blurry/flickery; multi-frame temporal deblur is its edge | RIFE 4.26 ≈ Chronos in community tests; residual flicker on extreme motion; GMFSS Fortuna strongest on anime, slowest |
+| Scene changes | skip option offered | Apollo/Chronos can blend cuts | RIFE duplicate-on-cut is clean but freezes ~120–160 ms per cut |
+| Speed | GPU-accelerated (vendor figures) | slowest of the field in tests | fastest — one user timed RIFE (TensorRT) 14 s vs Apollo 70 s / Chronos 136 s on the same clip |
+
+Community head-to-heads consistently put open RIFE/GMFSS in the same
+class as VideoProc-style motion-estimation interpolation, with
+Topaz Apollo keeping an edge on extreme-motion clarity
+([Apollo vs RIFE thread](https://community.topazlabs.com/t/a-little-apollo-8-versus-rife-4-13/60172);
+[SVP+RIFE thread](https://community.topazlabs.com/t/svp-rife-frame-interpolation-updated-to-support-tensor-cores-for-50-series/87375)).
+The anime warning from §13.1 applies to all three: on-twos material
+interpolated in one big jump smears held frames — step ×2, use
+scene/dedup handling.
+
+### 16.3 The hardware / Colab reality
+
+- **Locally, without a GPU, both apps are impractical.** VideoProc
+  needs a GTX 960-class-or-newer GPU (Vulkan/OpenCL); Topaz needs a
+  dedicated GPU with 6 GB VRAM minimum and warns that on integrated
+  graphics "very few processes will run at a usable speed." CPU-only
+  AI upscale/interpolate turns into hours-to-days per clip.
+- **Bridging the proprietary apps into Colab is impossible**, not
+  merely inadvisable: Topaz officially does not support Linux or
+  virtual machines; VideoProc is a Windows/macOS GUI app with no
+  Linux build or embeddable SDK; and lifting their weights has no
+  license (§15.1). The owner's "no bueno" instinct is confirmed.
+- **The bridge that works is the file bridge:** upload the video to
+  the Colab slot's drive-thru, process it there with open models on
+  Colab's GPU, download the result. The apps stay for the day a real
+  GPU exists; Colab supplies the hardware today.
+- For completeness, the paid no-hardware route to Topaz-class output
+  is vendor cloud rendering (credits) or hosted APIs — real, but
+  per-minute cost; the open Colab route is free within Colab quotas.
+
+### 16.4 Recommendation — closest runnable equivalent per goal
+
+| Owner goal | Runnable on Colab today (existing presets) | Commercial analogue | Honest remaining gap |
+|---|---|---|---|
+| VideoProc-like anime polish + smoothing | GMFSS_PRO / RIFE 4.22 ×2 steps → AnimeJaNai HD V3 / ModernSpanimation, quality tier high | VideoProc Anime + FI | per-frame flicker; no temporal SR pass yet (AnimeSR = V-15) |
+| Topaz-like live-action restoration | RIFE 4.18 ×2 → Nomos/BHI (wired); BasicVSR++/RealBasicVSR via operator backend (V-15) | Topaz Proteus/Iris | temporal polish + ease gap until V-15/V-18 mature |
+| Interpolation smoothness | RIFE 4.25 / GMFSS (TensorRT/ncnn where backend allows) | Apollo (clarity edge), VideoProc FI | extreme-motion flicker/blur edge stays Topaz's |
+
+So: "at least like VideoProc" is reachable on Colab with today's
+drive-thru presets for anime + typical ×2 interpolation;
+"professional like Topaz" is reachable only partially (temporal and
+diffusion SR are V-15/V-18) or via paid cloud — never by bridging
+the installed proprietary apps.
