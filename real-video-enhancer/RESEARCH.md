@@ -772,3 +772,34 @@ So: the claimed files are substantially the weights the apps
 already give the owner — unpacked. The majority is hardware-locked
 anyway; the portable remainder fails on license/provenance, which
 is why the open-model route (§16.4) remains the workflow's answer.
+
+**Addendum 2 — why no T4 engines, and why engines are hardware-locked
+(2026-12-25).** The Tesla T4 in Colab is a 2018 datacenter inference
+card (Turing, **compute capability 7.5**, 16 GB GDDR6, no FP8). A
+serialized TensorRT engine is not the model — it is a *compiled*
+artifact: at build time TensorRT fuses layers and selects machine-code
+kernels (SASS/cubin) for one GPU architecture, precision, and input
+shape profile, and records the build machine's compute capability
+(major.minor) and TensorRT version in the plan header. On load,
+TensorRT checks that tag against the present GPU and **refuses to
+deserialize on mismatch** — wrong-architecture machine code cannot
+run, so the loader will not try (NVIDIA TensorRT engine-compatibility
+docs). Engines are likewise locked to the TensorRT version that built
+them. The portable form is the ONNX graph+weights (the "recipe");
+the engine is the binary compiled from it for one specific machine.
+Apps ship prebuilt per-GPU engines because that is the fastest path
+on the detected GPU, at the cost of portability — hence ~1,508 files
+(models × resolutions × precisions × GPU series) in the harvested
+archive, all from consumer RTX-class machines (SM 8.6 / 8.9 / 12.0),
+which is also why no T4 (SM 7.5) build exists there: nobody harvested
+from a datacenter card, and VideoProc's consumer support matrix does
+not target one. The contrast that matters for this template: RVE's
+TensorRT backend **builds its engine at runtime on the GPU Colab
+actually provides** (T4 included), and the PyTorch/ONNX/ncnn open
+models likewise kernel-select/JIT for the detected GPU — TensorRT
+the toolchain works on a T4; someone else's prebuilt consumer plans
+do not transfer. (Rebuilding an engine from ONNX on a T4 is
+mechanically possible with TensorRT's builder — and remains
+licence-blocked for extracted vendor weights per the addendum above;
+hardware-compatibility engine modes exist but are opt-in build-time
+settings the vendor's prebuilt plans do not use.)
