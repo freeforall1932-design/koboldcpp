@@ -182,8 +182,22 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
   <button class="secondary" data-profile="manhwa" type="button">Manhwa strips</button>
   <button class="secondary" data-profile="balanced" type="button">Balanced default</button>
  </div>
+ <label>Stage order (which step runs first when both steps are on)</label><select id="driveStageOrder">
+   <option value="interpolate_first" selected>Step 1 interpolate → Step 2 upscale (default: cheaper, motion from original pixels)</option>
+   <option value="upscale_first">Step 1 upscale → Step 2 interpolate (sharper frames feed motion estimation; costlier; FFmpeg template path)</option></select>
  <label>File (video: mp4/mkv/mov/webm/avi/m4v · image: png/jpg/webp/bmp)</label>
  <input id="driveFile" type="file">
+ <h3 style="font-size:14px;margin:14px 0 4px;color:#a3e635">Step 1 — Frame interpolation (new frames in between)</h3>
+ <div class="hint">Traditional = FFmpeg minterpolate: motion-compensated blending on CPU, no learned model (NOT RIFE). AI = RIFE/GMFSS learned-flow model via the RVE backend (picked in the plan-builder select above).</div>
+ <label>Frame interpolation (video only)</label><select id="driveInterpMode">
+   <option value="none">none — keep the input frame rate</option>
+   <option value="ffmpeg">ffmpeg minterpolate — CPU motion-compensated ×factor (works on any ffmpeg host; NOT RIFE)</option>
+   <option value="rve">RVE model (RIFE/GMFSS/GIMMVFI from the plan-builder select) — needs an RVE backend on this slot, see backend line</option></select>
+ <label>Interpolation factor (frame-rate multiplier: 2× turns 24fps into 48fps, 3× → 72, 4× → 96)</label><select id="driveInterpFactor">
+   <option value="2" selected>2×</option><option value="3">3×</option><option value="4">4×</option></select>
+ <input id="driveInterpFactorRange" type="range" min="2" max="4" step="1" value="2"> <span id="driveInterpFactorRangeVal" style="font-size:12px;color:#a1a1aa">2×</span>
+ <h3 style="font-size:14px;margin:14px 0 4px;color:#a3e635">Step 2 — Upscaling (bigger / sharper pixels)</h3>
+ <div class="hint">Traditional = lanczos resampling: bigger pixels, no new detail invented. AI = learned SR model below: plausible detail synthesized by a trained model (needs a configured backend).</div>
  <label>Scale (upscale magnification: 2× = double width/height; bigger = slower + larger file, not automatically better)</label><select id="driveScale">
    <option value="1">1× — no upscale (same size)</option><option value="2" selected>2× — double width/height</option><option value="3">3× — triple width/height</option><option value="4">4× — quadruple width/height (slowest, biggest)</option></select>
  <input id="driveScaleRange" type="range" min="1" max="4" step="1" value="2"> <span id="driveScaleRangeVal" style="font-size:12px;color:#a1a1aa">2×</span>
@@ -213,13 +227,6 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
    <option value="compact">compact — higher CRF/CQ + faster preset (smaller, faster)</option></select>
  <label>Video/audio/subtitle presets (same labelled selects as the plan builder above)</label>
  <div class="hint">Your picks above are reused for drive-thru video jobs.</div>
- <label>Frame interpolation (video only)</label><select id="driveInterpMode">
-   <option value="none">none — keep the input frame rate</option>
-   <option value="ffmpeg">ffmpeg minterpolate — CPU motion-compensated ×factor (works on any ffmpeg host; NOT RIFE)</option>
-   <option value="rve">RVE model (RIFE/GMFSS/GIMMVFI from the plan-builder select) — needs an RVE backend on this slot, see backend line</option></select>
- <label>Interpolation factor (frame-rate multiplier: 2× turns 24fps into 48fps, 3× → 72, 4× → 96)</label><select id="driveInterpFactor">
-   <option value="2" selected>2×</option><option value="3">3×</option><option value="4">4×</option></select>
- <input id="driveInterpFactorRange" type="range" min="2" max="4" step="1" value="2"> <span id="driveInterpFactorRangeVal" style="font-size:12px;color:#a1a1aa">2×</span>
  <label>Image output format (image uploads)</label><select id="driveFormat">
    <option>png</option><option>webp</option><option>jpg</option></select>
  <div><button id="driveBtn">Upload &amp; process</button></div>
@@ -373,6 +380,7 @@ $d("driveBtn").onclick=async()=>{
     const mode=$d("driveInterpMode").value;
     fd.append("interpolate_mode",mode);
     fd.append("interpolate_factor",$d("driveInterpFactor").value);
+    fd.append("stage_order",$d("driveStageOrder").value);
     if(mode==="rve") fd.append("interpolate_model",$d("interpolate_model").value);
   }
   const h={}; const t=$d("token").value.trim();
@@ -578,6 +586,8 @@ def _presets_payload() -> dict:
             runbook.model_detail(m) for m in runbook.INTERPOLATE_MODELS],
         "interpolate_modes_labeled": runbook.labeled_values(
             runbook.INTERPOLATE_MODES, runbook.describe_interpolate_mode),
+        "stage_orders_labeled": runbook.labeled_values(
+            runbook.STAGE_ORDERS, runbook.describe_stage_order),
         "content_types_labeled": runbook.labeled_values(
             runbook.CONTENT_TYPES, runbook.describe_content_type),
         "model_recommendations": {

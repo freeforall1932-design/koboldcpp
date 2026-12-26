@@ -435,3 +435,19 @@ KoboldCpp, provide direct downloads.
   as such); shader drive mode would be V-15 territory.
 - Tests: 223 green (213 + 10: detail completeness for every enum,
   download URLs, CLI, presets/page panels).
+
+## 18. Separate interp/upscale slots + stage order (RESEARCH §22)
+
+- Models were never merged (one RVE job always carried both); the
+  form section now presents **Step 1 interpolation** and **Step 2
+  upscaling** separately, each labelled traditional-vs-AI, plus a
+  **stage-order** select (`interpolate_first` default /
+  `upscale_first`).
+- FFmpeg template honours the order in its filter chain; the RVE
+  backend keeps its internal order and the job warns when
+  `upscale_first` is requested on that path (recorded, not faked).
+- Guidance: per-frame AI upscale → interpolate first (cheaper,
+  motion from original pixels); temporal/video restorers →
+  upscale first. Neither order benchmarked on real footage (V-19).
+- Tests: 233 green (223 + 10: stage-order labels, filter order both
+  ways, drive validation, live both-steps round-trips both orders).

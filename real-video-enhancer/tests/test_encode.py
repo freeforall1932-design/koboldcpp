@@ -398,5 +398,44 @@ class TestQualityTiers(unittest.TestCase):
                             for w in build.warnings))
 
 
+class TestStageOrder(unittest.TestCase):
+    """Two-slot pipeline ordering (§22): minterpolate vs scale in the
+    FFmpeg filter chain, either way round."""
+
+    def _vf(self, build):
+        return build.argv[build.argv.index("-vf") + 1]
+
+    def test_default_interpolate_first(self):
+        build = enc.build_ffmpeg_encode_command(
+            "in.mp4", "out.mkv", scale_factor=2,
+            interpolate_factor=2, input_fps=24)
+        vf = self._vf(build)
+        self.assertLess(vf.index("minterpolate"), vf.index("scale="))
+
+    def test_explicit_interpolate_first(self):
+        build = enc.build_ffmpeg_encode_command(
+            "in.mp4", "out.mkv", scale_factor=2,
+            interpolate_factor=2, input_fps=24,
+            stage_order="interpolate_first")
+        vf = self._vf(build)
+        self.assertLess(vf.index("minterpolate"), vf.index("scale="))
+
+    def test_upscale_first(self):
+        build = enc.build_ffmpeg_encode_command(
+            "in.mp4", "out.mkv", scale_factor=2,
+            interpolate_factor=2, input_fps=24,
+            stage_order="upscale_first")
+        vf = self._vf(build)
+        self.assertLess(vf.index("scale="), vf.index("minterpolate"))
+        self.assertTrue(any("upscale_first" in w for w in build.warnings))
+
+    def test_invalid_stage_order(self):
+        with self.assertRaises(ValueError):
+            enc.build_ffmpeg_encode_command(
+                "in.mp4", "out.mkv", scale_factor=2,
+                interpolate_factor=2, input_fps=24,
+                stage_order="sideways")
+
+
 if __name__ == "__main__":
     unittest.main()

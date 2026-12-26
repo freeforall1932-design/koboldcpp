@@ -990,3 +990,79 @@ not a label fix.
 Tests: 223 green (+10: detail completeness/download URLs for every
 enum model, anime/live-action labelling, CLI `models`, presets +
 page panels).
+
+## 22. Separate interpolation/upscale slots + which runs first
+
+Question: were interpolation and upscaling merged? Can both be
+picked in one job (interpolate, then upscale)? Which is best first?
+And what is the traditional-vs-AI distinction for each step?
+
+**Answer to "merged?": never merged into one model.** The two steps
+were always separate fields — an RVE job already carried both
+(`interpolate_model`/`interpolate_factor` + `upscale_model` in one
+plan), and the drive-thru RVE path passed both together. The merge
+was presentation-only: one form section held every control, and on
+the plain-FFmpeg template path the two could not be combined with a
+learned model at all (FFmpeg `minterpolate` + a named
+`upscale_model` in one job was refused — two different algorithms,
+two different backends; that refusal stands). What ships now:
+
+- **Two distinct UI steps** — "Step 1 — Frame interpolation" and
+  "Step 2 — Upscaling" — each with its own traditional-vs-AI hint,
+  plus an explicit **stage-order select** above the file picker.
+- **Both steps in one job, either backend.** The FFmpeg template
+  path now accepts `stage_order` and orders its filter chain either
+  way (`minterpolate` before `scale`, or scale before
+  `minterpolate`). The RVE backend path already carried both
+  models; it now *warns* that its internal pipeline order is its
+  own — the choice is recorded, never silently claimed to control
+  the backend.
+- **`runbook.STAGE_ORDERS`** = `interpolate_first` (default) /
+  `upscale_first`, with `describe_stage_order()` labels and
+  `stage_orders`/`stage_orders_labeled` in `drive.info()` /
+  `/api/presets`. Invalid values are a clean 400.
+
+### Traditional vs AI, per step
+
+| | Interpolation (new frames) | Upscaling (bigger/sharper) |
+|---|---|---|
+| **Traditional** | FFmpeg `minterpolate`: block-matching motion estimation + compensated blending on CPU. No weights, works anywhere FFmpeg runs. Weak: smear/ghosting on scene cuts, fast or complex motion. NOT RIFE. | Lanczos/bicubic resampling: stretches existing pixels smoothly. Zero new detail invented, fast, honest. Soft on tired sources. |
+| **AI (learned)** | RIFE/GMFSS/GIMMVFI: a trained optical-flow network synthesizes the in-between frame edge-aware. Much better on anime/complex motion; needs the RVE backend + weights + a GPU-class host. | Learned super-resolution (SPAN/AnimeJaNai/Nomos/Real-ESRGAN class): a trained model synthesizes *plausible* detail. Sharper, can hallucinate texture; per-frame stills models can flicker on video; needs backend + weights + VRAM. |
+
+Rule of thumb: traditional = the algorithm only rearranges/blends
+what is already there (deterministic, free, weak). AI = a trained
+model *invents* the in-between frames / fine detail (stronger,
+costs time/VRAM, can invent wrongly).
+
+### Which first? It depends on the model class (not a universal law)
+
+Sources disagree, and both schools are right for their model class:
+
+- **Interpolate first** (Apatero RIFE guide; the "Upscale,
+  Interpolate, or Leave It Alone?" decision guide): interpolation
+  runs on smaller frames so it is much cheaper; motion is estimated
+  from the *original* pixels, not from detail an upscaler invented;
+  some interpolation artifacts are softened by the later upscale.
+  Trade-off: the upscaler also enlarges those artifacts. This suits
+  **per-frame** AI upscalers (SPAN/AnimeJaNai class) — our verified
+  set — and is the template's long-standing behaviour, so it stays
+  the **default**.
+- **Upscale first** (the "Video Upscale (Grade A)" pipeline skill:
+  SeedVR2 temporal restore → RIFE → encode): **temporal/video**
+  restorers (SeedVR2/BasicVSR++ class, §13/§15) should clean the
+  *real* frames first; interpolating first doubles their workload
+  (every invented frame gets restored too) and locks interpolation
+  smear in as if it were detail. Costlier: interpolation then runs
+  at output size.
+
+Working rule shipped with the labels: per-frame AI upscale →
+interpolate first is cheaper and safer; temporal/video upscale
+models → upscale first; either way, run both orders on the hardest
+shot before committing to a long render. No order has been
+benchmarked on real footage here (that is an owner-clip bake-off,
+V-19); the synthetic live proofs only verify the plumbing.
+
+Tests: 233 green (+10: `STAGE_ORDERS` labels, filter-chain order
+both ways + invalid order, drive validation/default/recording,
+live both-steps round-trips `640×360@24 → 1280×720@48` in *both*
+orders, page markers for the two steps + order select).

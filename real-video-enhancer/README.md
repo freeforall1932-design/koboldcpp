@@ -4,7 +4,7 @@
 side template: plan linter + RVE/FFmpeg command builders +
 `video-enhancer` CLI + plan-builder slot on port **5011**, **plus image
 upscaling for manga/manhwa** (still-image mode, tall-strip slicing,
-batch + `.cbz`). 223 tests green including live synthetic encode proofs
+batch + `.cbz`). 233 tests green including live synthetic encode proofs
 (video testsrc → 2× with NVENC-probe fallback; image strip
 320×2400 → verified 640×4800). **No GPU render has ever run**: no
 Colab/Kaggle session, no model downloaded, no upstream
@@ -67,7 +67,7 @@ video-enhancer verify -i in.mp4 -o out.mkv --scale 2 --fps-factor 2   # assert t
 video-enhancer image -i page.png -o page_2x.png --scale 2x            # manga page upscale (lanczos template)
 video-enhancer images ./chapter_pages -o ./upscaled --strip-height 2048 --archive chapter.cbz --execute
 video-enhancer-slot                         # plan-builder UI/API on http://127.0.0.1:5011
-python3 -m unittest discover -s tests -t .  # 223 tests (live encode skips only if no ffmpeg)
+python3 -m unittest discover -s tests -t .  # 233 tests (live encode skips only if no ffmpeg)
 ```
 
 **Drive-thru (the frontend half):** start `video-enhancer-slot`, open
@@ -80,7 +80,9 @@ runs where the slot runs: FFmpeg template by default; frame
 interpolation via FFmpeg `minterpolate` on any ffmpeg host
 (`interpolate_mode=ffmpeg`, ×2–4 the probed fps — CPU, NOT RIFE), or
 RIFE-style models only if the operator started the slot with
-`--backend-py` (see `GET /api/drive/info`); image upscaling via the
+`--backend-py` (see `GET /api/drive/info`); when a job does **both**
+steps, `stage_order` picks which runs first (Step 1 interpolate →
+Step 2 upscale by default — see RESEARCH §22); image upscaling via the
 operator's `--upscale-command` if set, else lanczos. Pick the
 **content type** (anime / live-action / manga / manhwa) to get the
 matching specific models suggested, a **quality tier**

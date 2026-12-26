@@ -49,6 +49,7 @@ __all__ = [
     "model_kind",
     "model_filename",
     "INTERPOLATE_MODES",
+    "STAGE_ORDERS",
     "CONTENT_TYPES",
     "MODEL_RECOMMENDATIONS",
     "QUALITY_TIERS",
@@ -61,6 +62,7 @@ __all__ = [
     "describe_interpolate_model",
     "describe_upscale_model",
     "describe_interpolate_mode",
+    "describe_stage_order",
     "describe_content_type",
     "describe_quality",
     "recommended_models",
@@ -234,6 +236,16 @@ def model_filename(name: str) -> str:
 #: named RIFE/GMFSS/GIMMVFI model through the operator's RVE backend.
 INTERPOLATE_MODES = ("none", "ffmpeg", "rve")
 
+#: Which pipeline step runs first when a job does BOTH frame
+#: interpolation and upscaling (slot/drive-thru field, video only).
+#: ``interpolate_first`` is the default and the current template
+#: behaviour: minterpolate runs at source size ahead of the scale
+#: filter; the RVE backend path keeps its own internal order (the
+#: choice applies to the plain-FFmpeg template path — see drive.py).
+#: ``upscale_first`` scales first, then interpolates at output size.
+#: Evidence and trade-offs: RESEARCH §22.
+STAGE_ORDERS = ("interpolate_first", "upscale_first")
+
 _VIDEO_ENCODER_DESCRIPTIONS = {
     "libx264": "H.264 software encode (CPU) · template: -crf 18 -preset medium · most compatible, medium speed",
     "libx265": "H.265/HEVC software encode (CPU) · slower than x264, smaller files at the same quality · template: -crf 18 -preset medium",
@@ -292,6 +304,10 @@ _INTERPOLATE_MODE_DESCRIPTIONS = {
     "none": "no frame interpolation — keep the input frame rate",
     "ffmpeg": "FFmpeg minterpolate · CPU motion-compensated interpolation ×factor (e.g. 24→48 fps) · no GPU/model needed, slower than a plain encode and NOT RIFE-quality",
     "rve": "RVE model interpolation (RIFE/GMFSS/GIMMVFI) · needs an operator-configured RVE backend on this slot (--backend-py) and a GPU-class host",
+}
+_STAGE_ORDER_DESCRIPTIONS = {
+    "interpolate_first": "Step 1 interpolation at source size → Step 2 upscale (default: cheaper — smaller frames; motion estimated from the original pixels, not invented detail)",
+    "upscale_first": "Step 1 upscale → Step 2 interpolation at output size (motion estimated on sharper, partly invented pixels; costlier; template FFmpeg path — the RVE backend keeps its own internal order)",
 }
 
 #: How to read every number that appears in a preset/model/control name.
@@ -373,6 +389,12 @@ def describe_interpolate_mode(mode) -> str:
     """Human label for a drive-thru interpolation mode."""
     return _describe(_INTERPOLATE_MODE_DESCRIPTIONS, mode,
                      "interpolation mode (none|ffmpeg|rve)")
+
+
+def describe_stage_order(order) -> str:
+    """Human label for a pipeline stage-order choice."""
+    return _describe(_STAGE_ORDER_DESCRIPTIONS, order,
+                     "stage order (interpolate_first|upscale_first)")
 
 
 def labeled_values(values, describe) -> list[dict]:

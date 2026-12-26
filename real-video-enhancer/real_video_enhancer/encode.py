@@ -438,6 +438,7 @@ def build_ffmpeg_encode_command(
     input_fps=None,
     output_fps=None,
     quality=None,
+    stage_order=None,
 ) -> CommandBuild:
     """Build a plain FFmpeg re-encode argv from RVE preset strings.
 
@@ -454,10 +455,14 @@ def build_ffmpeg_encode_command(
     Frame interpolation (explicit opt-in only): pass
     ``interpolate_factor`` with a known ``input_fps``, or an absolute
     ``output_fps``, to add FFmpeg ``minterpolate`` (motion-compensated,
-    CPU, NOT RIFE) ahead of any scale. Interpolation runs before the
-    scale so the new frames are synthesized at input resolution.
+    CPU, NOT RIFE). By default interpolation runs BEFORE the scale
+    (``stage_order="interpolate_first"``: new frames are synthesized
+    at input resolution, then scaled — cheaper). Pass
+    ``stage_order="upscale_first"`` to run the lanczos scale first
+    and interpolate at output size instead (RESEARCH §22 trade-offs).
     ``ValueError`` when interpolation is requested without a usable
-    frame rate (see :func:`minterpolate_target_fps`).
+    frame rate (see :func:`minterpolate_target_fps`), or on an
+    unknown ``stage_order``.
     """
     effective, warnings = resolve_video_preset(video_preset, nvenc_ok)
     encoder = PRESET_TO_FFMPEG_ENCODER.get(effective, effective)
@@ -466,19 +471,35 @@ def build_ffmpeg_encode_command(
     argv = [str(ffmpeg), "-y", "-i", str(input_path)]
     if duration is not None:
         argv += ["-t", str(duration)]
+    if stage_order is not None and stage_order not in runbook.STAGE_ORDERS:
+        raise ValueError(
+            f"stage_order {stage_order!r} is not valid; choose one of "
+            f"{', '.join(runbook.STAGE_ORDERS)}")
     filters = []
     target_fps = minterpolate_target_fps(
         interpolate_factor=interpolate_factor,
         input_fps=input_fps, output_fps=output_fps)
+    vf = scale_filter(scale_factor)
     if target_fps is not None:
-        filters.append(minterpolate_filter(target_fps))
         warnings.append(
             "using FFmpeg minterpolate (CPU motion-compensated frame "
             f"interpolation to {_fps_text(target_fps)} fps) — this is "
             "NOT RIFE; expect slower processing and possible artifacts "
             "on scene cuts/fast motion (the RVE backend path does RIFE)")
-    vf = scale_filter(scale_factor)
-    if vf:
+        if stage_order == "upscale_first":
+            warnings.append(
+                "stage_order=upscale_first: lanczos scale runs BEFORE "
+                "minterpolate, so interpolation happens at output size "
+                "(default interpolate_first synthesizes at source size "
+                "first, then scales — cheaper)")
+            if vf:
+                filters.append(vf)
+            filters.append(minterpolate_filter(target_fps))
+        else:
+            filters.append(minterpolate_filter(target_fps))
+            if vf:
+                filters.append(vf)
+    elif vf:
         filters.append(vf)
     if filters:
         argv += ["-vf", ",".join(filters)]
@@ -538,6 +559,7 @@ def plan_to_ffmpeg_command(
     input_fps=None,
     output_fps=None,
     quality=None,
+    stage_order=None,
 ) -> CommandBuild:
     """FFmpeg template command for a render *plan*.
 
@@ -566,6 +588,7 @@ def plan_to_ffmpeg_command(
         input_fps=input_fps,
         output_fps=output_fps,
         quality=quality if quality is not None else plan.get("quality"),
+        stage_order=stage_order,
     )
     model = _model_or_none(plan.get("interpolate_model"))
     if model:

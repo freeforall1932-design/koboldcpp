@@ -268,6 +268,7 @@ class TestHumanLabels(unittest.TestCase):
             (runbook.INTERPOLATE_MODELS, runbook.describe_interpolate_model),
             (runbook.UPSCALE_MODELS, runbook.describe_upscale_model),
             (runbook.INTERPOLATE_MODES, runbook.describe_interpolate_mode),
+            (runbook.STAGE_ORDERS, runbook.describe_stage_order),
         ]
         for values, describe in groups:
             labeled = runbook.labeled_values(values, describe)
@@ -307,6 +308,16 @@ class TestHumanLabels(unittest.TestCase):
         ffmpeg_mode = runbook.describe_interpolate_mode("ffmpeg")
         self.assertIn("minterpolate", ffmpeg_mode)
         self.assertIn("NOT RIFE", ffmpeg_mode)
+
+    def test_stage_order_labels(self):
+        # §22: the order choice says which step runs first, with the
+        # cost/trade-off spelled out per option.
+        self.assertEqual(runbook.STAGE_ORDERS,
+                         ("interpolate_first", "upscale_first"))
+        self.assertIn("cheaper",
+                      runbook.describe_stage_order("interpolate_first"))
+        self.assertIn("costlier",
+                      runbook.describe_stage_order("upscale_first"))
 
     def test_content_and_quality_vocabularies(self):
         for ct in ("auto", "anime", "live-action", "manga", "manhwa"):

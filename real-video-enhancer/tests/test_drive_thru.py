@@ -151,6 +151,7 @@ class TestDriveValidation(SlotFixture):
         self.assertEqual(modes, {"none", "ffmpeg", "rve"})
         self.assertEqual(info["template_quality"]["crf"], 18)
         self.assertIn("quality_profiles", info)
+        self.assertIn("stage_orders", info)
         self.assertIn("anime", info["model_recommendations"])
         tiers = {d["value"] for d in info["quality_tiers"]}
         self.assertEqual(tiers, {"high", "balanced", "compact"})
@@ -403,6 +404,49 @@ class TestDriveThruLive(SlotFixture):
         info = enc.probe_output(FFMPEG, out)
         self.assertEqual(info["r_frame_rate"], "48/1")
 
+    def test_video_both_steps_upscale_first_roundtrip(self):
+        # Step 1 upscale (640x360 -> 1280x720), Step 2 minterpolate
+        # 24 -> 48 fps at output size — both steps in one job (§22).
+        data = Path(self.video).read_bytes()
+        status, payload = post_job(
+            self.base,
+            {"video_encoder": "libx264", "scale": "2",
+             "stage_order": "upscale_first",
+             "interpolate_mode": "ffmpeg", "interpolate_factor": "2"},
+            "clip.mp4", data)
+        self.assertEqual(status, 201, payload)
+        final = wait_job(self.base, payload["id"])
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(final["fields"]["stage_order"], "upscale_first")
+        self.assertEqual(final["fields"]["target_fps"], 48.0)
+        self.assertTrue(any("upscale_first" in w
+                            for w in final["warnings"]))
+        self.assertEqual((final["probe"]["width"], final["probe"]["height"]),
+                         (1280, 720))
+        self.assertEqual(final["probe"]["r_frame_rate"], "48/1")
+        status, raw = self._download(payload["id"], final["output_name"])
+        self.assertEqual(status, 200)
+        out = Path(self.assets) / "clip_both_steps.mkv"
+        out.write_bytes(raw)
+        info = enc.probe_output(FFMPEG, out)
+        self.assertEqual(info["r_frame_rate"], "48/1")
+
+    def test_video_both_steps_interpolate_first_roundtrip(self):
+        # Default order: minterpolate at source size, then scale.
+        status, payload = post_job(
+            self.base,
+            {"video_encoder": "libx264", "scale": "2",
+             "interpolate_mode": "ffmpeg", "interpolate_factor": "2"},
+            "clip.mp4", Path(self.video).read_bytes())
+        self.assertEqual(status, 201, payload)
+        final = wait_job(self.base, payload["id"])
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(final["fields"]["stage_order"],
+                         "interpolate_first")
+        self.assertEqual((final["probe"]["width"], final["probe"]["height"]),
+                         (1280, 720))
+        self.assertEqual(final["probe"]["r_frame_rate"], "48/1")
+
     def test_video_quality_tier_high_roundtrip(self):
         # Quality tier is honoured by the template (auto CRF) with no
         # bitrate anywhere in the job fields.
@@ -451,6 +495,8 @@ class TestDrivePickingUX(SlotFixture):
         self.assertEqual(status, 200)
         html = raw.decode()
         for marker in ("driveScaleRange", "driveInterpFactorRange",
+                       "driveStageOrder", "Step 1 — Frame interpolation",
+                       "Step 2 — Upscaling",
                        "driveModelHint", 'data-profile="anime"',
                        'data-profile="live-action"',
                        "learned_models_runnable", "tieRange",
@@ -480,6 +526,45 @@ class TestDrivePickingUX(SlotFixture):
                        "interpModelDesc", "__wireDesc",
                        "Direct download (online load source)"):
             self.assertIn(marker, html)
+
+
+class TestDriveStageOrderValidation(SlotFixture):
+    """Two-slot pipeline (§22): stage_order is validated for video
+    jobs and reported in presets/info guidance."""
+
+    class _StubRequest:
+        pass
+
+    def _submit(self, **fields):
+        data = b"x" * 64
+        return post_job(self.base, fields, "clip.mp4", data)
+
+    def test_invalid_stage_order_rejected(self):
+        status, payload = self._submit(stage_order="bogus",
+                                       interpolate_mode="ffmpeg",
+                                       interpolate_factor="2")
+        self.assertEqual(status, 400)
+        self.assertIn("stage_order", str(payload))
+
+    def _get_job_fields(self, job_id):
+        status, _h, raw = http(self.base, "GET", f"/api/jobs?id={job_id}")
+        self.assertEqual(status, 200)
+        return json.loads(raw)["fields"]
+
+    def test_stage_order_recorded_on_job(self):
+        status, payload = self._submit(stage_order="upscale_first",
+                                       interpolate_mode="ffmpeg",
+                                       interpolate_factor="2")
+        self.assertEqual(status, 201, payload)
+        fields = self._get_job_fields(payload["id"])
+        self.assertEqual(fields["stage_order"], "upscale_first")
+
+    def test_stage_order_defaults_to_interpolate_first(self):
+        status, payload = self._submit(interpolate_mode="ffmpeg",
+                                       interpolate_factor="2")
+        self.assertEqual(status, 201, payload)
+        fields = self._get_job_fields(payload["id"])
+        self.assertEqual(fields["stage_order"], "interpolate_first")
 
 
 class TestDrivePickingUXConfigured(SlotFixture):

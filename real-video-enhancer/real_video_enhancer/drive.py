@@ -348,6 +348,8 @@ class DriveThru:
             "ffmpeg_minterpolate_available": self._probe_minterpolate(ffmpeg),
             "interpolate_modes": runbook.labeled_values(
                 runbook.INTERPOLATE_MODES, runbook.describe_interpolate_mode),
+            "stage_orders": runbook.labeled_values(
+                runbook.STAGE_ORDERS, runbook.describe_stage_order),
             "content_types": runbook.labeled_values(
                 runbook.CONTENT_TYPES, runbook.describe_content_type),
             "model_recommendations": {
@@ -540,6 +542,12 @@ class DriveThru:
             job.fields["quality"] = self._enum(
                 f, "quality", runbook.QUALITY_TIERS, "balanced")
             job.fields["scale"] = self._scale(f)
+            # Stage order (§22): which step runs first when a job does
+            # both interpolation and upscaling. Applies to the FFmpeg
+            # template path; the RVE backend keeps its own order.
+            job.fields["stage_order"] = self._enum(
+                f, "stage_order", runbook.STAGE_ORDERS,
+                "interpolate_first")
             self._validate_interpolation(job)
             # Ambiguity before backend: ffmpeg-minterpolate + a learned
             # upscale model can never run in one job, backend or not.
@@ -740,6 +748,11 @@ class DriveThru:
                     "plain-FFmpeg template only; the RVE backend has no "
                     "verified CRF flag, so its internal encoder "
                     "defaults are used for this job")
+            if f.get("stage_order") == "upscale_first":
+                job.warnings.append(
+                    "stage_order=upscale_first applies to the plain-"
+                    "FFmpeg template path only; the RVE backend runs "
+                    "its own internal pipeline order for this job")
             argv = enc.build_rve_command(
                 plan, job.src_path, str(dst),
                 workdir=str(self.root / job.id / "rve_work"),
@@ -771,7 +784,8 @@ class DriveThru:
                 f"interpolating with FFmpeg minterpolate (not RIFE): "
                 f"{input_fps:g} fps" + (f" ×{factor}" if not explicit_fps
                                         else "") +
-                f" -> {target_fps:g} fps")
+                f" -> {target_fps:g} fps (stage order: "
+                f"{f.get('stage_order', 'interpolate_first')})")
             build = enc.plan_to_ffmpeg_command(
                 {"video_encoder": f["video_encoder"],
                  "audio_encoder": f["audio_encoder"],
@@ -781,7 +795,8 @@ class DriveThru:
                 scale_factor=f["scale"],
                 ffmpeg_interpolate_factor=factor,
                 input_fps=input_fps, output_fps=explicit_fps,
-                quality=f.get("quality"))
+                quality=f.get("quality"),
+                stage_order=f.get("stage_order", "interpolate_first"))
             job.warnings += build.warnings
             return [build.argv], dst
         build = enc.plan_to_ffmpeg_command(
