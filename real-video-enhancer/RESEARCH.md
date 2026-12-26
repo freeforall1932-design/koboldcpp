@@ -508,9 +508,9 @@ its predecessors; frame interpolation by deep-learning motion
 estimation at ×2–×5 multipliers (marketing figures run to 480 fps
 output) with scene-change skip and slow-motion modes; GPU execution
 via CUDA/Vulkan/OpenCL. Digiarty's own benchmark figure is ~20.5 fps
-for 480p→2× Gen Detail on an RTX 3060 Ti. Architecture and weights
-are unpublished; "30+ AI models" across the suite are product names,
-not downloadable components
+for 480p→2× Gen Detail on an RTX 3060 Ti. Architecture and training
+are unpublished, and Digiarty does not offer the weights as reusable
+open components; "30+ AI models" across the suite are product names
 ([VideoProc AI feature page](https://www.videoproc.com/video-converting-software/feature-ai-enhancer-for-editor.htm);
 [SLR Lounge V9 coverage, Dec 2026](https://www.slrlounge.com/improve-low-quality-and-old-photos-and-videos-with-videoproc-v9-new-get-xmas-deal-for-less-than-40/)).
 
@@ -524,6 +524,25 @@ line (diffusion), and for interpolation **Apollo** (motion-compensated,
 Closed, license-bound, app-internal — in both cases there is no
 public CLI/SDK for batch automation that we could find, and nothing
 to embed.
+
+**A visible preset is not open source.** VideoProc's **Anime** entry
+and Topaz's animation-oriented **Gaia/Gaia CG** choice are product
+features inside licensed apps. Topaz's app-managed `.tz` model files
+may be downloaded into the local Topaz folder, and commercial apps
+generally cache proprietary weights on disk; that is access to use
+the model *through the licensed app*, not publication of source code,
+architecture, training recipe, or weights under MIT/BSD/Apache-style
+terms for reuse elsewhere. Third-party pages claiming to have
+extracted local files likewise do not create a license from Digiarty
+or Topaz and are not a basis for integration. The genuinely open
+anime route looks different: public repositories/releases with named
+licenses — e.g. Real-ESRGAN's `realesr-animevideov3`
+([upstream model docs/code](https://github.com/xinntao/Real-ESRGAN/blob/master/docs/anime_video_model.md)),
+Real-CUGAN / waifu2x / Anime4K (MIT), AnimeSR (Apache-2.0), often
+wrapped by Video2X (AGPL-3.0)
+([Video2X](https://github.com/k4yt3x/video2x)). Each model's own
+license still has to be checked before reuse; "downloadable" alone
+never proves "open source."
 
 One documented external-control path exists: VideoProc V9's built-in
 **MCP server** (per Digiarty's official FAQ) lets MCP clients (Claude
