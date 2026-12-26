@@ -218,7 +218,7 @@ process uploads on this slot's host (see PLAN.md §10).</div>
  <div class="hint">Traditional = lanczos resampling: bigger pixels, no new detail invented. AI = learned SR model below: plausible detail synthesized by a trained model (needs a configured backend).</div>
  <label>Scale (upscale magnification: 2× = double width/height; bigger = slower + larger file, not automatically better)</label><select id="driveScale" data-descout="driveScaleDesc">
    <optgroup label="Traditional — lanczos resampling (bigger pixels, no new detail invented)">
-   <option value="1" data-desc="1× — no size change. Best for: interpolation-only jobs, or cleanup without rescaling.">1×</option><option value="2" selected data-desc="2× — double width/height (e.g. 720p→1080p). Best for: most upscales — best quality/realism balance.">2×</option><option value="3" data-desc="3× — triple width/height (e.g. 480p→1440p). Best for: small/old sources; expect softer results and bigger files than 2×.">3×</option><option value="4" data-desc="4× — quadruple width/height (e.g. 480p→1080p+). Best for: tiny sources to large screens; slowest, largest files, most invented detail.">4×</option>
+   <option value="1" data-desc="1× — no size change. Best for: interpolation-only jobs (video). For pictures this copies as-is — pick 2×+ for the traditional path, or a learned model (its own magnification applies).">1×</option><option value="2" selected data-desc="2× — double width/height (e.g. 720p→1080p). Best for: most upscales — best quality/realism balance.">2×</option><option value="3" data-desc="3× — triple width/height (e.g. 480p→1440p). Best for: small/old sources; expect softer results and bigger files than 2×.">3×</option><option value="4" data-desc="4× — quadruple width/height (e.g. 480p→1080p+). Best for: tiny sources to large screens; slowest, largest files, most invented detail.">4×</option>
    </optgroup></select>
  <div id="driveScaleDesc" class="hint">2× — double width/height (e.g. 720p→1080p). Best for: most upscales — best quality/realism balance.</div>
  <label>Content type (anime/live-action/manga/manhwa — auto-suggests the model family below)</label><select id="driveContent" data-descout="driveContentDesc">
@@ -253,8 +253,12 @@ process uploads on this slot's host (see PLAN.md §10).</div>
  <div class="hint">Your picks above are reused for drive-thru video jobs.</div>
  </div>
  <div class="tpl-image-only" style="display:none">
- <label>Image output format (image uploads)</label><select id="driveFormat">
-   <option>png</option><option>webp</option><option>jpg</option></select>
+ <label>Image output format (image uploads)</label><select id="driveFormat" data-descout="driveFormatDesc">
+   <option data-desc="PNG — lossless, biggest files, keeps transparency. Best for: manga pages and art masters.">png</option>
+   <option data-desc="WebP — modern format, small files at good quality (lossless unless Image quality below 100 is set). Best for: webtoons and web delivery.">webp</option>
+   <option data-desc="JPEG — smallest, most compatible, no transparency, artifacts at low quality. Best for: photos and sharing.">jpg</option></select>
+ <div id="driveFormatDesc" class="hint">PNG — lossless, biggest files, keeps transparency. Best for: manga pages and art masters.</div>
+ <label>Image quality % (JPEG/WebP only, 1-100 like VideoProc's Image Quality slider; blank = template default, PNG is lossless)</label><input id="driveImageQuality" type="number" min="1" max="100" placeholder="default">
  <label>Strip height px (tall manhwa strips: slice into bands and stitch back; blank = whole image at once)</label><input id="driveStripHeight" type="number" min="0" placeholder="auto (no slicing)">
  </div>
  <div><button id="driveBtn">Upload &amp; process</button></div>
@@ -509,6 +513,8 @@ $d("driveBtn").onclick=async()=>{
   }else{
     const sh=$d("driveStripHeight").value.trim();
     if(sh)fd.append("strip_height",sh);
+    const iq=$d("driveImageQuality").value.trim();
+    if(iq)fd.append("image_quality",iq);
   }
   const h={}; const t=$d("token").value.trim();
   if(t) h["X-Video-Enhancer-Token"]=t;

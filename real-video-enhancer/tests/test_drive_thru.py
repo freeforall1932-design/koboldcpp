@@ -168,13 +168,16 @@ class TestDriveValidation(SlotFixture):
         # image uploads (tall manhwa strip slicing).
         status, payload = post_job(
             self.base, {"scale": "2", "strip_height": "800",
-                        "format": "png"}, "page.png", b"x" * 64)
+                        "image_quality": "90",
+                        "format": "jpg"}, "page.png", b"x" * 64)
         self.assertEqual(status, 201, payload)
         self.assertEqual(payload["kind"], "image")
         status, _h, raw = http(self.base, "GET",
                                f"/api/jobs?id={payload['id']}")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(raw)["fields"]["strip_height"], 800)
+        fields = json.loads(raw)["fields"]
+        self.assertEqual(fields["strip_height"], 800)
+        self.assertEqual(fields["image_quality"], 90)
 
     def test_interpolation_without_backend_refused(self):
         status, payload = post_job(
@@ -525,6 +528,7 @@ class TestDrivePickingUX(SlotFixture):
                        "auto-detected from this slot",
                        "free_disk_gb_auto",
                        "driveStripHeight", "driveFileHint",
+                       "driveFormatDesc", "driveImageQuality",
                        "checkDriveFileType", "driveTemplate",
                        "Picture template only processes pictures",
                        "Plan builder = video plans",

@@ -88,21 +88,28 @@ class ImageBuild:
         return [shlex.join(argv) for argv in self.commands]
 
 
-def _format_args(output_path: str) -> list[str]:
+def _format_args(output_path: str, quality=None) -> list[str]:
     fmt = _SUFFIX_FORMAT.get(Path(output_path).suffix.lower(), "png")
     if fmt == "webp":
-        return ["-c:v", "libwebp", "-lossless", "1"]
+        if quality is None:
+            return ["-c:v", "libwebp", "-lossless", "1"]
+        return ["-c:v", "libwebp", "-quality", str(quality)]
     if fmt == "jpg":
-        return ["-q:v", "3"]
+        if quality is None:
+            return ["-q:v", "3"]
+        # Percent -> ffmpeg mjpeg qscale (1 best .. 31 worst).
+        q = max(1, min(31, round(1 + (100 - quality) * 0.30)))
+        return ["-q:v", str(q)]
     return ["-c:v", "png"]
 
 
-def _ffmpeg_scale_command(ffmpeg, src, dst, scale_factor) -> list[str]:
+def _ffmpeg_scale_command(ffmpeg, src, dst, scale_factor,
+                          quality=None) -> list[str]:
     argv = [str(ffmpeg), "-y", "-i", str(src)]
     vf = scale_filter(scale_factor)
     if vf:
         argv += ["-vf", vf]
-    argv += _format_args(str(dst))
+    argv += _format_args(str(dst), quality)
     argv += [str(dst)]
     return argv
 
@@ -125,10 +132,12 @@ def _template_command(template: str, src, dst, model=None) -> list[str]:
     return argv
 
 
-def _upscale_one(ffmpeg, src, dst, scale_factor, upscale_command, model=None):
+def _upscale_one(ffmpeg, src, dst, scale_factor, upscale_command,
+                 model=None, quality=None):
     if upscale_command:
         return _template_command(upscale_command, src, dst, model=model)
-    return _ffmpeg_scale_command(ffmpeg, src, dst, scale_factor)
+    return _ffmpeg_scale_command(ffmpeg, src, dst, scale_factor,
+                                 quality=quality)
 
 
 def slice_ranges(height: int, strip_height: int,
@@ -172,6 +181,7 @@ def build_image_upscale(
     input_height: int | None = None,
     tile_dir: str | None = None,
     model: str | None = None,
+    quality: int | None = None,
 ) -> ImageBuild:
     """Build the command sequence for one image upscale.
 
@@ -184,7 +194,9 @@ def build_image_upscale(
     the upscaled bands at stitch time. ``tile_dir`` defaults to
     ``<output stem>.tiles/`` beside the output. ``model`` fills a
     ``{model}`` placeholder in ``upscale_command`` (required when the
-    template has one; ignored by the lanczos path).
+    template has one; ignored by the lanczos path). ``quality`` is an
+    optional JPEG/WebP quality percent 1-100 (the VideoProc-style
+    Image Quality slider); PNG ignores it (lossless).
     """
     warnings: list[str] = []
     if upscale_command and scale_factor is None:
@@ -197,11 +209,32 @@ def build_image_upscale(
         factor = int(scale_factor) if scale_factor is not None else None
     except (TypeError, ValueError):
         factor = None
+    if quality is not None:
+        try:
+            quality = int(quality)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"quality must be an integer percent 1-100, got {quality!r}")
+        if not 1 <= quality <= 100:
+            raise ValueError(
+                f"quality must be between 1 and 100, got {quality}")
+        out_fmt = _SUFFIX_FORMAT.get(
+            Path(output_path).suffix.lower(), "png")
+        if out_fmt == "png":
+            warnings.append(
+                "image quality % applies to JPEG/WebP only; PNG "
+                "output is lossless — quality ignored")
+        elif upscale_command:
+            warnings.append(
+                "image quality % applies to the template FFmpeg "
+                "path only; the operator upscale command controls "
+                "its own output encoding — quality ignored")
 
     if not strip_height:
         return ImageBuild(
             commands=[_upscale_one(ffmpeg, input_path, output_path,
-                                   factor, upscale_command, model=model)],
+                                   factor, upscale_command, model=model,
+                                   quality=quality)],
             output=str(output_path), scale_factor=factor,
             warnings=warnings)
 
@@ -213,7 +246,8 @@ def build_image_upscale(
     if len(ranges) == 1:
         return ImageBuild(
             commands=[_upscale_one(ffmpeg, input_path, output_path,
-                                   factor, upscale_command, model=model)],
+                                   factor, upscale_command, model=model,
+                                   quality=quality)],
             output=str(output_path), scale_factor=factor,
             warnings=warnings)
 
@@ -234,7 +268,8 @@ def build_image_upscale(
                          "-vf", f"crop=iw:{h}:0:{y}",
                          "-c:v", "png", str(tile_in)])
         commands.append(_upscale_one(ffmpeg, tile_in, tile_out,
-                                     factor, upscale_command, model=model))
+                                     factor, upscale_command, model=model,
+                                     quality=quality))
 
     # Stitch: trim the shared overlap back off upscaled bands, then stack.
     filter_parts: list[str] = []
@@ -265,7 +300,7 @@ def build_image_upscale(
         stitch += ["-i", path]
     stitch += ["-filter_complex", ";".join(filter_parts),
                "-map", "[vout]"]
-    stitch += _format_args(str(output_path))
+    stitch += _format_args(str(output_path), quality)
     stitch += [str(output_path)]
     commands.append(stitch)
     return ImageBuild(commands=commands, output=str(output_path),

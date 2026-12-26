@@ -1161,3 +1161,41 @@ multiplication), rendered previews (no GPU render in this slot).
 
 Tests: 235 green (page test now asserts the sliders are ABSENT and
 the Best-for followers/template gates are present).
+
+## 24. VideoProc image-upscaling settings study → Picture template mapping
+
+Owner asked whether VideoProc's *image* settings were researched
+(the §23 pass was video-led; image details had only been picked up
+incidentally). Dedicated pass now. VideoProc uses the same Super
+Resolution tool for photos as video:
+
+1. Add Media (multiple images/files/folders at once — batch).
+2. Right-panel Model Settings: GPU picker; **Type: Anime or
+   Reality** (algorithm family — Anime for cartoons/comics/games,
+   Reality for landscapes/people/photos); **Denoise Level**
+   (Anime type only: None/Low/High — Low is the standard for
+   anime since noise is often intentional art; High for older
+   grainy sources; None when clean); **Scale: 1× Enhance**
+   (restore/denoise/sharpen at same size) / 2× / 3× / 4×.
+3. Preview single/dual compare.
+4. Output: Image Format (JPEG = small, possible artifacts; PNG =
+   lossless + transparency), **Image Quality slider** (their
+   guides say set 100%), Output Folder; images-only
+   "Use High-Quality Engine" toggle (slower).
+5. RUN.
+
+Mapping to our Picture template:
+
+| VideoProc image setting | Ours | Status |
+|---|---|---|
+| Type Anime/Reality | Content type auto/anime/live-action/manga/manhwa (+ profiles) | have (superset) |
+| Scale 1×/2×/3×/4× discrete | Scale select 1×–4× with Best-for descs | have; 1× desc now honest: traditional 1× = plain copy (see gap) |
+| Denoise Level (Anime) | Model variant choice (conservative vs sharp — detail cards) | partial: no continuous denoise dial; no runbook-verified denoise flag to wire |
+| Image Quality slider % | **`image_quality` 1–100** (JPEG qscale mapping, WebP `-quality`; PNG warns lossless-only) | **added this pass** (builder + drive field + CLI `--image-quality` + UI) |
+| Format JPEG/PNG guidance | Format select with Best-for follower (PNG/JPG/WebP) | added this pass |
+| Batch multi-image | CLI `images` batch (operator path); drive-thru is one file/job | partial (documented gap) |
+| 1× Enhance (AI restore, same size) | no verified same-size restore model in the runbook set | gap (honest label, no fake) |
+| High-Quality Engine toggle | no verified equivalent flag | gap |
+| Preview compare | none (no render in slot) | gap (known, §23) |
+
+Tests: 236 green (+1: quality % mapping JPEG/WebP/PNG-warn/range).

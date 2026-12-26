@@ -584,6 +584,13 @@ class DriveThru:
             strip = self._int_field(f, "strip_height", default=None)
             if strip:
                 job.fields["strip_height"] = strip
+            img_q = self._int_field(f, "image_quality", default=None)
+            if img_q is not None:
+                if img_q > 100:
+                    raise ValueError(
+                        "image_quality must be between 1 and 100 "
+                        "(JPEG/WebP quality percent)")
+                job.fields["image_quality"] = img_q
 
     def _upscale_model_field(self, job: Job) -> str:
         """Validated upscale_model filename or ``"none"``."""
@@ -843,7 +850,8 @@ class DriveThru:
             upscale_command=self.upscale_command,
             input_height=input_height,
             model=None if f.get("upscale_model") in (None, "none")
-            else f["upscale_model"])
+            else f["upscale_model"],
+            quality=f.get("image_quality"))
         job.warnings += build.warnings
         if build.intermediates:
             Path(build.intermediates[0]).parent.mkdir(

@@ -474,3 +474,9 @@ KoboldCpp, provide direct downloads.
   every option follower, profiles reframed as the starting point,
   profile buttons + manga/manhwa content options template-gated.
   Tests: 235 green (page test asserts sliders absent).
+- §24 VideoProc *image* settings study mapped to Picture template:
+  Type≈content type, scale discrete (have), denoise dial ≈ model
+  variants (partial), **Image Quality % added** (`image_quality`
+  builder/drive/CLI/UI; JPEG qscale, WebP -quality, PNG warns),
+  format Best-for follower; gaps documented (batch drive, 1× AI
+  restore, HQ-engine toggle, preview). Tests: 236 green.

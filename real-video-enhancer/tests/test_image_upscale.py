@@ -93,6 +93,32 @@ class TestBuildImageUpscale(unittest.TestCase):
         self.assertIn("libwebp", build.commands[0])
         self.assertIn("-lossless", build.commands[0])
 
+    def test_image_quality_percent(self):
+        # VideoProc-style Image Quality %: JPEG qscale mapping,
+        # WebP -quality, PNG warns it is lossless-only.
+        jpg = img.build_image_upscale("page.png", "page_2x.jpg",
+                                      scale_factor=2, quality=100)
+        self.assertEqual(jpg.commands[0][-3:-1], ["-q:v", "1"])
+        jpg90 = img.build_image_upscale("page.png", "page_2x.jpg",
+                                        scale_factor=2, quality=90)
+        self.assertEqual(jpg90.commands[0][-3:-1], ["-q:v", "4"])
+        jpg_default = img.build_image_upscale("page.png", "page_2x.jpg",
+                                              scale_factor=2)
+        self.assertEqual(jpg_default.commands[0][-3:-1], ["-q:v", "3"])
+        webp = img.build_image_upscale("page.png", "page_2x.webp",
+                                       scale_factor=2, quality=80)
+        self.assertIn("-quality", webp.commands[0])
+        self.assertNotIn("-lossless", webp.commands[0])
+        png = img.build_image_upscale("page.png", "page_2x.png",
+                                      scale_factor=2, quality=90)
+        self.assertTrue(any("lossless" in w for w in png.warnings))
+        with self.assertRaises(ValueError):
+            img.build_image_upscale("page.png", "page_2x.jpg",
+                                    scale_factor=2, quality=0)
+        with self.assertRaises(ValueError):
+            img.build_image_upscale("page.png", "page_2x.jpg",
+                                    scale_factor=2, quality=101)
+
     def test_external_template_path(self):
         build = img.build_image_upscale(
             "page.png", "out.png", scale_factor=2,

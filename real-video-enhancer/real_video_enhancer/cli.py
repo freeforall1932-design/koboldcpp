@@ -422,6 +422,7 @@ def _cmd_image(args) -> int:
             or plan.get("upscale_command"),
             input_height=input_height, tile_dir=args.tile_dir,
             model=_resolve_image_model(args, plan),
+            quality=args.image_quality,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -507,7 +508,8 @@ def _cmd_images(args) -> int:
                 strip_height=int(strip_height) if strip_height else None,
                 overlap=overlap, upscale_command=upscale_command,
                 input_height=input_height,
-                model=_resolve_image_model(args, plan))
+                model=_resolve_image_model(args, plan),
+                quality=args.image_quality)
         except ValueError as exc:
             entry["status"] = "error"
             entry["error"] = str(exc)
@@ -873,6 +875,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "upscale model, else 2)")
     p.add_argument("--strip-height", type=int, default=None,
                    help="slice tall images into bands of this many rows")
+    p.add_argument("--image-quality", type=int, default=None,
+                   help="JPEG/WebP quality percent 1-100 (VideoProc-"
+                        "style Image Quality slider; PNG ignores it)")
     p.add_argument("--overlap", type=int, default=None,
                    help="shared rows between bands (trimmed at stitch)")
     p.add_argument("--input-height", type=int, default=None,
@@ -911,6 +916,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="output image format (default: %(default)s)")
     p.add_argument("--strip-height", type=int, default=None,
                    help="slice tall images into bands of this many rows")
+    p.add_argument("--image-quality", type=int, default=None,
+                   help="JPEG/WebP quality percent 1-100 (VideoProc-"
+                        "style Image Quality slider; PNG ignores it)")
     p.add_argument("--overlap", type=int, default=None,
                    help="shared rows between bands (trimmed at stitch)")
     p.add_argument("--upscale-command", default=None,
