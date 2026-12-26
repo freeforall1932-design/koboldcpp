@@ -180,7 +180,7 @@ def estimate_render(*, kind: str = "video", width=None, height=None,
             f"input is {fps_f:g} fps (sub-30): each synthesized frame "
             "bridges a larger motion gap, so artifacts are more likely — "
             "prefer ×2 steps and, for anime, the animation models "
-            "(GMFSS_PRO/rife4.22; RESEARCH §12)")
+            "(GMFSS_PRO/rife4.22)")
     if content_type == "anime" and fps_f and fps_f < 30:
         quality_notes.append(
             "anime cadence: held/duplicated frames (drawn on twos/threes) "

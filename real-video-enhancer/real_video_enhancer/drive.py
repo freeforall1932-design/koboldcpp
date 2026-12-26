@@ -89,6 +89,14 @@ __all__ = [
 VIDEO_EXTENSIONS = (".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v")
 DEFAULT_MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 
+
+def _free_gb(path) -> float | None:
+    """Free space (GB) at *path*, or None when it cannot be measured."""
+    try:
+        return round(shutil.disk_usage(path).free / 1e9, 1)
+    except OSError:
+        return None
+
 _TIME_RE = re.compile(r"time=(\d+):(\d+):([0-9.]+)")
 
 
@@ -346,6 +354,7 @@ class DriveThru:
             "ffmpeg_available": bool(ffmpeg),
             "nvenc_ok": self._probe_nvenc(ffmpeg),
             "ffmpeg_minterpolate_available": self._probe_minterpolate(ffmpeg),
+            "free_disk_gb": _free_gb(self.root),
             "interpolate_modes": runbook.labeled_values(
                 runbook.INTERPOLATE_MODES, runbook.describe_interpolate_mode),
             "stage_orders": runbook.labeled_values(
@@ -468,7 +477,7 @@ class DriveThru:
             if filename not in runbook.INTERPOLATE_MODELS:
                 raise ValueError(
                     f"interpolate_model {filename!r} is not a verified "
-                    "model filename (see RESEARCH.md §1)")
+                    "model filename")
             if mode == "ffmpeg":
                 raise ValueError(
                     "interpolate_mode=ffmpeg (FFmpeg minterpolate) and "
@@ -497,7 +506,7 @@ class DriveThru:
         if mode == "rve":
             raise ValueError(
                 "interpolate_mode=rve needs an interpolate_model "
-                "(verified filename from RESEARCH.md §1)")
+                "(verified runbook filename)")
         if mode == "ffmpeg":
             factor = self._int_field(f, "interpolate_factor", default=2)
             if not (2 <= factor <= 4):

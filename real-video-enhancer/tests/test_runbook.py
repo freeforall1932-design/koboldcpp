@@ -309,6 +309,34 @@ class TestHumanLabels(unittest.TestCase):
         self.assertIn("minterpolate", ffmpeg_mode)
         self.assertIn("NOT RIFE", ffmpeg_mode)
 
+    def test_no_internal_doc_refs_in_user_facing_labels(self):
+        # Picker/option text is user-facing: internal RESEARCH.md
+        # section references must never leak into it (§22 cleanup).
+        texts = []
+        for values, describe in (
+            (runbook.VIDEO_ENCODER_PRESETS, runbook.describe_video_encoder),
+            (runbook.AUDIO_ENCODER_PRESETS, runbook.describe_audio_encoder),
+            (runbook.SUBTITLE_ENCODER_PRESETS,
+             runbook.describe_subtitle_encoder),
+            (runbook.BACKENDS, runbook.describe_backend),
+            (runbook.SCENE_DETECT_METHODS,
+             runbook.describe_scene_detect_method),
+            (runbook.INTERPOLATE_MODELS, runbook.describe_interpolate_model),
+            (runbook.UPSCALE_MODELS, runbook.describe_upscale_model),
+            (runbook.INTERPOLATE_MODES, runbook.describe_interpolate_mode),
+            (runbook.STAGE_ORDERS, runbook.describe_stage_order),
+            (runbook.CONTENT_TYPES, runbook.describe_content_type),
+        ):
+            texts += [d["label"] for d in runbook.labeled_values(values, describe)]
+        texts += list(runbook.NUMBERING_GUIDE.values())
+        for name in (*runbook.UPSCALE_MODELS, *runbook.INTERPOLATE_MODELS):
+            detail = runbook.model_detail(name)
+            texts += [detail["content"], detail["pros"], detail["cons"]]
+        for ct in runbook.CONTENT_TYPES:
+            texts.append(runbook.recommended_models(ct)["note"])
+        for text in texts:
+            self.assertNotIn("RESEARCH", text)
+
     def test_stage_order_labels(self):
         # §22: the order choice says which step runs first, with the
         # cost/trade-off spelled out per option.

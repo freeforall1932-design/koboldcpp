@@ -1074,3 +1074,24 @@ over the learned entries (drive interpolation mode, drive scale,
 and the JS-filled model selects via a `fillAI` helper). Values
 unchanged; the labels were hint text before, now they are part of
 the option slot itself.
+
+Addendum 2 (owner preview pass): three cleanups from live use.
+(1) Internal "(RESEARCH §N)" cross-references were leaking into
+every model picker label — stripped from all user-facing strings
+(runbook labels/numbering guide, drive errors, estimate notes,
+probe verdicts) and pinned by a test; they remain only in code
+comments/docstrings. (2) Picker option text was too long: options
+now show the short value (filename/preset name) with the full
+description in the hover title and in a follower line under the
+select that updates with the chosen option (`data-desc` +
+`wireFollowers`); model detail cards already followed the choice.
+(3) Free scratch disk is now auto-detected: the slot measures its
+jobs dir (`free_disk_gb_auto` in presets, `free_disk_gb` in drive
+info) and prefills the plan-builder field (still overridable).
+Also: the slot-token field moved to the header with a plain
+explanation, and the page gained a **Video / Picture template**
+switcher — two distinct faces on one slot (video: plan builder +
+interpolation/encode rows; picture: still-image rows), toggled by
+CSS hiding only, so all JS wiring keeps working in both.
+
+Tests: 234 green (+1: no RESEARCH refs in any user-facing label).

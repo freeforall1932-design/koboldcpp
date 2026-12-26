@@ -278,27 +278,27 @@ _SCENE_DETECT_DESCRIPTIONS = {
     "none": "no scene detection · interpolation may smear motion across cuts",
 }
 _INTERPOLATE_MODEL_DESCRIPTIONS = {
-    "rife4.25.pkl": "RIFE 4.25 · balanced general-purpose baseline, the default (RESEARCH §1) · “4.25” is the model version, not the frame-rate factor",
-    "rife4.6.pkl": "RIFE 4.6 · speed pick — faster than 4.25 (RESEARCH §1) · version number, not a factor",
-    "rife4.7.pkl": "RIFE 4.7 · smoothness pick — smoother transitions (RESEARCH §1) · version number, not a factor",
-    "rife4.18.pkl": "RIFE 4.18 · live-action / realistic motion (RESEARCH §1)",
-    "GIMMVFI_RAFT.pth": "GIMMVFI RAFT · live-action realistic motion, alternative to RIFE 4.18 (RESEARCH §1)",
-    "rife4.22.pkl": "RIFE 4.22 · animation/anime motion (RESEARCH §1)",
-    "GMFSS.pkl": "GMFSS · animation/anime motion (RESEARCH §1)",
-    "GMFSS_PRO.pkl": "GMFSS Pro · animation/anime motion, Pro variant (RESEARCH §1)",
+    "rife4.25.pkl": "RIFE 4.25 · balanced general-purpose baseline, the default · “4.25” is the model version, not the frame-rate factor",
+    "rife4.6.pkl": "RIFE 4.6 · speed pick — faster than 4.25 · version number, not a factor",
+    "rife4.7.pkl": "RIFE 4.7 · smoothness pick — smoother transitions · version number, not a factor",
+    "rife4.18.pkl": "RIFE 4.18 · live-action / realistic motion",
+    "GIMMVFI_RAFT.pth": "GIMMVFI RAFT · live-action realistic motion, alternative to RIFE 4.18",
+    "rife4.22.pkl": "RIFE 4.22 · animation/anime motion",
+    "GMFSS.pkl": "GMFSS · animation/anime motion",
+    "GMFSS_PRO.pkl": "GMFSS Pro · animation/anime motion, Pro variant",
 }
 _UPSCALE_MODEL_DESCRIPTIONS = {
-    "2x_ModernSpanimationV2.pth": "animation 2× · fast 2× baseline (RESEARCH §2)",
-    "2x_ModernSpanimationV3.pth": "animation 2× · experimental, PyTorch-only (RESEARCH §2)",
-    "2x_AnimeJaNai_V2_Compact_36k.pth": "animation 2× · compact anime model (RESEARCH §2) · “36k” is part of the upstream variant name, not the scale",
-    "2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth": "animation 2× HD · sharp anime variant (RESEARCH §2) · “430k” is part of the upstream variant name, not the scale",
-    "up2x-latest-conservative.pth": "animation 2× · slow, conservative — invents less new detail (RESEARCH §2)",
-    "up3x-latest-conservative.pth": "animation 3× · slow, conservative — invents less new detail (RESEARCH §2)",
-    "up4x-latest-conservative.pth": "animation 4× · slow, conservative — invents less new detail (RESEARCH §2)",
-    "4xNomos8k_span_otf_weak.pth": "live-action 4× · weak restoration, for already-clean/HQ input (RESEARCH §2)",
-    "4xNomos8k_span_otf_medium.pth": "live-action 4× · medium restoration, for mid-quality input (RESEARCH §2)",
-    "4xNomos8k_span_otf_strong.pth": "live-action 4× · strong restoration, for rough/low-quality input (RESEARCH §2)",
-    "2x_BHI_SpanPlusDynamic_Light.pth": "live-action 2× · “Light” variant, experimental, for HQ input (RESEARCH §2)",
+    "2x_ModernSpanimationV2.pth": "animation 2× · fast 2× baseline",
+    "2x_ModernSpanimationV3.pth": "animation 2× · experimental, PyTorch-only",
+    "2x_AnimeJaNai_V2_Compact_36k.pth": "animation 2× · compact anime model · “36k” is part of the upstream variant name, not the scale",
+    "2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth": "animation 2× HD · sharp anime variant · “430k” is part of the upstream variant name, not the scale",
+    "up2x-latest-conservative.pth": "animation 2× · slow, conservative — invents less new detail",
+    "up3x-latest-conservative.pth": "animation 3× · slow, conservative — invents less new detail",
+    "up4x-latest-conservative.pth": "animation 4× · slow, conservative — invents less new detail",
+    "4xNomos8k_span_otf_weak.pth": "live-action 4× · weak restoration, for already-clean/HQ input",
+    "4xNomos8k_span_otf_medium.pth": "live-action 4× · medium restoration, for mid-quality input",
+    "4xNomos8k_span_otf_strong.pth": "live-action 4× · strong restoration, for rough/low-quality input",
+    "2x_BHI_SpanPlusDynamic_Light.pth": "live-action 2× · “Light” variant, experimental, for HQ input",
 }
 _INTERPOLATE_MODE_DESCRIPTIONS = {
     "none": "no frame interpolation — keep the input frame rate",
@@ -325,7 +325,7 @@ NUMBERING_GUIDE = {
     "upscale_scale_numbers": "The leading 2x/3x/4x (or up2x/up3x/up4x) in an upscale model name is the MAGNIFICATION: 2× doubles width and height (= 4× the pixels). It is NOT a quality ranking — a strong 2x model can beat a weak 4x, and 4× costs far more compute.",
     "upscale_variant_tags": "Other numbers/words in model filenames are upstream variant tags, not dials: V2/V3 = model generation · 36k/430k = AnimeJaNai variant-name tags · 8k in Nomos8k = part of that model's name · Sharp1/Light = variant descriptors.",
     "upscale_strength_words": "Nomos8k weak/medium/strong = restoration strength matched to input quality (weak = clean HQ input, strong = rough LQ input). “Conservative” upscalers invent less detail and are listed slow in the runbook.",
-    "interpolate_model_numbers": "rife4.25/4.6/4.7/4.18/4.22 numbers are RIFE VERSION numbers (different generations trading speed vs smoothness, RESEARCH §1) — a bigger number is NOT universally better, and none of them is the frame-rate factor.",
+    "interpolate_model_numbers": "rife4.25/4.6/4.7/4.18/4.22 numbers are RIFE VERSION numbers (different generations trading speed vs smoothness) — a bigger number is NOT universally better, and none of them is the frame-rate factor.",
     "interpolate_factor": "interpolate_factor is the frame-count multiplier: factor 2 turns 24 fps into 48 fps, 3 → 72 fps, 4 → 96 fps. The drive-thru FFmpeg-minterpolate path computes the same way (probed input fps × factor).",
     "scene_detect_threshold": "SCENE_DETECT threshold (default 3.5): LOWER = more sensitive cut detection (2.5–3.0 for subtle anime cuts). A sensitivity dial, not quality.",
     "backend_choice": "pytorch = portable default (~10 GB free per runbook); tensorrt = compiled engine, usually faster per frame after a one-off compile per resolution, but needs ~16 GB free (runbook).",
@@ -342,37 +342,37 @@ def _describe(table: dict, value, fallback: str) -> str:
 def describe_video_encoder(preset) -> str:
     """Human label for an RVE video encoder preset (wire value unchanged)."""
     return _describe(_VIDEO_ENCODER_DESCRIPTIONS, preset,
-                     "video encoder preset (see RESEARCH §3/§9)")
+                     "video encoder preset (choose from the listed encoder presets)")
 
 
 def describe_audio_encoder(preset) -> str:
     """Human label for an RVE audio encoder preset."""
     return _describe(_AUDIO_ENCODER_DESCRIPTIONS, preset,
-                     "audio encoder preset (see RESEARCH §3)")
+                     "audio encoder preset (choose from the listed presets)")
 
 
 def describe_subtitle_encoder(preset) -> str:
     """Human label for an RVE subtitle encoder preset."""
     return _describe(_SUBTITLE_ENCODER_DESCRIPTIONS, preset,
-                     "subtitle encoder preset (see RESEARCH §3)")
+                     "subtitle encoder preset (choose from the listed presets)")
 
 
 def describe_backend(backend) -> str:
     """Human label for an RVE backend name."""
     return _describe(_BACKEND_DESCRIPTIONS, backend,
-                     "RVE backend (see RESEARCH §4)")
+                     "RVE backend (choose pytorch or tensorrt)")
 
 
 def describe_scene_detect_method(method) -> str:
     """Human label for a scene-detect method."""
     return _describe(_SCENE_DETECT_DESCRIPTIONS, method,
-                     "scene-detect method (see RESEARCH §3)")
+                     "scene-detect method (choose from the listed presets)")
 
 
 def describe_interpolate_model(name) -> str:
     """Human label for an interpolation model filename."""
     return _describe(_INTERPOLATE_MODEL_DESCRIPTIONS, name,
-                     "interpolation model (see RESEARCH §1)")
+                     "interpolation model (choose from the listed models)")
 
 
 def describe_upscale_model(name) -> str:
@@ -382,7 +382,7 @@ def describe_upscale_model(name) -> str:
             or _UPSCALE_MODEL_DESCRIPTIONS.get(model_filename(text)))
     if desc:
         return f"{text} — {desc}"
-    return f"{text} — upscale model (see RESEARCH §2)"
+    return f"{text} — upscale model"
 
 
 def describe_interpolate_mode(mode) -> str:
@@ -490,7 +490,7 @@ _INTERPOLATE_MODEL_DETAILS = {
         "Slower and more VRAM-hungry than the RIFE picks"),
     "GMFSS_PRO.pkl": (
         "Animation / anime motion — Pro variant",
-        "Best animation interpolation in the runbook set (fewest artifacts in RESEARCH §13 research)",
+        "Best animation interpolation in the runbook set (fewest artifacts in published comparisons)",
         "Slowest/heaviest here; 4K VRAM-hungry — budget time and memory"),
 }
 
@@ -566,7 +566,7 @@ MODEL_RECOMMENDATIONS = {
                             "2x_ModernSpanimationV2.pth"),
         "note": "cel animation: GMFSS/RIFE-4.22 are the animation picks "
                 "and AnimeJaNai/ModernSpanimation the anime upscalers "
-                "(RESEARCH §1/§2). Sub-30 fps sources have larger "
+                ". Sub-30 fps sources have larger "
                 "per-frame motion — interpolate in ×2 steps and keep "
                 "scene detection on; duplicate (held) frames cap how "
                 "much real motion exists to recover",
@@ -579,7 +579,7 @@ MODEL_RECOMMENDATIONS = {
                             "up2x-latest-conservative.pth"),
         "note": "real footage: RIFE 4.18/GIMMVFI for realistic motion; "
                 "Nomos strength should match input quality "
-                "(weak=HQ, medium=mid, strong=LQ input, RESEARCH §2)",
+                "(weak=HQ, medium=mid, strong=LQ input)",
     },
     "manga": {
         "interpolate_models": (),

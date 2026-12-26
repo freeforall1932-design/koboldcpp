@@ -454,3 +454,13 @@ KoboldCpp, provide direct downloads.
 - Follow-up: Traditional/AI `<optgroup>` tag headers inside the
   option slots themselves (drive interp mode + scale static;
   model selects via JS `fillAI`), values unchanged.
+- Preview-pass cleanups: internal "(RESEARCH §N)" refs stripped
+  from all user-facing picker/label/error text (test-pinned);
+  picker options shortened to the bare value with full text in the
+  hover title + a description follower under each select
+  (`data-descout`/`wireFollowers`); free scratch disk auto-detected
+  from the slot (`free_disk_gb_auto` presets / `free_disk_gb` info,
+  plan-builder field prefilled, overridable); token field moved to
+  the header with an explanation; Video/Picture template switcher
+  (`tpl-video-only`/`tpl-image-only` CSS toggle, one slot/API).
+- Tests: 234 green (+1 no-doc-refs-in-labels).

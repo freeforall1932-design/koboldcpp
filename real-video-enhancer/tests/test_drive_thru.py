@@ -152,6 +152,7 @@ class TestDriveValidation(SlotFixture):
         self.assertEqual(info["template_quality"]["crf"], 18)
         self.assertIn("quality_profiles", info)
         self.assertIn("stage_orders", info)
+        self.assertIn("free_disk_gb", info)
         self.assertIn("anime", info["model_recommendations"])
         tiers = {d["value"] for d in info["quality_tiers"]}
         self.assertEqual(tiers, {"high", "balanced", "compact"})
@@ -501,6 +502,12 @@ class TestDrivePickingUX(SlotFixture):
                        '<optgroup label="AI model">',
                        "Traditional — lanczos resampling",
                        "AI model — learned weights", "fillAI",
+                       "tplVideoBtn", "tplImageBtn", "setTemplate",
+                       "tpl-video-only", "tpl-image-only",
+                       "data-descout", "wireFollowers",
+                       "driveStageOrderDesc", "driveInterpModeDesc",
+                       "auto-detected from this slot",
+                       "free_disk_gb_auto",
                        "driveModelHint", 'data-profile="anime"',
                        'data-profile="live-action"',
                        "learned_models_runnable", "tieRange",
@@ -579,6 +586,9 @@ class TestDrivePickingUXConfigured(SlotFixture):
         self.assertEqual(status, 200)
         payload = json.loads(raw)
         self.assertIs(payload["learned_models_runnable"], True)
+        # Free scratch disk is measured by the slot, not hand-typed.
+        self.assertIn("free_disk_gb_auto", payload)
+        self.assertIsNotNone(payload["free_disk_gb_auto"])
 
 
 if __name__ == "__main__":

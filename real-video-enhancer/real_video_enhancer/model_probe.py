@@ -88,7 +88,7 @@ _WORKFLOW_NOTE = (
     "SR files probed here are per-frame image upscalers; applied to "
     "video they run frame-by-frame via the backend/operator command, "
     "so temporal flicker is possible — that is inherent to per-frame "
-    "models (RESEARCH §13.2), not a probe failure."
+    "models, not a probe failure."
 )
 
 
@@ -134,7 +134,7 @@ def _proprietary(report: dict, why: str) -> dict:
     report["format"] = why
     report["reasons"].append(
         f"{why}: licensed-app-only format; this open-source workflow "
-        "cannot run it (RESEARCH §15.1/§16.3)")
+        "cannot run it")
     report["needs"] = [
         "the vendor's own licensed app on suitable hardware, or an "
         "open-format equivalent model"]

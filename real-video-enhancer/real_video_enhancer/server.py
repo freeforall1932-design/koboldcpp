@@ -130,14 +130,22 @@ UI_HTML = """<!DOCTYPE html>
 <div style="font-size:12px;color:#a1a1aa">Lint a render plan, then build the
 rve-backend.py command or the plain FFmpeg encode command (the plan
 builder itself renders nothing). The drive-thru section below does
-process uploads on this slot's host (see PLAN.md §10).</div></header>
+process uploads on this slot's host (see PLAN.md §10).</div>
+<div style="margin-top:8px;max-width:340px">
+ <label>Slot token (optional — only needed if the slot operator started this slot with --token; leave blank otherwise)</label>
+ <input id="token" type="password" placeholder="optional">
+</div>
+<div style="margin-top:10px">
+ <button id="tplVideoBtn" type="button">Video template</button>
+ <button id="tplImageBtn" class="secondary" type="button">Picture template</button>
+ <span id="tplHint" style="font-size:12px;color:#a1a1aa">Video template: plan builder + drive-thru with interpolation, upscaling and encoding.</span>
+</div></header>
 <main>
- <section class="card">
-  <label>Slot token (only if the slot was started with one)</label>
-  <input id="token" type="password" placeholder="optional">
-  <label>Mode</label><select id="mode">
-    <option value="video">video (interpolate + upscale + encode)</option>
-    <option value="image">image (manga page / manhwa strip upscale)</option></select>
+ <section class="card tpl-video-only">
+  <label>Mode</label><select id="mode" data-descout="modeDesc">
+    <option value="video" data-desc="video — interpolate + upscale + encode">video</option>
+    <option value="image" data-desc="image — manga page / manhwa strip upscale">image</option></select>
+  <div id="modeDesc" class="hint">video — interpolate + upscale + encode</div>
   <label>Content type (chooses the model family: anime ≠ live-action ≠ manga/manhwa stills)</label>
   <select id="content_type"></select>
   <label>Output quality (auto CRF/CQ per encoder — there is no bitrate to set)</label>
@@ -157,7 +165,7 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
   <label>Scene detect threshold (lower = more sensitive cut detection; default 3.5)</label><input id="scene_detect_threshold" type="number" step="0.1" value="3.5">
   <label>Output container</label><select id="output_container">
     <option>mkv</option><option>mp4</option></select>
-  <label>Free disk GB (scratch)</label><input id="free_disk_gb" type="number" value="48">
+  <label>Free disk GB for scratch (auto-detected from this slot — override only if your render disk differs)</label><input id="free_disk_gb" type="number" step="1" min="0" placeholder="auto">
   <label>Input path (as the notebook sees it)</label>
   <input id="input" value="/tmp/rve_work/input.mp4">
   <label>Output path</label><input id="output" value="/tmp/rve_work/output.mkv">
@@ -169,7 +177,7 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
   <details><summary>How to read the numbers (speed / quality / scale / versions)</summary>
   <div id="numberingGuide">loading numbering guide from /api/presets…</div></details>
  </section>
- <section class="card"><label>Result</label><pre id="out">Pick options and press Lint plan.</pre></section>
+ <section class="card tpl-video-only"><label>Result</label><pre id="out">Pick options and press Lint plan.</pre></section>
 </main>
 <section class="card" style="margin:0 16px 16px">
  <h2 style="font-size:15px;margin:0 0 4px;color:#a3e635">Drive-thru: upload → process → download</h2>
@@ -182,44 +190,53 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
   <button class="secondary" data-profile="manhwa" type="button">Manhwa strips</button>
   <button class="secondary" data-profile="balanced" type="button">Balanced default</button>
  </div>
- <label>Stage order (which step runs first when both steps are on)</label><select id="driveStageOrder">
-   <option value="interpolate_first" selected>Step 1 interpolate → Step 2 upscale (default: cheaper, motion from original pixels)</option>
-   <option value="upscale_first">Step 1 upscale → Step 2 interpolate (sharper frames feed motion estimation; costlier; FFmpeg template path)</option></select>
+ <div class="tpl-video-only">
+ <label>Stage order (which step runs first when both steps are on)</label><select id="driveStageOrder" data-descout="driveStageOrderDesc">
+   <option value="interpolate_first" selected data-desc="Step 1 interpolate → Step 2 upscale (default: cheaper, motion from original pixels)">interpolate first (default)</option>
+   <option value="upscale_first" data-desc="Step 1 upscale → Step 2 interpolate (sharper frames feed motion estimation; costlier; FFmpeg template path)">upscale first</option></select>
+ <div id="driveStageOrderDesc" class="hint">Step 1 interpolate → Step 2 upscale (default: cheaper, motion from original pixels)</div>
+ </div>
  <label>File (video: mp4/mkv/mov/webm/avi/m4v · image: png/jpg/webp/bmp)</label>
  <input id="driveFile" type="file">
+ <div class="tpl-video-only">
  <h3 style="font-size:14px;margin:14px 0 4px;color:#a3e635">Step 1 — Frame interpolation (new frames in between)</h3>
  <div class="hint">Traditional = FFmpeg minterpolate: motion-compensated blending on CPU, no learned model (NOT RIFE). AI = RIFE/GMFSS learned-flow model via the RVE backend (picked in the plan-builder select above).</div>
- <label>Frame interpolation (video only)</label><select id="driveInterpMode">
-   <option value="none">none — keep the input frame rate</option>
+ <label>Frame interpolation (video only)</label><select id="driveInterpMode" data-descout="driveInterpModeDesc">
+   <option value="none" data-desc="none — keep the input frame rate">none</option>
    <optgroup label="Traditional">
-   <option value="ffmpeg">ffmpeg minterpolate — CPU motion-compensated ×factor (works on any ffmpeg host; NOT RIFE)</option>
+   <option value="ffmpeg" data-desc="ffmpeg minterpolate — CPU motion-compensated ×factor (works on any ffmpeg host; NOT RIFE)">ffmpeg minterpolate</option>
    </optgroup>
    <optgroup label="AI model">
-   <option value="rve">RVE model (RIFE/GMFSS/GIMMVFI from the plan-builder select) — needs an RVE backend on this slot, see backend line</option>
+   <option value="rve" data-desc="RVE model (RIFE/GMFSS/GIMMVFI from the plan-builder select) — needs an RVE backend on this slot, see backend line">RVE model (RIFE/GMFSS)</option>
    </optgroup></select>
+ <div id="driveInterpModeDesc" class="hint">none — keep the input frame rate</div>
  <label>Interpolation factor (frame-rate multiplier: 2× turns 24fps into 48fps, 3× → 72, 4× → 96)</label><select id="driveInterpFactor">
    <option value="2" selected>2×</option><option value="3">3×</option><option value="4">4×</option></select>
  <input id="driveInterpFactorRange" type="range" min="2" max="4" step="1" value="2"> <span id="driveInterpFactorRangeVal" style="font-size:12px;color:#a1a1aa">2×</span>
+ </div>
  <h3 style="font-size:14px;margin:14px 0 4px;color:#a3e635">Step 2 — Upscaling (bigger / sharper pixels)</h3>
  <div class="hint">Traditional = lanczos resampling: bigger pixels, no new detail invented. AI = learned SR model below: plausible detail synthesized by a trained model (needs a configured backend).</div>
- <label>Scale (upscale magnification: 2× = double width/height; bigger = slower + larger file, not automatically better)</label><select id="driveScale">
+ <label>Scale (upscale magnification: 2× = double width/height; bigger = slower + larger file, not automatically better)</label><select id="driveScale" data-descout="driveScaleDesc">
    <optgroup label="Traditional — lanczos resampling (bigger pixels, no new detail invented)">
-   <option value="1">1× — no upscale (same size)</option><option value="2" selected>2× — double width/height</option><option value="3">3× — triple width/height</option><option value="4">4× — quadruple width/height (slowest, biggest)</option>
+   <option value="1" data-desc="1× — no upscale (same size)">1×</option><option value="2" selected data-desc="2× — double width/height">2×</option><option value="3" data-desc="3× — triple width/height">3×</option><option value="4" data-desc="4× — quadruple width/height (slowest, biggest)">4×</option>
    </optgroup></select>
+ <div id="driveScaleDesc" class="hint">2× — double width/height</div>
  <input id="driveScaleRange" type="range" min="1" max="4" step="1" value="2"> <span id="driveScaleRangeVal" style="font-size:12px;color:#a1a1aa">2×</span>
- <label>Content type (anime/live-action/manga/manhwa — auto-suggests the model family below)</label><select id="driveContent">
-   <option value="auto">auto — general defaults</option>
-   <option value="anime">anime — cel animation (GMFSS/RIFE-4.22 + AnimeJaNai/ModernSpanimation)</option>
-   <option value="live-action">live-action — real footage (RIFE-4.18/GIMMVFI + Nomos/BHI)</option>
-   <option value="manga">manga — B&W pages, stills (sharp line-art models)</option>
-   <option value="manhwa">manhwa — colour webtoon strips, stills (slice with strip_height)</option></select>
+ <label>Content type (anime/live-action/manga/manhwa — auto-suggests the model family below)</label><select id="driveContent" data-descout="driveContentDesc">
+   <option value="auto" data-desc="auto — general defaults">auto</option>
+   <option value="anime" data-desc="anime — cel animation (GMFSS/RIFE-4.22 + AnimeJaNai/ModernSpanimation)">anime</option>
+   <option value="live-action" data-desc="live-action — real footage (RIFE-4.18/GIMMVFI + Nomos/BHI)">live-action</option>
+   <option value="manga" data-desc="manga — B&W pages, stills (sharp line-art models)">manga</option>
+   <option value="manhwa" data-desc="manhwa — colour webtoon strips, stills (slice with strip_height)">manhwa</option></select>
+ <div id="driveContentDesc" class="hint">auto — general defaults</div>
  <label>Learned upscale model (specific model for this content; needs a configured backend/upscaler on this slot — see backend line)</label>
  <select id="driveUpscaleModel"></select>
  <div id="driveModelHint" style="font-size:12px;color:#a1a1aa">KoboldCpp-style pick-and-load: when a backend is configured on this slot, picking a model loads it by name at job start (the backend fetches the weights then — no upload needed). Without a backend, learned picks are greyed out below; the FFmpeg paths still run.</div>
  <div id="driveModelDesc" style="font-size:12px;color:#a1a1aa;margin-top:4px">Pick a model to see what it excels at, its limits, and its direct download link.</div>
- <label>Model source (default: open-source runbook models above)</label><select id="driveModelSource">
-   <option value="open_source" selected>Open-source / runbook model (default) — licence-clean weights this workflow can run</option>
-   <option value="custom_file">My own model file — check compatibility first (upload a file below)</option></select>
+ <label>Model source (default: open-source runbook models above)</label><select id="driveModelSource" data-descout="driveModelSourceDesc">
+   <option value="open_source" selected data-desc="Open-source / runbook model (default) — licence-clean weights this workflow can run">open-source / runbook model (default)</option>
+   <option value="custom_file" data-desc="My own model file — check compatibility first (upload a file below)">my own model file (check first)</option></select>
+ <div id="driveModelSourceDesc" class="hint">Open-source / runbook model (default) — licence-clean weights this workflow can run</div>
  <div id="byoModel" style="display:none;border:1px dashed #52525b;border-radius:6px;padding:10px;margin-top:6px">
   <label>Pick a model file to check (.pth/.pt/.onnx/.safetensors/ncnn .param+.bin; proprietary app files like Topaz .tz or TensorRT .engine will be reported incompatible)</label>
   <input id="modelFile" type="file">
@@ -227,14 +244,19 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
   <pre id="modelProbeOut" style="font-size:12px;white-space:pre-wrap">No file checked yet. The check reads headers only — the file is never executed, never stored, and is discarded after probing. Only upload files you have the legal right to use.</pre>
   <div style="font-size:12px;color:#a1a1aa;margin-top:4px">Offline own-file path: if the check says compatible, keep that file on this host (e.g. your Colab Drive folder) and point your configured backend / operator upscaler command at it — that is how your own model runs, fully offline from the slot's side.</div>
  </div>
- <label>Output quality (auto CRF/CQ per encoder, e.g. AV1 high = CRF 18 — no bitrate to set)</label><select id="driveQuality">
-   <option value="high">high — lowest CRF/CQ + slowest preset (biggest, slowest)</option>
-   <option value="balanced" selected>balanced — template defaults (CRF 18 · NVENC p4/CQ 19)</option>
-   <option value="compact">compact — higher CRF/CQ + faster preset (smaller, faster)</option></select>
+ <div class="tpl-video-only">
+ <label>Output quality (auto CRF/CQ per encoder, e.g. AV1 high = CRF 18 — no bitrate to set)</label><select id="driveQuality" data-descout="driveQualityDesc">
+   <option value="high" data-desc="high — lowest CRF/CQ + slowest preset (biggest, slowest)">high</option>
+   <option value="balanced" selected data-desc="balanced — template defaults (CRF 18 · NVENC p4/CQ 19)">balanced</option>
+   <option value="compact" data-desc="compact — higher CRF/CQ + faster preset (smaller, faster)">compact</option></select>
+ <div id="driveQualityDesc" class="hint">balanced — template defaults (CRF 18 · NVENC p4/CQ 19)</div>
  <label>Video/audio/subtitle presets (same labelled selects as the plan builder above)</label>
  <div class="hint">Your picks above are reused for drive-thru video jobs.</div>
+ </div>
+ <div class="tpl-image-only" style="display:none">
  <label>Image output format (image uploads)</label><select id="driveFormat">
    <option>png</option><option>webp</option><option>jpg</option></select>
+ </div>
  <div><button id="driveBtn">Upload &amp; process</button></div>
  <label>Progress</label>
  <progress id="driveProg" value="0" max="100" style="width:100%"></progress>
@@ -254,7 +276,8 @@ function fill(id, values, current){
     const val=isObj?v.value:v;
     const o=document.createElement("option");
     o.value=(val==="null"||val===null)?"none":val;
-    o.textContent=isObj?v.label:String(val);
+    o.textContent=String(val);
+    if(isObj&&v.label)o.title=v.label;
     if(val===current)o.selected=true;
     el.append(o);}
 }
@@ -274,10 +297,41 @@ function fillAI(id, noneLabel, models, current){
     const val=isObj?v.value:v;
     const o=document.createElement("option");
     o.value=(val==="null"||val===null)?"none":val;
-    o.textContent=isObj?v.label:String(val);
+    o.textContent=String(val);
+    if(isObj&&v.label)o.title=v.label;
     if(val===current)o.selected=true;
     g.append(o);}
   el.append(g);
+}
+// Short option text, description follows the choice: a select with
+// data-descout shows the selected option's data-desc in the div
+// below it (updates on change, including profile-button picks,
+// which dispatch change via setSel/setVal).
+function wireFollowers(){
+  document.querySelectorAll("select[data-descout]").forEach(sel=>{
+    const out=document.getElementById(sel.dataset.descout);
+    if(!out)return;
+    const upd=()=>{const o=sel.options[sel.selectedIndex];
+      out.textContent=o?(o.getAttribute("data-desc")||o.textContent):"";};
+    sel.addEventListener("change",upd); upd();
+  });
+}
+// Two distinct templates on one slot: Video (plan builder +
+// interpolation/encoding drive rows) vs Picture (still-image
+// drive rows). Hidden rows stay in the DOM, so drive submits and
+// profile picks keep working in either template.
+function setTemplate(t){
+  const video=t==="video";
+  document.querySelectorAll(".tpl-video-only").forEach(el=>{el.style.display=video?"":"none";});
+  document.querySelectorAll(".tpl-image-only").forEach(el=>{el.style.display=video?"none":"";});
+  const vb=document.getElementById("tplVideoBtn"),
+        ib=document.getElementById("tplImageBtn"),
+        hint=document.getElementById("tplHint");
+  if(vb)vb.className=video?"":"secondary";
+  if(ib)ib.className=video?"secondary":"";
+  if(hint)hint.textContent=video?
+    "Video template: plan builder + drive-thru with interpolation, upscaling and encoding.":
+    "Picture template: still-image upscaling (manga/manhwa) — upload a picture, get it back bigger/sharper.";
 }
 async function api(path, body){
   const h={"Content-Type":"application/json"};
@@ -342,6 +396,10 @@ $("encodeBtn").onclick=async()=>{
   fillAI("interpolate_model","none — no interpolation model",j.interpolate_models_labeled||j.interpolate_models,"rife4.25.pkl");
   fillAI("upscale_model","none — no upscale model (no scale filter)",j.upscale_models_labeled||j.upscale_models,"2x_AnimeJaNai_V2_Compact_36k.pth");
   fill("scene_detect_method",j.scene_detect_methods_labeled||j.scene_detect_methods,"pyscenedetect");
+  // Free scratch disk is auto-detected from this slot (presets
+  // free_disk_gb_auto); prefilled once, still editable.
+  const fdEl=$("free_disk_gb");
+  if(fdEl&&j.free_disk_gb_auto!=null&&!fdEl.value)fdEl.value=Math.round(j.free_disk_gb_auto);
   // Per-model detail cards (§21): what each model excels at, its
   // limits, and the direct download URL it loads from online.
   const __upDetail={}, __inDetail={};
@@ -528,6 +586,11 @@ function tieRange(rangeId, selId, valId){
 }
 tieRange("driveScaleRange","driveScale","driveScaleRangeVal");
 tieRange("driveInterpFactorRange","driveInterpFactor","driveInterpFactorRangeVal");
+wireFollowers();
+setTemplate("video");
+{const vb=document.getElementById("tplVideoBtn"), ib=document.getElementById("tplImageBtn");
+ if(vb)vb.addEventListener("click",()=>setTemplate("video"));
+ if(ib)ib.addEventListener("click",()=>setTemplate("image"));}
 // --- pre-configured profiles: set content + sliders + quality -----
 // (content change also fires the model auto-suggest, honouring the
 // backend gating above; manual tweaks afterwards stay manual.)
@@ -949,6 +1012,13 @@ class _Handler(BaseHTTPRequestHandler):
             payload["learned_models_runnable"] = bool(
                 getattr(self._slot.drive, "backend_py", None)
                 or getattr(self._slot.drive, "upscale_command", None))
+            # Auto free scratch disk (measured on this slot's jobs
+            # dir) so the plan builder never needs a hand-typed guess.
+            try:
+                payload["free_disk_gb_auto"] = round(
+                    shutil.disk_usage(self._slot.drive.root).free / 1e9, 1)
+            except OSError:
+                payload["free_disk_gb_auto"] = None
             self._json(200, payload)
         elif path == "/api/drive/info":
             self._json(200, self._slot.drive.info())
