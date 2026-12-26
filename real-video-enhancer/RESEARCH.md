@@ -488,3 +488,103 @@ video on a Windows desktop through Lossless Scaling for viewing —
 documented as a tip, not code (backlog V-17). DLSS integration is the
 same answer a fortiori: an engine-render-loop SDK, not a batch video
 filter.
+
+## 15. VideoProc-class commercial tools + the open models behind the same jobs (2026-12-25, owner question)
+
+Owner asked about the AI models used for frame generation /
+interpolation and upscaling "like VideoProc" uses. §14 covered
+realtime display tools (DLSS, Lossless Scaling); this section covers
+the *file-processing* commercial tools — the same arena as this
+template — and which open models do the same jobs reusably.
+
+### 15.1 What VideoProc (and Topaz) actually ship
+
+**VideoProc Converter AI** (Digiarty; Windows/macOS; all processing
+local, no credits/cloud) ships four proprietary super-resolution
+models — **Gen Detail** (detail/sharpness), **Real Smooth**
+(denoise/restore), **Anime**, and **Zyxt** (lightweight, older GPUs) —
+with the current V3 generation claiming 40–80% faster inference than
+its predecessors; frame interpolation by deep-learning motion
+estimation at ×2–×5 multipliers (marketing figures run to 480 fps
+output) with scene-change skip and slow-motion modes; GPU execution
+via CUDA/Vulkan/OpenCL. Digiarty's own benchmark figure is ~20.5 fps
+for 480p→2× Gen Detail on an RTX 3060 Ti. Architecture and weights
+are unpublished; "30+ AI models" across the suite are product names,
+not downloadable components
+([VideoProc AI feature page](https://www.videoproc.com/video-converting-software/feature-ai-enhancer-for-editor.htm);
+[SLR Lounge V9 coverage, Dec 2026](https://www.slrlounge.com/improve-low-quality-and-old-photos-and-videos-with-videoproc-v9-new-get-xmas-deal-for-less-than-40/)).
+
+**Topaz Video AI** follows the identical pattern: proprietary named
+models — Proteus (upscale; Proteus Natural is a deliberately
+parameter-free fixed 2×), Artemis, Gaia, Nyx (denoise), the Starlight
+line (diffusion), and for interpolation **Apollo** (motion-compensated,
+ tuned for exact 2×/4×/8×; Apollo Fast cheaper) and **Chronos**
+(general frame-rate conversion / moderate slow motion)
+([Topaz models compared, 2026](https://invideo.io/blog/topaz-video-enhancement-models/)).
+Closed, license-bound, app-internal — in both cases there is no
+public CLI/SDK for batch automation that we could find, and nothing
+to embed.
+
+One documented external-control path exists: VideoProc V9's built-in
+**MCP server** (per Digiarty's official FAQ) lets MCP clients (Claude
+Code, Codex, Cursor…) drive a *locally installed, licensed* VideoProc
+on the user's own Windows/Mac. That is remote-controlling the user's
+desktop app while it runs — not a component this headless Linux/
+Colab template can ship, license-check, or execute, and it is
+unverified locally. Verdict: **evaluated — no integration** (same
+class as V-17, different reason: §14's tools were realtime-display;
+these are closed file-tools).
+
+### 15.2 The open models that do the same jobs (what is reusable)
+
+Interpolation (offline VFI — gaming "frame generation" is §13.3/§14):
+
+- Already wired via the RVE backend: RIFE 4.18/4.22/4.25/4.6/4.7,
+  GMFSS/GMFSS_PRO.
+- Open but outside the runbook's verified enums (§13.1): FILM,
+  IFRNet, AMT, STMFNet/FLAVR, GIMM-VFI, Tariff, DRBA — reachable only
+  as operator-supplied external backends (V-15), never silently
+  substituted.
+- Diffusion-based VFI remains research-grade; unnecessary for file
+  interpolation at current quality/speed.
+
+Upscaling / video super-resolution:
+
+- Per-frame GAN (the wired class): Real-ESRGAN lineage; the runbook's
+  AnimeJaNai/ModernSpanimation are SPAN-class descendants.
+- Video-native GAN: BasicVSR++/RealBasicVSR, AnimeSR (§13.2) —
+  temporally stable, outside the runbook; V-15.
+- Transformer still-image SR: SwinIR/HAT — strong stills, heavy;
+  hostable via the image-mode operator command, not video-first.
+- **One-step diffusion VSR (the 2025–26 wave):** SeedVR2 (ByteDance;
+  Apache-2.0 code *and* weights; 3B/7B; ComfyUI-native since mid-2026;
+  community GGUF/FP8 + BlockSwap builds squeeze it onto ≤8 GB VRAM at
+  a large speed cost, while the paper's full-precision peak at
+  768×1408 is 52.9 GB) and FlashVSR (Wan2.1-1.3B distilled student;
+  Tiny variant 11.1 GB peak and ~17 fps at 768×1408 — on an **A100**,
+  per its authors) ([FlashVSR paper](https://arxiv.org/abs/2510.12747);
+  [SeedVR2 ComfyUI model card](https://huggingface.co/numz/SeedVR2_comfyUI)).
+  Strengths: damaged, heavily compressed, very-low-resolution
+  live-action footage. Risks: generative texture invention
+  (oversharpening lightly degraded input is reported), no
+  anime-specialised variant — cel line boil/wobble unmeasured — and
+  a Colab-T4-class (16 GB, far slower than an A100) feasibility
+  question nobody has answered yet. Research tier: backlog V-18 must
+  produce a short-clip T4/Kaggle measurement + anime line-art check
+  before any backend wiring, and `estimate.py` has no diffusion VRAM
+  profile to offer today.
+
+### 15.3 Where we stand vs VideoProc-class tools
+
+| | This template | VideoProc / Topaz |
+|---|---|---|
+| Output | enhanced **file** | enhanced **file** (same arena) |
+| Runs where | browser drive-thru / Colab slot, no install, free | licensed desktop app, user's own GPU |
+| Speed | T4 unmeasured (V-16); cannot beat a local 3060 Ti-class app | fast (vendor figures, §15.1) |
+| Anime/manga | anime-specialised open models + strip slicing | VideoProc has an "Anime" model; Topaz is generic |
+| Models | open weights, labeled, operator-extensible | closed, vendor-tuned, named |
+| Automation | CLI/API/drive-thru, scriptable | GUI (+ V9 MCP on the user's own machine) |
+
+Honest line: on a decent local GPU those apps are easier and faster;
+ours is the free, no-install, anime-aware, scriptable route — not a
+quality-superiority claim. Any measured comparison is V-16/V-18 work.
