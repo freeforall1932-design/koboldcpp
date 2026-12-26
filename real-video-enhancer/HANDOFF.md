@@ -385,5 +385,30 @@ is compatible like open models. Shipped check-only:
   the right to use; VideoProc/Topaz weights will report
   `proprietary_locked` by design (§15.1/§16.3/§17); running a checked
   file still uses RVE-by-name or the operator command.
-- Tests: 210 green (190 + 20 new in `tests/test_model_probe.py`:
-  probe units per format, CLI, live HTTP endpoint/UI/presets).
+- Tests: 210 green at that point (190 + 20 new in
+  `tests/test_model_probe.py`: probe units per format, CLI, live
+  HTTP endpoint/UI/presets); 213 after §16.
+
+## 16. KoboldCpp-style picking UX (2026-12-25, owner request)
+
+Owner wanted §19 tightened: load-by-picking like original
+KoboldCpp, offline BYO, pre-configured settings tied to
+multiple-choice + sliders.
+
+- Drive-thru page: **profile buttons** (Anime polish / Live-action
+  restore / Manga stills / Manhwa strips / Balanced default) set
+  content + scale + quality + interpolation mode/factor in one
+  click (content still fires the guarded model auto-suggest).
+- **Sliders tied two-way** to the scale and interpolation-factor
+  selects (ids unchanged; labels keep the number decoding).
+- **Gating:** `/api/presets` carries `learned_models_runnable`
+  (slot started with `backend_py`/`upscale_command`); when false
+  the drive learned-upscale options are disabled with an explained
+  hint instead of refusing at upload. Plan-builder picks stay
+  ungated (dry-run command building). Server-side 400 refusals
+  unchanged as backstop.
+- BYO panel gained the offline-path note (checked file lives on
+  host/Drive, backend/operator command runs it; probe uploads
+  still discarded, §17).
+- Tests: 213 green (210 + 3 in `tests/test_drive_thru.py`
+  `TestDrivePickingUX*`: gating flag both ways, page markers).

@@ -436,5 +436,37 @@ class TestDriveThruLive(SlotFixture):
         self.assertEqual((info["width"], info["height"]), (640, 400))
 
 
+class TestDrivePickingUX(SlotFixture):
+    """KoboldCpp-style picking (§19/§20): tied sliders, one-click
+    profiles, and learned-model gating on /api/presets."""
+
+    def test_presets_gate_learned_models_when_unconfigured(self):
+        status, _h, raw = http(self.base, "GET", "/api/presets")
+        self.assertEqual(status, 200)
+        payload = json.loads(raw)
+        self.assertIs(payload["learned_models_runnable"], False)
+
+    def test_page_has_tied_sliders_profiles_and_hint(self):
+        status, _h, raw = http(self.base, "GET", "/")
+        self.assertEqual(status, 200)
+        html = raw.decode()
+        for marker in ("driveScaleRange", "driveInterpFactorRange",
+                       "driveModelHint", 'data-profile="anime"',
+                       'data-profile="live-action"',
+                       "learned_models_runnable", "tieRange",
+                       "PROFILES", "Offline own-file path"):
+            self.assertIn(marker, html)
+
+
+class TestDrivePickingUXConfigured(SlotFixture):
+    slot_kwargs = {"upscale_command": "upscaler -i {input} -o {output}"}
+
+    def test_presets_report_learned_models_runnable(self):
+        status, _h, raw = http(self.base, "GET", "/api/presets")
+        self.assertEqual(status, 200)
+        payload = json.loads(raw)
+        self.assertIs(payload["learned_models_runnable"], True)
+
+
 if __name__ == "__main__":
     unittest.main()

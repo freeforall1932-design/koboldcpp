@@ -172,10 +172,19 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
 <section class="card" style="margin:0 16px 16px">
  <h2 style="font-size:15px;margin:0 0 4px;color:#a3e635">Drive-thru: upload → process → download</h2>
  <div id="driveInfo" style="font-size:12px;color:#a1a1aa">checking backend…</div>
+ <div style="margin-top:6px">
+  <span style="font-size:12px;color:#a1a1aa">Pre-configured profiles — one click sets content + model + sliders + quality together (tweak anything after):</span>
+  <button class="secondary" data-profile="anime" type="button">Anime polish</button>
+  <button class="secondary" data-profile="live-action" type="button">Live-action restore</button>
+  <button class="secondary" data-profile="manga" type="button">Manga stills</button>
+  <button class="secondary" data-profile="manhwa" type="button">Manhwa strips</button>
+  <button class="secondary" data-profile="balanced" type="button">Balanced default</button>
+ </div>
  <label>File (video: mp4/mkv/mov/webm/avi/m4v · image: png/jpg/webp/bmp)</label>
  <input id="driveFile" type="file">
  <label>Scale (upscale magnification: 2× = double width/height; bigger = slower + larger file, not automatically better)</label><select id="driveScale">
    <option value="1">1× — no upscale (same size)</option><option value="2" selected>2× — double width/height</option><option value="3">3× — triple width/height</option><option value="4">4× — quadruple width/height (slowest, biggest)</option></select>
+ <input id="driveScaleRange" type="range" min="1" max="4" step="1" value="2"> <span id="driveScaleRangeVal" style="font-size:12px;color:#a1a1aa">2×</span>
  <label>Content type (anime/live-action/manga/manhwa — auto-suggests the model family below)</label><select id="driveContent">
    <option value="auto">auto — general defaults</option>
    <option value="anime">anime — cel animation (GMFSS/RIFE-4.22 + AnimeJaNai/ModernSpanimation)</option>
@@ -184,6 +193,7 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
    <option value="manhwa">manhwa — colour webtoon strips, stills (slice with strip_height)</option></select>
  <label>Learned upscale model (specific model for this content; needs a configured backend/upscaler on this slot — see backend line)</label>
  <select id="driveUpscaleModel"></select>
+ <div id="driveModelHint" style="font-size:12px;color:#a1a1aa">KoboldCpp-style pick-and-load: when a backend is configured on this slot, picking a model loads it by name at job start (the backend fetches the weights then — no upload needed). Without a backend, learned picks are greyed out below; the FFmpeg paths still run.</div>
  <label>Model source (default: open-source runbook models above)</label><select id="driveModelSource">
    <option value="open_source" selected>Open-source / runbook model (default) — licence-clean weights this workflow can run</option>
    <option value="custom_file">My own model file — check compatibility first (upload a file below)</option></select>
@@ -192,6 +202,7 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
   <input id="modelFile" type="file">
   <div><button id="modelProbeBtn" class="secondary">Check model file</button></div>
   <pre id="modelProbeOut" style="font-size:12px;white-space:pre-wrap">No file checked yet. The check reads headers only — the file is never executed, never stored, and is discarded after probing. Only upload files you have the legal right to use.</pre>
+  <div style="font-size:12px;color:#a1a1aa;margin-top:4px">Offline own-file path: if the check says compatible, keep that file on this host (e.g. your Colab Drive folder) and point your configured backend / operator upscaler command at it — that is how your own model runs, fully offline from the slot's side.</div>
  </div>
  <label>Output quality (auto CRF/CQ per encoder, e.g. AV1 high = CRF 18 — no bitrate to set)</label><select id="driveQuality">
    <option value="high">high — lowest CRF/CQ + slowest preset (biggest, slowest)</option>
@@ -205,6 +216,7 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
    <option value="rve">RVE model (RIFE/GMFSS/GIMMVFI from the plan-builder select) — needs an RVE backend on this slot, see backend line</option></select>
  <label>Interpolation factor (frame-rate multiplier: 2× turns 24fps into 48fps, 3× → 72, 4× → 96)</label><select id="driveInterpFactor">
    <option value="2" selected>2×</option><option value="3">3×</option><option value="4">4×</option></select>
+ <input id="driveInterpFactorRange" type="range" min="2" max="4" step="1" value="2"> <span id="driveInterpFactorRangeVal" style="font-size:12px;color:#a1a1aa">2×</span>
  <label>Image output format (image uploads)</label><select id="driveFormat">
    <option>png</option><option>webp</option><option>jpg</option></select>
  <div><button id="driveBtn">Upload &amp; process</button></div>
@@ -274,6 +286,18 @@ $("encodeBtn").onclick=async()=>{
   fill("content_type",j.content_types_labeled||["auto"],"auto");
   fill("quality",j.quality_tiers_labeled||["balanced"],"balanced");
   fill("driveUpscaleModel",[{value:"none",label:"none — no learned upscale model (lanczos/scale only depends on path)"},...(j.upscale_models_labeled||j.upscale_models)],"none");
+  // KoboldCpp-style honesty: learned picks are only offered when this
+  // slot can actually load them (backend/operator configured at start);
+  // otherwise grey them out instead of refusing at upload time.
+  if(j.learned_models_runnable===false){
+    const up=$("driveUpscaleModel");
+    if(up){
+      [...up.options].forEach(o=>{ if(o.value!=="none") o.disabled=true; });
+      up.value="none";
+    }
+    const hint=$("driveModelHint");
+    if(hint) hint.textContent="No backend/upscaler is configured on this slot, so learned models are greyed out (selecting one would be refused). Start the slot with an RVE backend or operator upscaler configured and they become pick-and-load by name; FFmpeg scale/minterpolate paths run as-is.";
+  }
   fill("backend",j.backends_labeled||j.backends,"pytorch");
   fill("video_encoder",j.video_encoders_labeled||j.video_encoder_presets,"libx264");
   fill("audio_encoder",j.audio_encoders_labeled||j.audio_encoder_presets,"copy_audio");
@@ -422,6 +446,49 @@ $d("modelProbeBtn").onclick=async()=>{
     out.textContent=JSON.stringify(j,null,2);
   }catch(e){ out.textContent="check failed: "+e; }
 };
+// --- sliders tied two-way to the multiple-choice selects ----------
+function tieRange(rangeId, selId, valId){
+  const r=$d(rangeId), s=$d(selId), v=$d(valId);
+  if(!r||!s) return;
+  const sync=()=>{ if(v) v.textContent=s.value+"×"; r.value=s.value; };
+  r.addEventListener("input",()=>{ s.value=r.value; sync(); });
+  s.addEventListener("change",sync);
+  sync();
+}
+tieRange("driveScaleRange","driveScale","driveScaleRangeVal");
+tieRange("driveInterpFactorRange","driveInterpFactor","driveInterpFactorRangeVal");
+// --- pre-configured profiles: set content + sliders + quality -----
+// (content change also fires the model auto-suggest, honouring the
+// backend gating above; manual tweaks afterwards stay manual.)
+function setSel(id,val){
+  const el=$d(id);
+  if(el&&val&&[...el.options].some(o=>o.value===val&&!o.disabled)){
+    el.value=val; el.dispatchEvent(new Event("change"));
+  }
+}
+function setVal(id,val){
+  const el=$d(id);
+  if(el&&[...el.options].some(o=>o.value===String(val)&&!o.disabled)){
+    el.value=String(val); el.dispatchEvent(new Event("change"));
+  }
+}
+const PROFILES={
+  anime:        {content:"anime",       scale:2, quality:"high",     interpMode:"ffmpeg", interpFactor:2},
+  "live-action":{content:"live-action", scale:2, quality:"high",     interpMode:"ffmpeg", interpFactor:2},
+  manga:        {content:"manga",       scale:2, quality:"high",     interpMode:"none",   interpFactor:2},
+  manhwa:       {content:"manhwa",      scale:2, quality:"high",     interpMode:"none",   interpFactor:2},
+  balanced:     {content:"auto",        scale:2, quality:"balanced", interpMode:"none",   interpFactor:2},
+};
+document.querySelectorAll("[data-profile]").forEach(btn=>{
+  btn.addEventListener("click",()=>{
+    const p=PROFILES[btn.dataset.profile]; if(!p) return;
+    setSel("driveContent",p.content);
+    setVal("driveScale",p.scale);
+    setSel("driveQuality",p.quality);
+    setSel("driveInterpMode",p.interpMode);
+    setVal("driveInterpFactor",p.interpFactor);
+  });
+});
 </script></body></html>
 """
 
@@ -796,7 +863,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, {"result": "RealVideoEnhancer",
                              "version": VERSION, "slot": SLOT_NAME})
         elif path == "/api/presets":
-            self._json(200, _presets_payload())
+            payload = _presets_payload()
+            # KoboldCpp-style pick-and-load gating (§19): the UI greys
+            # out learned-model picks unless this slot was started
+            # with a backend/operator upscaler that can load them.
+            payload["learned_models_runnable"] = bool(
+                getattr(self._slot.drive, "backend_py", None)
+                or getattr(self._slot.drive, "upscale_command", None))
+            self._json(200, payload)
         elif path == "/api/drive/info":
             self._json(200, self._slot.drive.info())
         elif path in ("/api/jobs", "/api/jobs/file"):

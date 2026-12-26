@@ -916,3 +916,41 @@ So in the intended deployment — Colab slot started with the backend
 configured through slot defaults — the experience is pick-and-run
 like KoboldCpp. In a bare template start, learned picks refuse
 cleanly until configured: the picker never lies about what ran.
+
+## 20. KoboldCpp-style picking: tied sliders, preset profiles, gated learned picks (2026-12-25, owner request)
+
+Owner asked for the §19 experience tightened toward the original
+KoboldCpp: load-by-picking (online fetch), everything offline for
+bring-your-own models, and pre-configured settings tied to
+multiple-choice controls and sliders. Implemented in the drive-thru
+page (no behaviour change to job validation — the server still
+refuses learned picks on an unconfigured slot as the backstop):
+
+- **Pre-configured profiles** — one-click buttons (*Anime polish*,
+  *Live-action restore*, *Manga stills*, *Manhwa strips*, *Balanced
+  default*) set content type, upscale scale, quality tier,
+  interpolation mode + factor together; the content pick also fires
+  the existing model auto-suggest. Manual tweaks afterwards stay
+  manual (the profile is a starting point, not a lock).
+- **Sliders tied to the multiple-choice selects** — scale (1×–4×)
+  and interpolation factor (2×–4×) each gained a range slider bound
+  two-way to its select (moving either moves the other; the select
+  labels keep decoding what the numbers mean).
+- **Pick-and-load gating** — `/api/presets` now reports
+  `learned_models_runnable` from the slot's start configuration.
+  When false, learned upscale options are greyed out in the
+  drive-thru dropdown with an explanatory hint instead of being
+  pickable-then-refused; when the slot was started with an RVE
+  backend / operator upscaler, picks load by name at job start
+  (backend fetches weights then — the online-load path, exactly as
+  the runbook's Colab flow already works). The plan-builder
+  dropdowns stay ungated: building/linting a command is dry-run
+  and must remain possible for elsewhere-Colab use.
+- **Offline BYO path clarified in-panel** — a checked-compatible
+  file stays on the host (e.g. Colab Drive) and is run by the
+  configured backend/operator command pointing at it; uploads to
+  the probe are still checked-then-discarded, never executed
+  (§17 guardrails unchanged).
+
+Tests: 213 green (210 + 3 picking-UX tests: gating flag both ways,
+page controls/profiles/sliders present).
