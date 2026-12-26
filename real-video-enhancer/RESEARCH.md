@@ -733,3 +733,42 @@ Topaz weight file will return `proprietary_locked`. The runnable
 equivalent is the open model doing the same job (AnimeJaNai /
 Real-ESRGAN-anime today; AnimeSR/BasicVSR++ via V-15; diffusion via
 V-18).
+
+**Addendum — extracted-weight claims assessed (2026-12-25).** Owner
+asked whether the third-party "extracted VideoProc weights" claim
+found during §15 research describes files compatible with this
+workflow, or just the same app weights. Per that archive's own
+description (read for this addendum; nothing downloaded or run):
+it is the app's local model stack unpacked by an unrelated uploader
+— 31 portable ONNX files plus ~1,508 serialized TensorRT engines
+(~53 GiB), and a small bundled NCNN set (anime SR, flownet frame
+interpolation, DeepFilterNet). Assessment per subset:
+
+- **TensorRT engines (the bulk): incompatible, technically.** They
+  are serialized per GPU series + runtime (RTX 30/40-class with
+  TensorRT 8.6.1; RTX 50-class with 10.9) and load only on matching
+  hardware — no T4-class engines are listed, so Colab is excluded
+  on hardware grounds alone, before licensing. Our probe already
+  reports `.engine/.trt/.plan` as `proprietary_locked`.
+- **ONNX subset: format-loadable in principle, still no-go.**
+  Portable ONNX (fixed ×1/×2/×4 SR, flownet interpolation) can be
+  opened by onnxruntime per the uploader's example, and our probe
+  would pass the *format* check for `.onnx` — but format-compatible
+  is not licence-cleared: the card shows no Digiarty license to use
+  the weights outside the app, provenance is extraction rather than
+  release, and the app's surrounding pipeline (tiling, pre/post
+  processing, temporal handling) is not part of the archive. The
+  template neither integrates nor runs such files; the report's
+  license note governs.
+- **Bundled NCNN (anime SR / flownet): same answer.** ncnn
+  containers are format-identical to open ncnn models, but these
+  are the vendor's weights without a vendor license.
+- **Topaz side:** community "download the models yourself" posts
+  describe fetching the app's own `.tz` files into Topaz's folder —
+  the same locked containers the probe blocks, not an alternative
+  release.
+
+So: the claimed files are substantially the weights the apps
+already give the owner — unpacked. The majority is hardware-locked
+anyway; the portable remainder fails on license/provenance, which
+is why the open-model route (§16.4) remains the workflow's answer.
