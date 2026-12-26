@@ -803,3 +803,16 @@ mechanically possible with TensorRT's builder — and remains
 licence-blocked for extracted vendor weights per the addendum above;
 hardware-compatibility engine modes exist but are opt-in build-time
 settings the vendor's prebuilt plans do not use.)
+
+**So does it work?** Three different answers — keep them separate:
+(1) The harvested TensorRT *plans* on a T4 — **no**: wrong
+architecture, the loader refuses them. (2) The extracted ONNX
+*weights* on a T4 via onnxruntime — format-loadable in principle,
+but untested here and licence-blocked (addendum above), so not a
+supported path. (3) The open models this template actually runs —
+**yes, by design**: PyTorch/ONNX/ncnn select kernels for the
+detected GPU and RVE's TensorRT backend compiles its engine on the
+T4 at runtime — precisely the step prebuilt plans skip. Honest
+status for (3): designed-to-work on T4-class hardware, live
+verification on a real Colab run still pending (CP-0/V-16), not yet
+proven.
