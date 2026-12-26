@@ -18,6 +18,9 @@ is the runnable half of that template:
   batch report + ``.cbz`` packing,
 * ``drive`` — drive-thru job engine (upload → process → download;
   FFmpeg template incl. minterpolate, or operator-configured RVE),
+* ``model_probe`` — check-only compatibility probe for bring-your-own
+  model files (open-source default; proprietary app weights report
+  incompatible and are never executed/stored),
 * ``server`` — Translator-shaped plan-builder + drive-thru slot on 5011,
 * ``config`` — strict ``--config`` handling (flag > file > default).
 
@@ -30,7 +33,7 @@ ffmpeg does; cloud (Colab/Kaggle) is one deployment profile among
 several, with its account rules unchanged when used.
 """
 
-from . import drive, estimate, image_upscale, lint, runbook
+from . import drive, estimate, image_upscale, lint, model_probe, runbook
 from .encode import (
     PRESET_TO_FFMPEG_ENCODER,
     CommandBuild,
@@ -47,6 +50,7 @@ from .encode import (
     smoke_encode,
 )
 from .image_upscale import build_image_upscale, make_cbz
+from .model_probe import probe_model_bytes, probe_model_file
 from .server import SLOT_NAME, VideoEnhancerSlot
 
 __version__ = "0.1.0"
@@ -66,6 +70,9 @@ __all__ = [
     "lint",
     "make_cbz",
     "minterpolate_filter",
+    "model_probe",
+    "probe_model_bytes",
+    "probe_model_file",
     "parse_frame_rate",
     "plan_to_ffmpeg_command",
     "quality_profile",

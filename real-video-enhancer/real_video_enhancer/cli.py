@@ -45,6 +45,7 @@ from pathlib import Path
 from . import encode as enc
 from . import image_upscale as img
 from . import lint as lint_mod
+from . import model_probe
 from . import runbook
 from .config import ConfigError, load_plan_defaults
 
@@ -289,6 +290,18 @@ def _cmd_probe(args) -> int:
     report["numbering_guide"] = dict(runbook.NUMBERING_GUIDE)
     print(json.dumps(report, indent=2))
     return 0 if report["available"] else 2
+
+
+def _cmd_model_probe(args) -> int:
+    path = Path(args.file)
+    if not path.is_file():
+        print(f"error: no such file: {path}", file=sys.stderr)
+        return 2
+    report = model_probe.probe_model_file(path, pair_path=args.pair)
+    print(json.dumps(report, indent=2))
+    # 0 = a verdict was reached (compatible or locked); the verdict
+    # itself is in the JSON. 2 stays reserved for usage errors.
+    return 0
 
 
 def _cmd_smoke(args) -> int:
@@ -767,6 +780,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("probe", help="report ffmpeg + NVENC preflight")
     p.add_argument("--ffmpeg", default=None, help="ffmpeg binary path")
     p.set_defaults(func=_cmd_probe)
+
+    p = sub.add_parser("model-probe", help="check-only compatibility "
+                                           "probe of a bring-your-own "
+                                           "model file (headers only; "
+                                           "never executed)")
+    p.add_argument("file", help="model file to probe "
+                                "(.pth/.pt/.onnx/.safetensors/ncnn)")
+    p.add_argument("--pair", default=None,
+                   help="sibling ncnn pair file (.bin for a .param, "
+                        "or .param for a .bin)")
+    p.set_defaults(func=_cmd_model_probe)
 
     p = sub.add_parser("smoke", help="live synthetic encode proof "
                                      "(testsrc clip, scaled re-encode)")

@@ -4,7 +4,7 @@
 side template: plan linter + RVE/FFmpeg command builders +
 `video-enhancer` CLI + plan-builder slot on port **5011**, **plus image
 upscaling for manga/manhwa** (still-image mode, tall-strip slicing,
-batch + `.cbz`). 190 tests green including live synthetic encode proofs
+batch + `.cbz`). 210 tests green including live synthetic encode proofs
 (video testsrc → 2× with NVENC-probe fallback; image strip
 320×2400 → verified 640×4800). **No GPU render has ever run**: no
 Colab/Kaggle session, no model downloaded, no upstream
@@ -67,7 +67,7 @@ video-enhancer verify -i in.mp4 -o out.mkv --scale 2 --fps-factor 2   # assert t
 video-enhancer image -i page.png -o page_2x.png --scale 2x            # manga page upscale (lanczos template)
 video-enhancer images ./chapter_pages -o ./upscaled --strip-height 2048 --archive chapter.cbz --execute
 video-enhancer-slot                         # plan-builder UI/API on http://127.0.0.1:5011
-python3 -m unittest discover -s tests -t .  # 190 tests (live encode skips only if no ffmpeg)
+python3 -m unittest discover -s tests -t .  # 210 tests (live encode skips only if no ffmpeg)
 ```
 
 **Drive-thru (the frontend half):** start `video-enhancer-slot`, open
@@ -104,8 +104,9 @@ versions…): see the page's numbering guide, [RESEARCH.md](RESEARCH.md)
 | `real_video_enhancer/cli.py` | `lint \| build \| encode \| probe \| smoke \| split \| concat` (dry-run by default) |
 | `real_video_enhancer/image_upscale.py` | Still-image builders: ffmpeg-lanczos upscale or a caller-supplied `{input}/{output}` upscaler command (realesrgan/waifu2x/…), tall-strip slicing with overlap + `vstack` stitch, batch listing, `.cbz` packing |
 | `real_video_enhancer/drive.py` | Drive-thru engine: spooled multipart uploads (disk, capped), single-worker job queue, enum-only job fields (content type, quality tier, specific models), ffmpeg-progress tracking with live ETA, cancel/delete; operator-configured RVE backend / upscaler only |
+| `real_video_enhancer/model_probe.py` | Bring-your-own model-file compatibility check (headers only — safetensors/PyTorch/ONNX/ncnn verdicts, runbook-name recognition; Topaz `.tz`/TensorRT engines report proprietary-locked; uploads discarded, never executed/stored) |
 | `real_video_enhancer/estimate.py` | Pre-flight workload/hazard heuristic (Colab-T4-class verdict, scratch/VRAM risk, sub-30 fps notes) attached to every drive job; learned-model time honestly unestimated |
-| `real_video_enhancer/server.py` | Slot on **5011**: `GET /` plan-builder + drive-thru page, `GET /api/extra/version`, `GET /api/presets`, `GET /api/drive/info`, `POST /api/lint\|/api/build\|/api/encode\|/api/image`, `POST/GET/DELETE /api/jobs` (+ `/file` download); Translator-shaped CORS + optional `X-Video-Enhancer-Token` auth |
+| `real_video_enhancer/server.py` | Slot on **5011**: `GET /` plan-builder + drive-thru page, `GET /api/extra/version`, `GET /api/presets`, `GET /api/drive/info`, `POST /api/lint\|/api/build\|/api/encode\|/api/image`, `POST /api/model-probe` (BYO model-file check), `POST/GET/DELETE /api/jobs` (+ `/file` download); Translator-shaped CORS + optional `X-Video-Enhancer-Token` auth |
 | `plans/` | Example plans: the two Dionysus video plans (anime 2× PyTorch; live-action 4K TensorRT two-GPU) + `manhwa-strip-2x.json` (image mode, strip-banded) |
 | `config.example.json` · `pyproject.toml` · `requirements.txt` | Strict `--config` (flag > file > default, unknown keys → exit 2); console scripts; **zero runtime dependencies** |
 | `.github/workflows/real-video-enhancer.yml` · last `colab.ipynb` cell | CI (incl. apt-ffmpeg so the live encode proof runs, not skips) · Colab launcher for the slot |

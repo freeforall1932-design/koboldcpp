@@ -359,6 +359,31 @@ drive-thru per-upload `upscale_model` honoured only where runnable
   files; latency-vs-fidelity; base-rate assumptions). External
   integration candidates are backlog V-15; first real run feeding
   measured numbers back is V-16.
-- Tests: 190 green (161 + 29 new incl. estimator rules, quality
-  profiles per encoder, content lint, `{model}` substitution, drive
-  refusals, live high-quality round-trip).
+- Tests: 190 green at that point (161 + 29 new incl. estimator rules,
+  quality profiles per encoder, content lint, `{model}` substitution,
+  drive refusals, live high-quality round-trip); 210 after §15.
+
+## 15. Bring-your-own model file probe (2026-12-25, owner request)
+
+Owner: default open-source; add a proprietary/custom slot — choosing
+it reveals upload/pick-a-file; check whether the given "model" file
+is compatible like open models. Shipped check-only:
+
+- `model_probe.py` — stdlib probe (safetensors header JSON, PyTorch
+  ZIP entry listing without unpickling, ONNX/ncnn recognition,
+  runbook-name recognition). Verdicts: `recognized_runbook_model`,
+  `compatible`, `compatible_with_caution` (pickle/pairing),
+  `proprietary_locked` (Topaz `.tz`, TensorRT engines),
+  `unknown`. Never loads/executes anything.
+- Slot: drive page **Model source** select (default `open_source`);
+  `custom_file` reveals the upload slot; `POST /api/model-probe`
+  spools under the drive cap, probes, and always discards.
+  `/api/presets` advertises `model_probe` formats/default.
+- CLI: `video-enhancer model-probe FILE [--pair NCNN_PAIR]`.
+- Colab: `'model_probe.py'` added to the slot cell's `PKG_FILES`.
+- Guardrail copy is in the UI + every report: only files you have
+  the right to use; VideoProc/Topaz weights will report
+  `proprietary_locked` by design (§15.1/§16.3/§17); running a checked
+  file still uses RVE-by-name or the operator command.
+- Tests: 210 green (190 + 20 new in `tests/test_model_probe.py`:
+  probe units per format, CLI, live HTTP endpoint/UI/presets).

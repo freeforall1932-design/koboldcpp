@@ -401,3 +401,17 @@ records the shipping decisions.)
    credible external candidates (AnimeSR/BasicVSR++, FILM/Fortuna)
    is backlog V-15, gated on a verified backend and per-model
    license checks — not promised as downloads.
+
+13. **Bring-your-own model files are checked, never trusted
+    (2026-12-25).** The drive-thru page defaults to open-source
+    runbook models; a "my own model file" option reveals an upload
+    slot whose only job is a compatibility verdict (`model_probe.py`:
+    header/entry-list inspection only — no unpickling, no graph
+    execution, uploads discarded after probing). Open formats
+    (safetensors, PyTorch, ONNX, ncnn pairs) report what backend or
+    operator command they would need; proprietary app containers
+    (Topaz `.tz`, TensorRT engines) report `proprietary_locked`.
+    Execution, when wanted, stays on the existing open paths (RVE
+    backend by name, operator upscaler command) — the probe is the
+    front door for evaluating external candidates (V-15), not a
+    loader, and the endpoint enqueues nothing.

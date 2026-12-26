@@ -66,6 +66,7 @@ from urllib.parse import parse_qs, urlparse
 from . import encode as enc
 from . import image_upscale as img
 from . import lint as lint_mod
+from . import model_probe
 from . import runbook
 from .drive import (
     DriveThru,
@@ -183,6 +184,15 @@ process uploads on this slot's host (see PLAN.md §10).</div></header>
    <option value="manhwa">manhwa — colour webtoon strips, stills (slice with strip_height)</option></select>
  <label>Learned upscale model (specific model for this content; needs a configured backend/upscaler on this slot — see backend line)</label>
  <select id="driveUpscaleModel"></select>
+ <label>Model source (default: open-source runbook models above)</label><select id="driveModelSource">
+   <option value="open_source" selected>Open-source / runbook model (default) — licence-clean weights this workflow can run</option>
+   <option value="custom_file">My own model file — check compatibility first (upload a file below)</option></select>
+ <div id="byoModel" style="display:none;border:1px dashed #52525b;border-radius:6px;padding:10px;margin-top:6px">
+  <label>Pick a model file to check (.pth/.pt/.onnx/.safetensors/ncnn .param+.bin; proprietary app files like Topaz .tz or TensorRT .engine will be reported incompatible)</label>
+  <input id="modelFile" type="file">
+  <div><button id="modelProbeBtn" class="secondary">Check model file</button></div>
+  <pre id="modelProbeOut" style="font-size:12px;white-space:pre-wrap">No file checked yet. The check reads headers only — the file is never executed, never stored, and is discarded after probing. Only upload files you have the legal right to use.</pre>
+ </div>
  <label>Output quality (auto CRF/CQ per encoder, e.g. AV1 high = CRF 18 — no bitrate to set)</label><select id="driveQuality">
    <option value="high">high — lowest CRF/CQ + slowest preset (biggest, slowest)</option>
    <option value="balanced" selected>balanced — template defaults (CRF 18 · NVENC p4/CQ 19)</option>
@@ -389,6 +399,29 @@ $d("driveBtn").onclick=async()=>{
   }catch(e){ $d("driveInfo").textContent="backend info unavailable (token?)"; }
 })();
 })();
+// --- bring-your-own model file: compatibility check only ---------
+// The file is probed (headers only) and discarded; it is never
+// executed or stored, and proprietary app weights report as
+// incompatible. Running a checked file still goes through the
+// open-source paths above (RVE model name / operator command).
+$d("driveModelSource").onchange=ev=>{
+  $d("byoModel").style.display=ev.target.value==="custom_file"?"block":"none";
+};
+$d("modelProbeBtn").onclick=async()=>{
+  const f=$d("modelFile").files[0];
+  const out=$d("modelProbeOut");
+  if(!f){ out.textContent="Pick a model file first."; return; }
+  const fd=new FormData(); fd.append("model",f);
+  const h={}; const t=$d("token").value.trim();
+  if(t) h["X-Video-Enhancer-Token"]=t;
+  out.textContent="checking "+f.name+" …";
+  try{
+    const r=await fetch("/api/model-probe",{method:"POST",headers:h,body:fd});
+    const j=await r.json();
+    if(!r.ok){ out.textContent="check refused: "+(j.error||r.status); return; }
+    out.textContent=JSON.stringify(j,null,2);
+  }catch(e){ out.textContent="check failed: "+e; }
+};
 </script></body></html>
 """
 
@@ -406,6 +439,15 @@ def _presets_payload() -> dict:
         "model_releases_url": runbook.MODEL_RELEASES_URL,
         "modes": list(lint_mod.MODES),
         "image_output_formats": list(img.IMAGE_OUTPUT_FORMATS),
+        # Bring-your-own model file check (default stays open-source):
+        # formats this workflow can consume vs proprietary-locked ones.
+        "model_probe": {
+            "default_source": "open_source",
+            "sources": ["open_source", "custom_file"],
+            "compatible_formats": list(model_probe.MODEL_PROBE_FORMATS),
+            "blocked_formats": list(model_probe.PROPRIETARY_FORMATS),
+            "license_note": model_probe.LICENSE_NOTE,
+        },
         # Labelled twins of the lists above: `value` stays the exact
         # runbook string, `label` decodes the speed/quality/scale/
         # version numbers hiding inside it (runbook.describe_*).
@@ -685,6 +727,56 @@ class _Handler(BaseHTTPRequestHandler):
         self._json(201, {"id": job.id, "state": job.state,
                          "kind": job.kind, "filename": job.filename})
 
+    def _handle_model_probe(self) -> None:
+        """POST /api/model-probe — check-only BYO model file probe.
+
+        Spools the upload like a job upload, probes headers only,
+        then always discards the file. Nothing is executed, stored,
+        or enqueued (see model_probe module docstring).
+        """
+        slot = self._slot
+        ctype = self.headers.get("Content-Type", "")
+        match = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', ctype)
+        if not match or "multipart/form-data" not in ctype:
+            self._error(400, "expected multipart/form-data with a "
+                             "boundary (model file part)")
+            return
+        boundary = (match.group(1) or match.group(2)).encode()
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            self._error(400, "Content-Length required (chunked uploads "
+                             "are not supported)")
+            return
+        if length > slot.drive.max_upload_bytes:
+            self.close_connection = True
+            self._error(413, f"upload exceeds the "
+                             f"{slot.drive.max_upload_bytes} byte cap "
+                             "(see /api/drive/info)")
+            return
+        incoming = slot.drive.new_upload(f"probe-{new_job_id()}")
+        try:
+            _fields, filename = parse_multipart(
+                self.rfile, length, boundary, incoming,
+                slot.drive.max_upload_bytes)
+            if not filename:
+                self._error(400, "no file part in the upload "
+                                 "(the part must carry a filename)")
+                return
+            report = model_probe.probe_model_file(
+                incoming, filename=filename)
+        except UploadTooLarge as exc:
+            self._error(413, str(exc))
+            return
+        except (MultipartError, ValueError, OSError) as exc:
+            self._error(400, str(exc))
+            return
+        finally:
+            slot.drive.discard_upload(incoming)
+        self._json(200, report)
+
     # -- routes ----------------------------------------------------------
     def do_OPTIONS(self):
         self._send(204)
@@ -745,6 +837,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/jobs":
             self._handle_job_upload()
+            return
+        if path == "/api/model-probe":
+            self._handle_model_probe()
             return
         body = self._read_json()
         if body is None:

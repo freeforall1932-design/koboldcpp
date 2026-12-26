@@ -692,3 +692,44 @@ drive-thru presets for anime + typical ×2 interpolation;
 "professional like Topaz" is reachable only partially (temporal and
 diffusion SR are V-15/V-18) or via paid cloud — never by bridging
 the installed proprietary apps.
+
+## 17. Bring-your-own model file slot + compatibility probe (2026-12-25, owner request)
+
+Owner asked: default to open source, but also open a slot for
+proprietary/custom files — when that option is chosen, show an
+upload/pick slot, accept the file in the template, and *check
+whether the file is compatible with this workflow* the way open
+models are.
+
+Implemented as a **check-only front door** (`model_probe.py`;
+`POST /api/model-probe`; CLI `video-enhancer model-probe FILE`; the
+drive-thru page's new **Model source** select defaults to
+*Open-source / runbook model*, and choosing *My own model file*
+reveals the upload slot):
+
+| File handed to the slot | Verdict | Meaning / next step |
+|---|---|---|
+| Exact runbook model name (e.g. `2x_AnimeJaNai_...pth`) | `recognized_runbook_model` | Select that name in the model dropdown — the RVE backend fetches/loads it; uploading a copy is unnecessary |
+| Open PyTorch `.pth/.pt` (ZIP container) | `compatible` / `compatible_with_caution` | Runnable via PyTorch backend or operator command; pickle-entry containers carry a caution (trusted-process loading only) |
+| `.safetensors` | `compatible` | JSON header parses (tensor count reported); needs a safetensors loader or conversion to `.pth/.onnx` |
+| `.onnx` | `compatible` | Needs onnxruntime or ncnn conversion; the probe creates no session |
+| ncnn `.param` + `.bin` | `compatible` (pair verified) / `_with_caution` | Needs the matching pair + an ncnn binary as the operator command |
+| Topaz `.tz`, TensorRT `.engine/.trt/.plan` | `proprietary_locked` | Licensed-app-only formats (§15.1/§16.3): incompatible by design and by license — the check working as intended, not an error |
+| anything else | `unknown` | Unrecognised container for this workflow |
+
+Guardrails (by design, not negotiable in the UI copy): the probe
+reads headers / ZIP entry *names* only — it never unpickles, loads,
+or executes a model; uploads spool to disk under the normal cap,
+are probed, and are **always discarded** (no job is enqueued, nothing
+is stored); every report carries the license note (only files you
+have the right to use). Running a *checked* file still goes through
+the existing open paths — RVE backend by model name, or the operator
+upscaler command (`{input}/{output}/{model}`) — so the probe is the
+compatibility front door for V-15-style external backends, not a
+loader in itself. Filename scale/anime hints are labelled guesses.
+
+Expectation-setting, honestly: handing this slot a VideoProc or
+Topaz weight file will return `proprietary_locked`. The runnable
+equivalent is the open model doing the same job (AnimeJaNai /
+Real-ESRGAN-anime today; AnimeSR/BasicVSR++ via V-15; diffusion via
+V-18).
