@@ -15,4 +15,10 @@ rules.json
 *.learned-rules.json
 review-answers.jsonl
 *.review.jsonl
-
+# two-pane review state (per run, never committed)
+review-session.json
+review-journal.jsonl
+review-journal.1.jsonl
+stage-*.json
+slot-errors.log
+reviewed.tachibk

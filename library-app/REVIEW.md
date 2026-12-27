@@ -1,0 +1,262 @@
+# Repository review — findings, highest value first
+
+Scope: `library-app/` (librarian + sorter) and `manga-picture-upscale/` in depth, plus the parts of
+the wider repo they touch (`colab.ipynb`, `.github/workflows/`, root `README.md`, `.gitignore`).
+Reviewed at `8906b3c` on branch `arena/2f3669ca-koboldcpp`.
+
+What is already green, so it is not repeated below: `test_sorter.py` 99 OK, `test_librarian.py`
+63 OK, `manga-picture-upscale` 40 OK (2 skipped), `pyflakes` clean, the protobuf codec, the review
+journal and the two-pane slot all exercised end-to-end over HTTP.
+
+Line numbers are from this commit; they will drift, the function names will not.
+
+---
+
+## P0 — data integrity and exposure
+
+### 1. An answer can be applied to the wrong file (basename fallback)
+`sorter.py` — `Answers._lookup` (~3765), used by `_answered`/`_wanted_bucket`.
+
+```python
+for alias in (str(name), Path(str(name)).name):
+    if alias in mapping: return mapping[alias]
+```
+
+Every media answer is looked up by full path **and** by bare filename. Two buckets holding
+`IMG_0001.jpg` are normal in a photo library, so answering the one in `Objects/_ambiguous/` also
+answers the one in `Scenery/_ambiguous/` — and since `skip_unanswered` now means "only what was
+asked", the second file is moved without ever being shown. The test suite even stages by basename
+(`{"id": "odd.png"}`), which hides the problem.
+
+**Fix:** match the full path first; accept a basename only when it resolves to exactly one pending
+item (build the index in `review_media` from `files`), and count a collision as "not answered" with
+a warning. Add a test with two same-named files in two buckets.
+
+### 2. The slot can bind a public interface with no token, silently
+`sorter.py` — `build_parser` `--host` default `127.0.0.1`, `--token` default `""`; `cmd_serve`.
+
+The natural Colab/VM command is `--host 0.0.0.0 --port 5013`, and nothing warns when that happens
+without `--token`. The slot can then move files inside `--media-root` and rewrite backups for
+anyone who finds the port. `manga-picture-upscale/INTEGRATION.md` already says binding
+`0.0.0.0` should be a deliberate act; the sorter does not enforce or state it.
+
+**Fix:** if `host` is not loopback and `--token` is empty, refuse to start unless `--allow-anonymous`
+is passed (or at minimum print a loud `warn()` and repeat it in the startup banner). Same guard in
+the upscaler slot for symmetry.
+
+### 3. Every unexpected slot error is thrown away
+`sorter.py` — `do_POST` (~3663): `except Exception: self._json(500, {"error": "internal slot error"})`.
+
+Eleven `except Exception:` blocks in `sorter.py` and seventeen in `librarian.py`, none of which log.
+A 500 from the review page is undiagnosable without a traceback, which is exactly the "it died
+mid-way" case the journal was added for.
+
+**Fix:** `warn(traceback.format_exc())` (optionally to `--session-dir/slot-errors.log`) and return a
+short `error_id` the user can quote; keep the generic message for the client.
+
+### 4. 99 tests never run in CI
+`.github/workflows/python-security.yml` runs `library-app/tests/test_librarian.py` only.
+`test_sorter.py` — the 99 tests covering the review loop, both slots, staging, the journal and the
+protobuf rewrite — is run by hand. `manga-picture-upscale.yml` does cover its own package; the
+sorter has no equivalent.
+
+**Fix:** add a step for `python library-app/tests/test_sorter.py`, install `pyflakes` and run it,
+and add a `library-app.yml` workflow with a `library-app/**` path filter. This is the single cheapest
+durability win in the repo.
+
+---
+
+## P1 — correctness and gaps
+
+### 5. The queue and the commit can resolve buckets with different rules
+`sorter.py` — `media_apply_answers` (~4458) takes a `ruleset` argument it never uses, and passes
+`rules=rules_path or None`. `slot_media_review` therefore commits against the built-in media
+taxonomy even when the slot was started with `--media-rules` and the queue (via
+`ruleset_now("media")`) showed candidates from *that* taxonomy.
+
+Symptom: the page offers "Next bucket (runner-up): Photographs" and the file lands in the built-in
+runner-up instead. Silent, and very hard to explain to a user.
+
+**Fix:** delete the dead `ruleset` parameter or honour it — `review_media` should accept a
+preloaded `RuleSet`, and the slot should pass the same object to both queue and commit.
+
+### 6. `argparse.Namespace` built by hand is the engine's real interface
+`sorter.py` — `media_apply_answers` (~4463) fabricates `Namespace(yes=False, no=True, limit=None, …)`
+and `review_media` reads ~30 options through `getattr(args, "...")`. Any new option defaults
+silently in the web path, so the CLI and the page can diverge without a test failing.
+
+**Fix:** a `ReviewOptions` dataclass (`no_prompt`, `skip_unanswered`, `on_reject`, `reject_bucket`,
+`rules`, `limit`, `dry_run`, `manifest`) built explicitly by both `cmd_review` and the slot; drop
+`getattr` soup from the engine.
+
+### 7. Session writes are read-modify-write across threads
+`sorter.py` — `write_session` (~4284), `save_mihon_staged`, called from a `ThreadingHTTPServer`.
+
+Two tabs (or the page and a script) staging at the same moment can lose an update; `read_session`
+→ mutate → atomic write is not a lock. Low probability, high confusion, and it is the mechanism the
+whole resume story rests on.
+
+**Fix:** a module-level `threading.Lock` keyed by resolved root (or one global — the critical
+section is a few hundred microseconds), plus a test that fires ten concurrent stage requests.
+
+### 8. A review move is not crash-atomic
+`sorter.py` — `_move_with_sidecar` (~3886): `shutil.move(photo)` then `shutil.move(sidecar)`.
+
+A crash between the two leaves a picture with no sidecar (it keeps its bucket, loses its evidence),
+and a cross-device `shutil.move` is copy+unlink, so a power cut leaves a truncated file in the
+destination. The tool is otherwise careful about atomic writes.
+
+**Fix:** copy the picture to `dest.part`, move the sidecar first, `os.replace` the picture into
+place, then patch the sidecar — or verify the size/digest after a copy-and-delete.
+
+### 9. `replay_staged` passes a byte count as a line count
+`sorter.py` — `replay_staged` (~4386): `read_journal(root, limit=JOURNAL_MAX_BYTES)`.
+
+It works (the slice is larger than any real file), but it reads as a bug and will stop working the
+moment someone caps the journal differently.
+
+**Fix:** `read_journal(..., limit=None)` meaning "all", and use it here.
+
+### 10. Stale `localStorage` can resurrect committed items
+`sorter.py` — `REVIEW_HTML`, `restoreStaged()`: the server list is trusted only when non-empty
+(`if (Array.isArray(fromQueue) && fromQueue.length)`).
+
+After a successful `Finish` that failed to clear `localStorage` (quota, private mode, another tab's
+copy), an empty server list loses to the stale browser copy and the items reappear as staged.
+
+**Fix:** trust the server whenever the queue came from a session (`queue.session` or `journal` is
+present), and stamp the local copy with the last journal timestamp so it can be rejected as older.
+
+### 11. `on_reject` is unreachable from the page
+`sorter.py` — `REVIEW_HTML`, `finish()` hardcodes `on_reject: "next"`; `/api/media/review` validates
+`next|ask|reject` and nothing ever sends the other two.
+
+The "Reject" chip works (it answers a bucket name), but the CLI's `--on-reject reject` semantics
+(straight to `_rejected/`) cannot be reached from the UI.
+
+**Fix:** a small select in the destinations pane, or a `_rejected` chip that sends
+`on_reject: "reject"`; either way, one option the page actually uses.
+
+### 12. Each Load and each Finish walks the entire tree
+`sorter.py` — `media_review_queue` (~4413) and `review_media` (~3947) both use
+`root.rglob("_ambiguous/*")`.
+
+`rglob` visits every directory, so a 50k-photo library pays a full walk on every page load and every
+commit, while only `<bucket>/_ambiguous/` matters.
+
+**Fix:** iterate `root.iterdir()` and look in `<child>/_ambiguous` / `<child>/<dim>/_ambiguous`, or
+keep a tiny index in `review-session.json` (paths + mtime) and refresh incrementally.
+
+### 13. The review page is a 19 KB string literal inside `sorter.py`
+`sorter.py` — `REVIEW_HTML` (~2920–3150).
+
+It cannot be linted, syntax-checked, diffed or reviewed like code; escaping is correct but hand-made
+(`escapeHtml` covers `& < > " '`); and a typo only shows up when a human opens the page.
+
+**Fix:** move it to `library-app/web/review.html`, serve the file (with a cache-buster), and add a
+test that the page parses (`node --check` on the `<script>` block, or a tiny bracket/`${` sanity
+check in Python if node is not available in CI).
+
+---
+
+## P2 — developer experience
+
+### 14. `sorter.py` is 4,750 lines, `librarian.py` 2,473
+Largest units: `cmd_serve` 382 lines, `cmd_mihon` 338, `cmd_media` 283, `review_mihon`/`review_media`
+124 each. Everything — protobuf codec, rules engine, media flow, Mihon flow, HTTP slot, HTML — is in
+two files, while `manga-picture-upscale/` is a properly split package.
+
+**Fix:** `library-app/sorter/` package: `protobuf.py`, `rules.py`, `media.py`, `mihon.py`,
+`journal.py`, `slot.py`, `web/`. Mechanical, and it would make #5/#6 obvious instead of hidden.
+
+### 15. No dependency manifest for `library-app`
+No `pyproject.toml` or `requirements.txt`; tests bootstrap with `sys.path.insert(0, parents[1])`;
+Pillow is imported optionally and undocumented (`sorter.py` ~755, `librarian.py` ~590).
+
+**Fix:** a `pyproject.toml` with `[project.optional-dependencies] images = ["Pillow>=10"]`, console
+scripts, and `python -m unittest discover` instead of a path hack.
+
+### 16. Colab downloads packages from a hardcoded file list
+`colab.ipynb` — cells 9, 11 and 13 carry `PKG_FILES = [...]`; cell 8 fetches `webui.py` and
+`translate.py` by name. Everything comes from `raw.githubusercontent.com` one file at a time.
+
+I checked all three lists against the packages at this commit and they are complete
+(`redraw_harness` 19, `video_enhancer` 11, `manga_picture_upscale` 9, including `review.html`), so
+this is a trap rather than a bug: add one module and Colab breaks at import time, far from the change
+that caused it.
+
+**Fix:** a CI check that compares each cell's list with `git ls-files '<pkg>/*.py'` (or fetch a
+manifest file the package owns).
+
+### 17. The sorter slot has no Colab cell, and the root README never mentions `library-app`
+`colab.ipynb` — zero occurrences of `sorter.py`; ports 5010–5012 are wired, 5013 is not.
+`README.md` (repo root) — no mention of `library-app` at all.
+
+The two-pane page and the nh-dw contract now depend on that slot, so the one environment the user
+actually runs cannot start it, and a newcomer cannot find the tooling.
+
+**Fix:** a "Sorter slot — two-pane review, port 5013" cell mirroring the upscaler one
+(`--token`, `--media-root`, `--session-dir`, tunnel + public link), and a short "Companion Python
+tools" section in the root README pointing at `library-app/README.md` and `NHDW_WIRING.md`.
+
+### 18. Per-run state is not ignored
+`library-app/.gitignore` ignores `rules.json`, which is right (`init-rules` generates it) — but a
+curated ruleset then has nowhere tracked to live — and it does **not** ignore the files a review run
+leaves behind: `review-session.json`, `review-journal.jsonl`, `review-journal.1.jsonl`,
+`stage-*.json`. One demo run in the repo root makes `git status` noisy.
+
+**Fix:** ignore the state files, add `slot-errors.log` alongside #3, and document a tracked
+`rules/` directory (or `*.rules.json`) as the place for curated rulesets. *Applied in this commit.*
+
+### 19. Docs are bigger than the code they describe
+`WORKLOG.md` 55 KB, `README.md` 35 KB, `NHDW_WIRING.md` 22 KB, `WORKLIST.md` 17 KB, `sorter.py`
+205 KB. The changelog is the largest markdown file in the repo and it is edited by every task, which
+makes merges and review noisy.
+
+**Fix:** `CHANGELOG.md` (append-only, one line per round) + keep `WORKLOG.md` for the "why", and put
+a table of contents at the top of each. Also move the two-pane section of `README.md` next to the
+slot section it describes instead of appending.
+
+### 20. Test harness duplication
+`tests/test_sorter.py` — `TestMediaSlot` delegates `call`, `call_json`, `start_slot`, `multipart` to
+`TestSlot` by hand, because subclassing would re-run `TestSlot`'s tests.
+
+**Fix:** a `SlotHTTPMixin` with the helpers and a `start_slot(**kwargs)` factory; both test classes
+inherit the mixin, neither inherits the other.
+
+### 21. Missing tests worth adding (each one guards a bug above)
+- `Answers` basename collision between two buckets (#1).
+- Slot start refused / warned for public host without token (#2).
+- Concurrent staging keeps both items (#7).
+- `--max-upload-mb` rejection path and a JSON body at the 4 MiB boundary.
+- Journal rotation at `JOURNAL_MAX_BYTES` and a torn last line.
+- `--session-dir` unwritable → the slot still runs, staging degrades to memory.
+- `on_reject: "reject"` through the HTTP route lands the file in `_rejected/` (#11).
+- `manga-picture-upscale`: `jobs_dir` cleanup after a failed job (the `rmtree` is in a `finally` —
+  assert it).
+
+### 22. Mihon codec: one silent-loss path
+`sorter.py` — `MihonManga.categories` (~337) keeps only `isinstance(v, int)` varints for field 17.
+
+Mihon writes repeated varints today, so this is correct now; if it ever writes a packed
+length-delimited field, memberships would be dropped on rewrite without a warning.
+
+**Fix:** detect a `(17, 2, …)` field in `MihonBackup.__init__` and refuse (or `warn`) rather than
+silently producing a backup whose categories look empty.
+
+---
+
+## What is genuinely good (do not regress)
+
+- The protobuf codec preserves field order and unknown fields byte-for-byte, re-encodes mangas in
+  place and only appends categories — the safest possible rewrite for a user's library.
+- `checked_root` (`--media-root`) and the per-route token check are enforced on **every** `/api/`
+  path including the media routes; the failure messages are actionable and tested.
+- `escapeHtml` covers all five HTML-sensitive characters and is used on every interpolated value in
+  the page; the token is never baked into the served HTML.
+- Atomic writes (`atomic_write_bytes`) for backups, sidecars and the session; the journal is
+  append-only and tolerates torn lines.
+- The upscaler slot's `build` never executes text from a request, caps uploads, and keeps the token
+  comparison constant-time; its CI covers the package.
+- Docs that state limits plainly ("FFmpeg/lanczos is not a learned upscale", "models are not
+  bundled") — that honesty is what makes the rest of the documentation trustworthy.

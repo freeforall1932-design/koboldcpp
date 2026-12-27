@@ -62,6 +62,15 @@ jobs:
       - name: Librarian offline suite
         run: python library-app/tests/test_librarian.py
 
+      - name: Sorter offline suite (rules, review loop, both slots)
+        run: python library-app/tests/test_sorter.py
+
+      - name: Static check of the sorter and librarian modules
+        run: |
+          python -m pip install --quiet pyflakes
+          python -m pyflakes library-app/sorter.py library-app/librarian.py \
+            library-app/tests/test_sorter.py library-app/tests/test_librarian.py
+
       - name: Manga translator offline suite with real Poppler coverage
         run: python manga-translator/tests/test_webui.py
 
