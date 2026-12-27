@@ -12,8 +12,10 @@ The anchor is a tag or branch pinned to the last known-good commit
 * is the anchor still an ancestor of the branch?  (``git merge-base --is-ancestor``)
   If yes the commits survived, whatever else happened.
 * diff the two trees: every path present in the anchor and missing from the
-  branch is a *lost* path — that is the damage list, and it is exactly what the
-  re-land patch has to put back.
+  branch is a *deleted* path. With ``--upstream`` given, paths that upstream
+  itself deleted since the merge base are discounted — they are not losses
+  (observed 2026-12-27: 47 such paths, zero of them fork-owned). Without
+  ``--upstream`` there is no discount and every deleted path counts.
 
 Verdicts
 --------
@@ -21,10 +23,10 @@ Verdicts
 ``partial``    anchor is an ancestor but paths from it are gone — a conflict was
                resolved the wrong way, or files were deleted afterwards.
 ``reset``      anchor is *not* an ancestor: the branch was force-reset (GitHub's
-               "Discard commits" does exactly this). Re-land from the patch.
+               "Discard commits" does exactly this). Restore from the anchor tag.
 ``stale``      the branch is older than the anchor — fetch before believing this.
-``unanchored`` the anchor ref is missing or unreadable: no way to prove anything,
-               fall back to the patch's own file list.
+``unanchored`` the anchor ref is missing or unreadable: no way to prove anything
+               until the tag is fetched (see UPSTREAM-SYNC-RULES.md).
 
 Usage
 -----
@@ -62,6 +64,37 @@ def is_ancestor(repo: Path, maybe_old: str, maybe_new: str) -> bool:
     return code == 0
 
 
+
+def merge_base(repo: Path, a: str, b: str) -> str | None:
+    code, out = _git(repo, "merge-base", a, b)
+    return out if code == 0 and out else None
+
+
+def tree_paths(repo: Path, commit: str) -> set[str]:
+    code, out = _git(repo, "ls-tree", "-r", "--name-only", commit)
+    return set(out.splitlines()) if code == 0 else set()
+
+
+def upstream_deletions(repo: Path, good: str, upstream_sha: str,
+                       deleted: list[str]) -> list[str]:
+    """Paths in *deleted* that upstream itself removed since the merge base.
+
+    The merge base of anchor and upstream is the old upstream tip the fork
+    diverged from. A path present there but absent from the new upstream tip
+    was deleted by upstream — if the sync merge took that deletion, it is not
+    a loss. Fork-added paths are absent from the merge base, so they are
+    never discounted here. Without a merge base (shallow/unrelated history)
+    nothing is discounted.
+    """
+    if not deleted:
+        return []
+    base = merge_base(repo, good, upstream_sha)
+    if not base:
+        return []
+    gone = tree_paths(repo, base) - tree_paths(repo, upstream_sha)
+    return sorted(set(deleted) & gone)
+
+
 def tree_diff(repo: Path, old: str, new: str) -> dict:
     """Paths added / modified / deleted / renamed going old -> new."""
     code, out = _git(repo, "diff", "--name-status", "--no-renames",
@@ -88,7 +121,8 @@ def analyse(repo: Path, good: str, head: str, upstream: str | None = None) -> di
         "upstream_ref": upstream, "good": None, "head": None,
         "good_is_ancestor": None, "head_equals_upstream": None,
         "ahead": None, "behind": None, "added": [], "modified": [],
-        "deleted": [], "renamed": [], "lost": [], "verdict": "", "advice": [],
+        "deleted": [], "renamed": [], "lost": [], "upstream_deleted": [],
+        "verdict": "", "advice": [],
     }
     report["good"] = resolve(repo, good)
     report["head"] = resolve(repo, head)
@@ -119,6 +153,12 @@ def analyse(repo: Path, good: str, head: str, upstream: str | None = None) -> di
     changes = tree_diff(repo, report["good"], report["head"])
     report.update(changes)
     report["lost"] = sorted(changes["deleted"])
+    if upstream and resolve(repo, upstream):
+        report["upstream_deleted"] = upstream_deletions(
+            repo, report["good"], resolve(repo, upstream), changes["deleted"])
+        if report["upstream_deleted"]:
+            report["lost"] = sorted(
+                set(report["lost"]) - set(report["upstream_deleted"]))
 
     if not report["good_is_ancestor"]:
         report["verdict"] = "reset"
@@ -140,6 +180,11 @@ def analyse(repo: Path, good: str, head: str, upstream: str | None = None) -> di
             report["advice"].append(
                 f"{len(report['modified'])} modified path(s) differ from the "
                 "anchor — read those before trusting the merge")
+        if report["upstream_deleted"]:
+            report["advice"].append(
+                f"{len(report['upstream_deleted'])} deleted path(s) were removed "
+                "by upstream itself since the merge base and are not counted "
+                "as lost")
         return report
 
     report["verdict"] = "partial"
@@ -167,6 +212,9 @@ def _print(report: dict, limit: int) -> int:
         print(f"anchor -> head: {len(report['added'])} added, "
               f"{len(report['modified'])} modified, "
               f"{len(report['deleted'])} deleted")
+    if report.get("upstream_deleted"):
+        print(f"upstream-deleted (discounted): "
+              f"{len(report['upstream_deleted'])} path(s)")
     if report["head_equals_upstream"] is not None:
         print(f"head equals upstream ref: "
               f"{'YES — reset to upstream' if report['head_equals_upstream'] else 'no'}")
@@ -192,8 +240,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head", default="HEAD",
                         help="ref that the sync may have damaged (default: %(default)s)")
     parser.add_argument("--upstream", default=None,
-                        help="optional upstream ref, to test whether head was "
-                             "reset to exactly upstream")
+                        help="optional upstream ref: tests whether head was "
+                             "reset to exactly upstream, and discounts paths "
+                             "upstream itself deleted since the merge base")
     parser.add_argument("--max", type=int, default=20,
                         help="how many lost paths to list (default: 20)")
     parser.add_argument("--json", action="store_true",

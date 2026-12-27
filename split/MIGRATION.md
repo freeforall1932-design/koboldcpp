@@ -2,8 +2,9 @@
 
 Everything here is about **moving an existing install, config or script onto the
 split**, and about **syncing upstream** without the restructure turning into a
-conflict every time. The historical previous-PR patches live in `patches/` and
-are provenance only — never rebase them.
+conflict every time. (The historical previous-PR patches in `patches/` were
+removed 2026-12-27 as unused contingency — recoverable from git history at
+`aa69136` — and must not be used to re-land anything.)
 
 ## 1. Paths and modules
 
@@ -119,7 +120,7 @@ python3 tools/sync_preflight.py --ref upstream/concedo
 not merge at all — fix the clone/history and shrink the fork delta instead.**
 The sync may only ever collide on the five whitelist files (`koboldcpp.py`,
 `kcpp_agent.py`, `README.md`, `.gitignore`, `colab.ipynb`) because everything
-else is additive (148 added files, no deletions);
+else is additive (140 added files, no deletions);
 [`UPSTREAM-SYNC-RULES.md`](../UPSTREAM-SYNC-RULES.md) is the binding rulebook
 for merges and syncs.
 

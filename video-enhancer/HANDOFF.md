@@ -487,21 +487,26 @@ KoboldCpp, provide direct downloads.
   format Best-for follower; gaps documented (batch drive, 1× AI
   restore, HQ-engine toggle, preview). Tests: 236 green.
 
-## 19. Consolidated handoff — read this first next session (2026-12-26)
+## 19. Consolidated handoff — read this first next session (2026-12-26; updated 2026-12-27 for the split)
 
 Written after a full code↔UI sanity audit. Supersedes scattered
 notes above where they conflict.
 
 ### Resume in 2 minutes
-- Branch `arena/7cd7fa4d-koboldcpp`, PR #6 open (base `concedo`).
-  **236 tests green** (`python3 -m unittest discover -s tests -t .`
-  from `video-enhancer/`; live tests need ffmpeg:
+- Branch `concedo` — PR #6 merged 2026-12-25; the PR #8 split (this package
+  as video-only `video-enhancer/`, stills in `manga-picture-upscale/`) merged
+  2026-12-27, followed by a clean upstream sync (`a891071`). Work on
+  `concedo` or a fresh arena branch off it; the old `arena/7cd7fa4d` branch
+  is merged history.
+  **210 tests green** (`python3 -m unittest discover -s tests -t .`
+  from `video-enhancer/`; live tests run when ffmpeg is present and skip
+  cleanly (10 skipped) when it is not — CI apt-installs ffmpeg:
   `pip install --target /tmp/ffmpeg_pkg imageio-ffmpeg` then
   `PYTHONPATH=/tmp/ffmpeg_pkg FFMPEG_BIN=/tmp/ffmpeg_pkg/imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v9.0.2`
   — `/tmp` may be wiped between sessions, reinstall if missing).
 - Drift check before editing: `git status` clean + local HEAD ==
-  `origin/arena/7cd7fa4d-koboldcpp`. If the tree looks stale,
-  back up to `/tmp/rve-backup-*`, fetch, `reset --hard origin/...`.
+  `origin/concedo` (or your arena branch tip). If the tree looks stale,
+  back up to `/tmp/rve-backup-*`, fetch, `reset --hard origin/concedo`.
 - Preview the page: start the slot bound to 0.0.0.0 (default is
   127.0.0.1): `PYTHONPATH=. python3 -m video_enhancer.server
   --host 0.0.0.0 --port 5011` from `video-enhancer/`.
@@ -513,37 +518,39 @@ notes above where they conflict.
 - `encode.py` — RVE argv builder + FFmpeg template builder
   (minterpolate/scale ordering via `stage_order`, quality tiers =
   constant-quality CRF/CQ only, never bitrate targets).
-- `image_upscale.py` — still-image builder (lanczos or operator
-  `{model}` command, strip slicing, format args incl. quality %).
 - `drive.py` — upload→process→download jobs; validation refuses
   cross-backend mixing (ffmpeg-interp + learned upscale_model).
 - `estimate.py` — T4-class crash/ETA heuristic (learned runtime
   deliberately not estimated; live ETA instead).
 - `model_probe.py` — header-only BYO-model compatibility probe
   (never unpickles/executes/stores uploads).
-- `server.py` — slot 5011: plan builder + Video/Picture templates,
-  `/api/presets|lint|build|encode|image|model-probe`, drive APIs.
-- `cli.py` — `video-enhancer` plans/encode/image/images/models/
-  model-probe. `lint.py`/`config.py` strict plan checking.
-- Colab: root `colab.ipynb` cell 9 (slot 5011); its PKG_FILES lists
-  exactly the 12 package modules — keep in sync when adding files.
+- `server.py` — slot 5011: plan builder (video-only) + drive-thru page,
+  `/api/presets|lint|build|encode|model-probe`, drive APIs.
+- `cli.py` — `video-enhancer` lint/build/encode/probe/model-probe/
+  models/smoke/split/concat. `lint.py`/`config.py` strict plan checking.
+  (Still-image CLI `image`/`images`/`verify` lives in
+  `manga-picture-upscale` since the split.)
+- Colab: root `colab.ipynb` video slot cell (port 5011); its PKG_FILES
+  lists exactly the 11 package modules — keep in sync when adding files.
 
 ### UI ↔ logic contract (audit-verified 2026-12-26)
 - **Templates**: `driveTemplate` state (`setTemplate`) IS the mode.
   Video-only rows carry `.tpl-video-only` (plan card, result card,
   stage order, Step 1 interpolation, quality, encoder-preset hint,
-  anime/live-action profile buttons); picture-only rows carry
-  `.tpl-image-only` (format, image quality, strip height,
-  manga/manhwa profiles). Toggle is CSS-only — hidden fields still
-  readable by submit JS. File picker `accept` + wrong-kind gate
+  anime/live-action profile buttons). There is no Picture template on
+  this slot since the split — the `.tpl-image-only` rows (format,
+  image quality, strip height, manga/manhwa profiles) were removed;
+  stills belong to `manga-picture-upscale`. File picker `accept` +
+  wrong-kind gate
   (`checkDriveFileType`, upload refusal) enforce the split;
   server-side kind still inferred from extension as backstop.
   `gateContentOptions()` disables manga/manhwa content in Video
   (drive + plan builder); server also warns on manga/manhwa video
   jobs (drive.py) — defence in depth, keep both.
 - **Plan builder is video-only** (Mode select removed; plan()
-  hardcodes mode:"video"). Picture plans: Picture drive-thru, CLI
-  `image`/`images`, or `/api/image` (endpoint kept, button retired).
+  hardcodes mode:"video"). Picture plans: use the
+  `manga-picture-upscale` package (slot 5012, CLI
+  `image`/`images`/`verify`, `POST /api/image` there).
 - **One control per number**: selects only; the tied sliders and
   `tieRange` were DELETED in §23 — do not re-add. `fill()`/`fillAI()`
   show short option text (= value) with full label as hover title.
@@ -554,8 +561,9 @@ notes above where they conflict.
   (content/pros/cons/download_url, `runbook.model_detail`).
 - **Drive submit fields** (all validated in drive.py): file, scale,
   video/audio/subtitle_encoder, format, content_type, quality,
-  upscale_model, interpolate_mode/factor/model, stage_order,
-  strip_height + image_quality (image branch only, kind-guarded).
+  upscale_model, interpolate_mode/factor/model, stage_order.
+  (format/strip_height/image_quality field handling for stills lives in
+  `manga-picture-upscale` since the split.)
   Unknown/extra fields are ignored server-side.
 - **Contracts runtime-checked**: every `j.*` key the presets JS
   reads exists in `/api/presets`; drive/info keys match its JS;
@@ -564,7 +572,8 @@ notes above where they conflict.
   `free_disk_gb` info) and prefilled once in the plan builder.
 - **Harmless residue (leave)**: presets `modes` key now unused by
   UI (API compat); `interpolate_fps` drive field is API-only
-  (UI sends factor); `/api/image` kept for API/CLI users.
+  (UI sends factor); `/api/image` was removed from this slot in the
+  split (it lives in `manga-picture-upscale`).
 
 ### Sanity audit results (this pass)
 - PASS: presets/info key contracts, follower targets (8/8),

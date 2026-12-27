@@ -6,8 +6,15 @@ on their own.
 
 **Source diff:** `google_drive/01a2b238-c347-7331-8637-fbcbea81c37c.patch`
 (the cumulative branch diff for `arena/ea81c37c-koboldcpp`, the branch behind
-PR #7). 57 file blocks, ~10.8k diff lines. Every block is routed to exactly one
-output patch in [`MANIFEST.md`](MANIFEST.md).
+PR #7). 57 file blocks, ~10.8k diff lines. Every block was routed to exactly one
+output patch in `MANIFEST.md`.
+
+> **Status 2026-12-27:** PR #8 (the split) is merged (`aa69136`) and upstream
+> has since been synced cleanly (`a891071`). The `patches/` outputs and
+> `MANIFEST.md` were then removed as unused contingency (recoverable from
+> git history at `aa69136:split/patches/`). This file remains as the historical
+> record of the split; living rules are in
+> [`UPSTREAM-SYNC-RULES.md`](../UPSTREAM-SYNC-RULES.md).
 
 > Scope note: this task only touched upscaling / frame-interpolation / encoding
 > code and repository plumbing. There is no NSFW content involved — the prior
@@ -103,7 +110,7 @@ so video and picture/manga are separate, properly-named top-level folders:
   sync: given a tag pinned before it, is the branch still an ancestor chain
   (`intact`), did paths vanish (`partial`), or was the branch force-reset
   (`reset`)? A `reset` lists exactly the paths to restore from the anchor tag
-  — 148 fork-added paths on this tree. (Cross-check first: paths upstream
+  — 140 fork-added paths on this tree. (Cross-check first: paths upstream
   itself deleted in the sync window are not losses — see the sync rules.)
 - **`tools/conflict_report.py`** turns a `git ls-files -u` dump into the short
   list that is actually yours. On the 781-path conflict report attached to this
@@ -115,9 +122,10 @@ so video and picture/manga are separate, properly-named top-level folders:
   **sync-triage 13 passed**,
   `twin_sync.py check` **OK**.
 
-The patches in `patches/` below are the **historical previous-PR diff** and
-still use the *old* paths (`real-video-enhancer/…`, `manga-upscale/…`); they are
-kept for provenance. The live tree reflects the table above.
+The output patches that used to sit in `patches/` here were the **historical
+previous-PR diff** under the *old* paths (`real-video-enhancer/…`,
+`manga-upscale/…`); they were removed 2026-12-27 (recoverable from git history
+at `aa69136`). The live tree reflects the table above.
 
 ---
 
@@ -159,49 +167,18 @@ misclassified as "needs rebase"; it is actually **already applied**, exactly lik
 
 ---
 
-## Output patches (in `patches/`)
+## Output patches (removed 2026-12-27)
 
-| # | Patch | Concern | Files | Lines | Status vs `HEAD` |
-|---|---|---|---|---|---|
-| 01 | `01-shared-twin-sync.patch` | shared prereq | 3 | 406 | ✅ new — applies clean |
-| 02 | `02-video-upscale-interp-encode.patch` | **video** | 15 | 1118 | ✅ pending delta — applies clean |
-| 03a | `03a-manga-upscale-package.patch` | **manga** (new pkg) | 26 | 3823 | ✅ new — applies clean |
-| 04 | `04-colab-and-readme-integration.patch` | glue (both) | 2 | 213 | ⚠️ partial (see below) |
-| 05a | `05a-already-merged-security-tests.patch` | security | 2 | 827 | ℹ️ already merged |
-| 05b | `05b-security-hardening-and-library.patch` | security + library | 5 | 2573 | ℹ️ already merged |
-| 05c | `05c-already-merged-manga-translator.patch` | manga (translator) | 4 | 1894 | ℹ️ already merged |
-
-Only `01`, `02`, and `03a` are genuinely pending; `05a/b/c` are supplied **for
-provenance only** (their content is already on `HEAD`). `04` is partial: the
-`README.md` hunks are already merged, while the Colab cells carry the new
-video/manga slots — and the notebook mixes both features.
-
----
-
-## Recommended PR split
-
-**PR A — Video (upscaling + frame interpolation/generation + encoding)**
-- `patches/02-video-upscale-interp-encode.patch`
-- optional: the *video* Colab cell (see note below)
-
-**PR B — Manga (upscaling + encoding)**
-- `patches/03a-manga-upscale-package.patch` (the only pending manga code)
-- the *manga* Colab cells
-  (`manga-translator/*` needs no patch — it is already on `HEAD`)
-
-**Prerequisite for both (tiny, merge first or fold into either):**
-- `patches/01-shared-twin-sync.patch` — `tools/twin_sync.py` +
-  `.github/workflows/twin-sync.yml` + `tests/test_twin_sync.py`, all-new files,
-  applies cleanly.
-
-The Colab notebook is the one file that is genuinely shared: the "video" cell
-*also* downloads the `manga_upscale` companion, and there is a separate "manga
-slot" cell. To keep the two PRs independent, apply the notebook changes as a
-separate integration PR, or split the notebook by cell:
-- video cell → PR A **after removing** its `manga_upscale` download block,
-- manga-slot cell → PR B.
-
----
+The seven partition patches that used to live in `patches/` (`01-shared`,
+`02-video`, `03a-manga-package`, `04-colab`, `05a/b/c`) and their
+`MANIFEST.md` index were deleted as unused contingency, like the former
+`reland/` kit: once PR #8 merged there was nothing left for them to
+re-apply, and git history keeps them at `aa69136:split/patches/` if ever
+needed. The PR split sketched here historically (PR A video / PR B manga /
+shared prerequisite first) was superseded by how PR #8 actually landed: one
+restructure PR, merged with a merge commit. Future syncs follow
+[`UPSTREAM-SYNC-RULES.md`](../UPSTREAM-SYNC-RULES.md) instead of any patch
+re-application.
 
 ## What "split" changed vs. the original patch
 

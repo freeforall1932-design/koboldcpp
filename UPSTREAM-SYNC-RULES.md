@@ -25,11 +25,11 @@ Everything fork-owned lives in new top-level packages (`library-app/`,
 `video-enhancer/`), fork-only root tests (`tests/test_*.py`), fork tools
 (`tools/twin_sync.py`, `tools/sync_preflight.py`, `tools/sync_triage.py`,
 `tools/conflict_report.py`), fork workflows, and `split/` (the historical
-record of the PR #8 partition — provenance, not a recovery mechanism; do not
-use `split/patches/` to re-land anything).
+record of the PR #8 partition — provenance, not a recovery mechanism; its
+former `patches/` outputs were removed 2026-12-27 as unused contingency).
 
-Removing the 5 reland files and adding this rules file (2026-12-27) makes the
-current shape 148 A + 5 M + 0 D. **The invariant is the form** — additions
+Removing the 5 reland files, the 7 split patches + manifest, and adding this
+rules file (2026-12-27) makes the current shape 140 A + 5 M + 0 D. **The invariant is the form** — additions
 plus whitelist modifications only, zero deletions/renames — not the exact
 count. **Protect this shape. Every rule below exists to keep the delta in
 this form.**
@@ -165,13 +165,14 @@ flag, import of the existing entry point).
    python3 tools/sync_triage.py --good pre-sync-<date> \
        --head origin/concedo --upstream upstream/concedo
    ```
-   Known false positive (observed 2026-12-27): triage lists paths upstream
-   itself deleted in the sync window as "lost" (`PARTIAL`, 47 paths that
-   time — all old-upstream paths, zero fork-added). **Before restoring any
-   listed path:** if it exists in the old upstream base but not in the new
-   upstream ref, its deletion is upstream's — restoring it would undo
-   upstream. Only restore paths that are missing from *both* head and the new
-   upstream ref (i.e. genuinely fork-owned losses).
+   With `--upstream` given, the tool discounts paths upstream itself deleted
+   since the merge base (verified on the 2026-12-27 sync: 47 paths discounted,
+   verdict `INTACT`, exit 0). Without `--upstream` no discount is possible and
+   such paths still count as lost — so pass `--upstream`, and **before
+   restoring any listed path** cross-check: if it exists in the old upstream
+   base but not in the new upstream ref, its deletion is upstream's —
+   restoring it would undo upstream. Only restore genuinely fork-owned
+   losses.
 7. **Tag the result:** `post-sync-<YYYY-MM-DD>` at the merged tip, pushed.
    Then — and only then — is the cycle closed.
 
