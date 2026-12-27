@@ -9,12 +9,14 @@ on:
       - "video-enhancer/**"
       - "manga-picture-upscale/**"
       - "tools/twin_sync.py"
+      - "tests/test_twin_sync.py"
       - ".github/workflows/twin-sync.yml"
   pull_request:
     paths:
       - "video-enhancer/**"
       - "manga-picture-upscale/**"
       - "tools/twin_sync.py"
+      - "tests/test_twin_sync.py"
       - ".github/workflows/twin-sync.yml"
   workflow_dispatch:
 
@@ -36,6 +38,12 @@ jobs:
           python-version: "3.12"
       - name: Check the twin contract
         run: python3 tools/twin_sync.py check
+      - name: Self-test the gate
+        # Proves the checker still fails on every mutation it claims to
+        # catch (drifted policy, leaked still-image control, missing
+        # shared helper, disagreeing manifests) instead of silently
+        # passing.
+        run: python3 tests/test_twin_sync.py
       - name: Print the manual review checklist
         if: always()
         run: python3 tools/twin_sync.py review

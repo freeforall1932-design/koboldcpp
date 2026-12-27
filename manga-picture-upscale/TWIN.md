@@ -53,6 +53,7 @@ python3 tools/twin_sync.py check                 # CI gate: contract + payloads 
 python3 tools/twin_sync.py review                # changed files + 5-step manual checklist
 python3 tools/twin_sync.py sync --source video   # dry-run: copy TWIN.md + shared manifest sections
 python3 tools/twin_sync.py sync --source manga --apply
+python3 tests/test_twin_sync.py                  # self-test of the gate itself
 ```
 
 `sync` **never** rewrites application source — it only copies `TWIN.md` and the
@@ -67,5 +68,7 @@ python3 tools/twin_sync.py sync --source manga --apply
 4. Update both manifests for shared changes; record exceptions.
 5. Run `python3 tools/twin_sync.py check`.
 
-`.github/workflows/twin-sync.yml` runs step 5 on every push/PR that touches
-either package.
+`.github/workflows/twin-sync.yml` runs step 5 — plus
+`tests/test_twin_sync.py`, which proves the gate still fails on drifted policy,
+a leaked still-image control, a missing shared helper, or disagreeing
+manifests — on every push/PR that touches either package.

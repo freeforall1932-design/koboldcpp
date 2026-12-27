@@ -70,8 +70,23 @@ so video and picture/manga are separate, properly-named top-level folders:
   and every image branch, and `config`/`drive`/`server` lost
   `upscale_command`/`strip_height`/`overlap`. An `image`/`manga` plan now
   fails with a pointer to `manga-picture-upscale`.
+- **The twin gate is now self-testing.** `tests/test_twin_sync.py` (12 tests)
+  runs the checker against a throwaway copy of both packages and breaks it one
+  way at a time — drifted `TWIN.md`, a still-image control re-appearing in the
+  video UI, a video-only control in the manga UI, a missing shared
+  `cors_origin_value`, disagreeing manifests — each of which must fail. It
+  also pins `sync`'s safety property: dry run by default, and `--apply`
+  rewrites only `TWIN.md` + the shared manifest sections, never source
+  (verified by hashing both server modules before/after). Replacing `check()`
+  with `return []` turns exactly those 5 mutation tests red.
+- **`colab.ipynb` has one branch setting instead of six.** A new
+  *Notebook settings* cell defines `KOBOLDCPP_GIT_REF`; every slot cell reads
+  it (`globals().get("KOBOLDCPP_GIT_REF") or "concedo"`), so the dead
+  `arena/a9d15bb6` / `arena/fc0fadb6` dropdown entries are gone and the
+  post-merge change is a single line.
 - Tests after the restructure: **video-enhancer 195 passed**,
-  **manga-picture-upscale 35 passed**, `twin_sync.py check` **OK**.
+  **manga-picture-upscale 35 passed**, **twin self-test 12 passed**,
+  `twin_sync.py check` **OK**.
 
 The patches in `patches/` below are the **historical previous-PR diff** and
 still use the *old* paths (`real-video-enhancer/…`, `manga-upscale/…`); they are
