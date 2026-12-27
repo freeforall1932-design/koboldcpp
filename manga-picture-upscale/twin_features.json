@@ -1,0 +1,158 @@
+
+{
+  "schema_version": 1,
+  "shared_features": [
+    {
+      "id": "scale",
+      "api_key": "scale_values",
+      "comparison": "equal",
+      "video_ui": ["driveScale"],
+      "manga_ui": ["driveScale"],
+      "adaptation": "Keep the same 1-4 magnification range. Frame interpolation factor is a separate video-only control."
+    },
+    {
+      "id": "content_types",
+      "api_key": "content_types",
+      "comparison": "manga_subset_video",
+      "video_ui": ["driveContent"],
+      "manga_ui": ["driveContent"],
+      "adaptation": "Manga offers auto/manga/manhwa. RVE may additionally offer anime/live-action for video; do not add those to manga."
+    },
+    {
+      "id": "upscale_models",
+      "api_key": "upscale_models",
+      "comparison": "manga_subset_video",
+      "video_ui": ["driveUpscaleModel"],
+      "manga_ui": ["driveUpscaleModel"],
+      "adaptation": "The still-image catalog is a subset of RVE's catalog. Video-only models stay in RVE; learned choices require an operator backend."
+    },
+    {
+      "id": "image_formats",
+      "api_key": "image_output_formats",
+      "comparison": "equal",
+      "video_ui": ["driveFormat"],
+      "manga_ui": ["driveFormat"],
+      "adaptation": "Share PNG/WebP/JPEG still-image formats only. MKV/MP4 and other video containers remain RVE-only."
+    },
+    {
+      "id": "image_quality",
+      "api_key": "image_quality_range",
+      "comparison": "equal",
+      "video_ui": ["driveImageQuality"],
+      "manga_ui": ["driveImageQuality"],
+      "adaptation": "This is image-quality percent, not RVE's video encoding quality tier. PNG remains lossless."
+    },
+    {
+      "id": "strip_slicing",
+      "api_key": "capabilities.strip_slicing",
+      "comparison": "equal",
+      "video_ui": ["driveStripHeight"],
+      "manga_ui": ["driveStripHeight"],
+      "adaptation": "Both image paths can slice tall still images. Video chunk splitting is a different feature and is not copied."
+    },
+    {
+      "id": "strip_overlap",
+      "api_key": "capabilities.strip_overlap",
+      "comparison": "equal",
+      "video_ui": ["driveOverlap"],
+      "manga_ui": ["driveOverlap"],
+      "adaptation": "Overlap is shared image-strip context, not frame interpolation or video overlap."
+    },
+    {
+      "id": "upload_download",
+      "api_key": "capabilities.upload_download",
+      "comparison": "equal",
+      "video_ui": ["driveFile", "driveBtn", "driveDl"],
+      "manga_ui": ["driveFile", "driveBtn", "driveDl"],
+      "adaptation": "Both slots provide explicit upload/process/download flows, with different job protocols and media types."
+    },
+    {
+      "id": "dry_run_build",
+      "api_key": "capabilities.dry_run_build",
+      "comparison": "equal",
+      "video_ui": ["lintBtn", "buildBtn"],
+      "manga_ui": ["buildBtn"],
+      "adaptation": "RVE also has a video plan builder. Manga provides a still-image command preview; neither preview executes by itself."
+    },
+    {
+      "id": "operator_backend",
+      "api_key": "capabilities.operator_upscale_command",
+      "comparison": "equal",
+      "video_ui": ["driveModelHint"],
+      "manga_ui": ["driveModelHint"],
+      "adaptation": "Learned models are operator-configured in both slots. Never accept command text or weights from a browser caller."
+    },
+    {
+      "id": "token_auth",
+      "api_key": "capabilities.token_auth",
+      "comparison": "equal",
+      "video_ui": ["token"],
+      "manga_ui": ["token"],
+      "adaptation": "Keep the same optional-token UX, but use each slot's own token header."
+    },
+    {
+      "id": "cors",
+      "api_key": "capabilities.cors",
+      "comparison": "equal",
+      "video_ui": [],
+      "manga_ui": [],
+      "adaptation": "CORS is a shared transport contract; header names and origins remain slot-specific."
+    },
+    {
+      "id": "batch_cbz",
+      "api_key": "capabilities.batch_cbz",
+      "comparison": "equal",
+      "video_ui": [],
+      "manga_ui": [],
+      "adaptation": "Batch folder processing and CBZ packing are shared still-image CLI capabilities, not a video job-queue feature."
+    }
+  ],
+  "domain_exclusions": {
+    "manga_ui_ids": [
+      "driveInterpMode",
+      "driveInterpFactor",
+      "driveStageOrder",
+      "video_encoder",
+      "audio_encoder",
+      "subtitle_encoder",
+      "interpolate_model",
+      "interpolate_factor",
+      "driveQuality",
+      "modelProbeBtn",
+      "driveModelSource"
+    ],
+    "manga_api_keys": [
+      "interpolate_models",
+      "interpolate_modes_labeled",
+      "video_encoder_presets",
+      "audio_encoder_presets",
+      "subtitle_encoder_presets",
+      "quality_tiers_labeled",
+      "stage_orders_labeled",
+      "model_probe"
+    ],
+    "domain_capabilities": {
+      "video": {
+        "video_encoding": true,
+        "video_interpolation": true
+      },
+      "manga": {
+        "video_encoding": false,
+        "video_interpolation": false
+      }
+    },
+    "video_only_features": [
+      "video encoding presets",
+      "audio/subtitle presets",
+      "frame interpolation",
+      "interpolation stage order",
+      "video scene detection",
+      "video quality tiers"
+    ],
+    "manga_only_adaptations": [
+      "manga/manhwa content recommendations",
+      "still-image CBZ packaging",
+      "nh-dw still-image slot contract"
+    ]
+  }
+}

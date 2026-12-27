@@ -16,6 +16,37 @@ output patch in [`MANIFEST.md`](MANIFEST.md).
 
 ---
 
+## Live restructure (applied on this branch)
+
+Beyond the historical patch split below, the **live packages were restructured**
+so video and picture/manga are separate, properly-named top-level folders:
+
+| Before | After |
+|---|---|
+| `real-video-enhancer/` (video **and** still-image) | `video-enhancer/` — **video only** (module `video_enhancer`) |
+| still-image code embedded in the video package | `manga-picture-upscale/` — own package (module `manga_picture_upscale`) |
+
+- `real-video-enhancer/` → **`video-enhancer/`**; Python module
+  `real_video_enhancer` → `video_enhancer`; workflow
+  `real-video-enhancer.yml` → `video-enhancer.yml`.
+- The **still-image** surface was moved out of the video package: the
+  `image_upscale` module, the `image`/`images`/`verify` CLI commands,
+  `POST /api/image`, the drive-thru still-image branch, and the
+  `__init__` exports. Its canonical home is now **`manga-picture-upscale/`**
+  (built from the pending standalone manga package, module
+  `manga_picture_upscale`, workflow `manga-picture-upscale.yml`).
+- `video-enhancer` is now **video-only** (subcommands: `lint build encode
+  probe model-probe models smoke split concat`); `manga-picture-upscale`
+  owns still images (subcommands: `lint models image images verify`).
+- Tests after the restructure: **video-enhancer 188 passed**,
+  **manga-picture-upscale 30 passed**.
+
+The patches in `patches/` below are the **historical previous-PR diff** and
+still use the *old* paths (`real-video-enhancer/…`, `manga-upscale/…`); they are
+kept for provenance. The live tree reflects the table above.
+
+---
+
 ## The three concerns that were bundled
 
 The old PR mashed together three unrelated bodies of work:

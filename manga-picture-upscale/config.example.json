@@ -1,0 +1,21 @@
+
+{
+  "slot": {
+    "host": "127.0.0.1",
+    "port": 5012,
+    "token": "",
+    "max_upload_mb": 64,
+    "upscale_command": null,
+    "models_dir": null,
+    "note": "Operator-only settings. nh-dw sends image files and validated fields, never command text. Learned models require an external backend and weights."
+  },
+  "plan": {
+    "mode": "image",
+    "content_type": "manga",
+    "upscale_model": "up2x-latest-conservative.pth",
+    "scale": 2,
+    "output_container": "png",
+    "strip_height": 2048,
+    "overlap": 64
+  }
+}
