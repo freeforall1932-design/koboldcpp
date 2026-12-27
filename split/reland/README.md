@@ -1,6 +1,8 @@
 # Re-landing this work on a fresh upstream
 
 Short version: **your plan works**, and this directory is the patch to do it with.
+The full merge → sync → realign runbook, including what to do when the sync has
+already force-reset the branch, is [`RECOVERY-PLAN.md`](RECOVERY-PLAN.md).
 Take upstream as the new base, throw away the conflicted working tree, apply the
 patch, resolve at most four files. The numbers below are why it's safe here.
 
@@ -10,7 +12,7 @@ The patch is the delta from the real merge base (`bc74893e`, 2026-12-06) to this
 branch, and it is shaped almost entirely like *new files*:
 
 ```
-145 files  A  (added — upstream never had them, cannot conflict)
+152 files  A  (added — upstream never had them, cannot conflict)
   5 files  M  (modified — these are the only ones that can)
   0 files  D  (deleted — nothing in the patch deletes anything)
 ```
@@ -31,8 +33,8 @@ So the worst case is four files, and two of them are trivial.
 
 | file | what it is | when to use |
 |---|---|---|
-| `01-fork-base-and-split.patch` | everything from `bc74893e` to this branch: the fork's own work **and** the split (150 files, 2.3 MB) | you are rebuilding from pristine upstream |
-| `02-split-only.patch` | only this branch's 9 commits (85 files, 962 KB) | the fork's earlier work is already on the target |
+| `01-fork-base-and-split.patch` | everything from `bc74893e` to this branch: the fork's own work **and** the split (154 files, 2.4 MB) | you are rebuilding from pristine upstream |
+| `02-split-only.patch` | only this branch's 11 commits (89 files, 997 KB) | the fork's earlier work is already on the target |
 | `fork-and-split.bundle` | the same commits as a git bundle (needs `bc74893e` present at the receiver) | you want real commits, not a diff |
 
 Both patches reverse-check against this tree, i.e. they are exactly what this
@@ -68,11 +70,12 @@ python3 tools/twin_sync.py check
 python3 tests/test_twin_sync.py
 python3 tests/test_conflict_report.py
 python3 tests/test_sync_preflight.py
+python3 tests/test_sync_triage.py
 (cd video-enhancer && python3 -m pytest tests -q -k "not live and not smoke")
 (cd manga-picture-upscale && python3 -m pytest tests -q -k "not live and not smoke")
 ```
 
-Expected: 198 video / 36 manga / 33 root-tool tests, twin check OK.
+Expected: 198 video / 36 manga / 46 root-tool tests, twin check OK.
 
 ## The re-land (bundle route, keeps the commits)
 
@@ -80,7 +83,7 @@ Expected: 198 video / 36 manga / 33 root-tool tests, twin check OK.
 cd koboldcpp-upstream
 git fetch /path/to/fork-and-split.bundle 'refs/heads/*:refs/remotes/fork/*'
 git checkout -b reland concedo
-git cherry-pick bc74893e..fork/arena/42e6dc6b-koboldcpp   # 75 commits, 9 of them ours
+git cherry-pick bc74893e..fork/arena/42e6dc6b-koboldcpp   # 77 commits, 11 of them ours
 ```
 
 Slower and noisier than `git apply --3way` because the fork's own 66 commits are

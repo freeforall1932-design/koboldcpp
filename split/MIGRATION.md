@@ -118,8 +118,15 @@ python3 tools/sync_preflight.py --ref upstream/concedo
 **If the pre-flight says `BLOCKED` (or the conflict wall already happened), do
 not merge at all — re-land instead.** [`reland/README.md`](reland/README.md) has
 the exact recipe plus the patch to do it with, and it is cheap here because the
-delta is 145 added files, 5 modified files and no deletions: at most four files
+delta is 152 added files, 5 modified files and no deletions: at most four files
 need a human look (`koboldcpp.py`, `kcpp_agent.py`, `README.md`, `.gitignore`).
+
+If the sync has **already** run and the branch looks emptied out, do not reason
+about it by hand: pin nothing, invent nothing, and run the post-mortem —
+[`tools/sync_triage.py`](../tools/sync_triage.py) compares the branch against a
+tag taken beforehand and prints `intact` / `partial` / `reset` plus the list of
+paths that vanished. [`reland/RECOVERY-PLAN.md`](reland/RECOVERY-PLAN.md) is the
+whole merge → sync → realign runbook, including the rollback command.
 
 Then merge, letting git follow the restructure's renames:
 
