@@ -84,11 +84,13 @@ so video and picture/manga are separate, properly-named top-level folders:
   it (`globals().get("KOBOLDCPP_GIT_REF") or "concedo"`), so the dead
   `arena/a9d15bb6` / `arena/fc0fadb6` dropdown entries are gone and the
   post-merge change is a single line.
-- **Re-land kit: [`reland/`](reland/README.md)** — the patch (+ bundle) to put
-  all of this work on top of a pristine upstream. The delta is 152 additions,
-  5 modifications, **zero deletions**, so re-applying is a merge-free exercise
-  in at most four files. The runbook for that loop — merge, sync upstream,
-  recover, realign — is [`reland/RECOVERY-PLAN.md`](reland/RECOVERY-PLAN.md).
+- **Sync rules: [`UPSTREAM-SYNC-RULES.md`](../UPSTREAM-SYNC-RULES.md)** — the
+  binding rules for merging, syncing upstream, and adding work so that syncs
+  stay conflict-free (additive-only delta: additions plus 5 whitelist
+  modifications, **zero deletions**). This replaces the former `reland/`
+  patch/bundle recovery kit, removed 2026-12-27 as unused contingency: the
+  2026-12-27 sync merged 642 upstream commits with zero conflicts, so
+  prevention — not recovery patches — is the policy.
 - **Transition guide: [`MIGRATION.md`](MIGRATION.md)** — paths, modules, CLI
   commands, slot ports/tokens, moved config keys, the stricter CORS default, and
   a recipe for syncing upstream without fighting the restructure.
@@ -100,8 +102,9 @@ so video and picture/manga are separate, properly-named top-level folders:
 - **`tools/sync_triage.py`** answers the question you actually have *after* a
   sync: given a tag pinned before it, is the branch still an ancestor chain
   (`intact`), did paths vanish (`partial`), or was the branch force-reset
-  (`reset`)? A `reset` lists exactly the paths the re-land patch has to restore
-  — 152 of them on this tree.
+  (`reset`)? A `reset` lists exactly the paths to restore from the anchor tag
+  — 148 fork-added paths on this tree. (Cross-check first: paths upstream
+  itself deleted in the sync window are not losses — see the sync rules.)
 - **`tools/conflict_report.py`** turns a `git ls-files -u` dump into the short
   list that is actually yours. On the 781-path conflict report attached to this
   work it reports 779 core-upstream files and exactly two decisions:

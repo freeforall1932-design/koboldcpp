@@ -98,7 +98,8 @@ def analyse(repo: Path, good: str, head: str, upstream: str | None = None) -> di
         report["advice"].append(
             f"anchor {good!r} does not resolve: the only way to prove what was "
             "lost is a ref pinned before the sync — fetch the tag, or compare "
-            "against the file list inside split/reland/01-fork-base-and-split.patch")
+            "against the anchor tag's tree (`git ls-tree -r <anchor>`) — see "
+            "UPSTREAM-SYNC-RULES.md")
         return report
     if report["head"] is None:
         report["verdict"] = "unanchored"
@@ -126,7 +127,8 @@ def analyse(repo: Path, good: str, head: str, upstream: str | None = None) -> di
             "force-reset, so the commits are only in the tag / backup branch")
         report["advice"].append(
             f"{len(report['lost'])} path(s) from the anchor are gone from {head}; "
-            "re-land them with split/reland/01-fork-base-and-split.patch")
+            "restore them from the anchor tag — but only after confirming upstream "
+            "did not delete them itself (see UPSTREAM-SYNC-RULES.md)")
         return report
 
     if not report["lost"]:

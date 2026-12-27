@@ -126,7 +126,7 @@ class ResetTests(RepoCase):
         self.assertFalse(report["good_is_ancestor"])
         self.assertTrue(report["head_equals_upstream"])
         self.assertEqual(report["lost"], ["a.txt", "b.txt"])
-        self.assertTrue(any("01-fork-base-and-split.patch" in line
+        self.assertTrue(any("UPSTREAM-SYNC-RULES.md" in line
                             for line in report["advice"]))
 
     def test_reset_without_upstream_ref_still_detected(self):

@@ -109,24 +109,28 @@ python3 tools/sync_preflight.py --ref upstream/concedo
 ```
 
 - `BLOCKED` → do not merge. Shallow clone: `git fetch --unshallow`. No common
-  ancestor: re-land these commits on upstream (`git rebase --onto`) instead of
-  merging.
+  ancestor: stop and repair the history/clone instead of merging — see
+  [`UPSTREAM-SYNC-RULES.md`](../UPSTREAM-SYNC-RULES.md).
 - `CONFLICTS` → it prints the *only* list worth reading: files changed on both
   sides since the merge base. A 3-way conflict is a subset of it.
 - `CLEAN` → nothing overlaps; merge normally.
 
 **If the pre-flight says `BLOCKED` (or the conflict wall already happened), do
-not merge at all — re-land instead.** [`reland/README.md`](reland/README.md) has
-the exact recipe plus the patch to do it with, and it is cheap here because the
-delta is 152 added files, 5 modified files and no deletions: at most four files
-need a human look (`koboldcpp.py`, `kcpp_agent.py`, `README.md`, `.gitignore`).
+not merge at all — fix the clone/history and shrink the fork delta instead.**
+The sync may only ever collide on the five whitelist files (`koboldcpp.py`,
+`kcpp_agent.py`, `README.md`, `.gitignore`, `colab.ipynb`) because everything
+else is additive (148 added files, no deletions);
+[`UPSTREAM-SYNC-RULES.md`](../UPSTREAM-SYNC-RULES.md) is the binding rulebook
+for merges and syncs.
 
 If the sync has **already** run and the branch looks emptied out, do not reason
 about it by hand: pin nothing, invent nothing, and run the post-mortem —
 [`tools/sync_triage.py`](../tools/sync_triage.py) compares the branch against a
 tag taken beforehand and prints `intact` / `partial` / `reset` plus the list of
-paths that vanished. [`reland/RECOVERY-PLAN.md`](reland/RECOVERY-PLAN.md) is the
-whole merge → sync → realign runbook, including the rollback command.
+paths that vanished. [`UPSTREAM-SYNC-RULES.md`](../UPSTREAM-SYNC-RULES.md) is
+the sync rulebook, including the anchor-tag rollback
+(`git push --force origin pre-sync-<date>:concedo`) and the triage cross-check
+— paths upstream itself deleted are not losses and must not be restored.
 
 Then merge, letting git follow the restructure's renames:
 
