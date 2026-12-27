@@ -2631,7 +2631,8 @@ SLOT_VERSION = "1.0.0"
 SLOT_TOKEN_HEADER = "X-Library-Sorter-Token"
 
 
-def slot_health(base, ruleset, model=None, vision=None, media_ruleset=None):
+def slot_health(base, ruleset, model=None, vision=None, media_ruleset=None,
+                media_roots=()):
     return {
         "result": "LibrarySorter",
         "slot": SLOT_NAME,
@@ -2654,6 +2655,7 @@ def slot_health(base, ruleset, model=None, vision=None, media_ruleset=None):
         "capabilities": {
             "sort_mihon_backup": True,
             "classify_image": bool(base),
+            "media_review": bool(media_roots),
             "review_answers": True,
             "rules_json": True,
             "media_folder_sort": False,   # a phone cannot hand us a local folder
@@ -2870,6 +2872,357 @@ def _slot_review(fields, files, work_dir, reject_bucket):
     return out_path, summary
 
 
+REVIEW_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Library sorter — two-pane review</title>
+<style>
+ :root { color-scheme: dark; }
+ body { margin:0; font:14px/1.45 system-ui, sans-serif; background:#15171b; color:#e6e6e6; }
+ header { padding:10px 14px; background:#1d2026; border-bottom:1px solid #2c313a; display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+ h1 { font-size:15px; margin:0 12px 0 0; font-weight:600; }
+ input, button, select { font:inherit; background:#242933; color:#e6e6e6; border:1px solid #39404c; border-radius:6px; padding:5px 8px; }
+ button { cursor:pointer; }
+ button.primary { background:#2f6f4f; border-color:#3d8a63; }
+ button:disabled { opacity:.45; cursor:default; }
+ main { display:grid; grid-template-columns:1fr 1fr; gap:10px; padding:10px; height:calc(100vh - 128px); box-sizing:border-box; }
+ section { background:#1b1f25; border:1px solid #2c313a; border-radius:8px; display:flex; flex-direction:column; min-height:0; }
+ section > h2 { margin:0; padding:8px 10px; font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:#9aa4b2; border-bottom:1px solid #2c313a; display:flex; gap:8px; align-items:center; }
+ .list { overflow:auto; padding:6px; flex:1; min-height:0; }
+ .row { display:flex; gap:8px; align-items:center; padding:6px 8px; border-radius:6px; border:1px solid transparent; }
+ .row:hover { background:#222833; }
+ .row.sel { background:#26303c; border-color:#3a4a5e; }
+ .row .name { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+ .row .meta { color:#8d97a6; font-size:12px; white-space:nowrap; }
+ .chip { border:1px solid #39404c; border-radius:999px; padding:2px 8px; font-size:12px; cursor:pointer; background:#20252d; }
+ .chip:hover { background:#2b323d; }
+ .chip.next { border-color:#6b5a2f; color:#e3c56b; }
+ .chip.keep { border-color:#2f6f4f; color:#7fd6a6; }
+ .chip.reject { border-color:#7a3a3a; color:#e08b8b; }
+ .group { margin:6px 4px 10px; }
+ .group h3 { font-size:12px; color:#9aa4b2; margin:6px 4px; font-weight:600; }
+ .staged { display:flex; gap:6px; flex-wrap:wrap; }
+ .staged .item { border:1px solid #39404c; border-radius:6px; padding:3px 7px; font-size:12px; cursor:pointer; background:#222833; }
+ .staged .item:hover { border-color:#c96; }
+ footer { padding:6px 14px; color:#8d97a6; font-size:12px; display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
+ .bar { height:6px; background:#222833; border-radius:3px; overflow:hidden; flex:1; min-width:120px; }
+ .bar > i { display:block; height:100%; background:#3d8a63; width:0; }
+ .err { color:#e08b8b; }
+ .ok { color:#7fd6a6; }
+ .hidden { display:none !important; }
+</style></head><body>
+<header>
+  <h1>Two-pane review</h1>
+  <select id="mode">
+    <option value="mihon">Mihon backup</option>
+    <option value="media">Sorted folder</option>
+  </select>
+  <span id="mediaPick" class="hidden">
+    <input id="out" placeholder="/path/to/sorted" size="34">
+    <input id="rules" placeholder="rules.json (optional)" size="22">
+  </span>
+  <span id="mihonPick">
+    <input id="backup" type="file" accept=".tachibk,.proto,.gz">
+  </span>
+  <input id="token" type="password" placeholder="slot token" size="14" autocomplete="off">
+  <button id="load">Load</button>
+  <button id="keep" disabled>Keep</button>
+  <button id="next" disabled title="fall through to the runner-up bucket">Next bucket</button>
+  <button id="reject" disabled>Reject</button>
+  <button id="finish" class="primary" disabled>Finish</button>
+</header>
+<main>
+  <section>
+    <h2>Pending <span id="pendingCount" class="meta"></span>
+      <input id="filter" placeholder="filter…" size="14">
+      <button id="all">All</button><button id="none">None</button></h2>
+    <div class="list" id="pending"></div>
+  </section>
+  <section>
+    <h2>Destinations <span id="stagedCount" class="meta"></span>
+      <button id="unstaged">Return all</button></h2>
+    <div class="list">
+      <div id="destinations" class="group"><h3>Move selected to</h3><div class="staged" id="chips"></div></div>
+      <div id="stagedGroups"></div>
+    </div>
+  </section>
+</main>
+<footer>
+  <span id="status">Pick a source and press Load.</span>
+  <div class="bar"><i id="progress"></i></div>
+  <span id="progressText"></span>
+</footer>
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { mode: "mihon", queue: null, items: [], staged: [], selected: new Set(),
+                backup: null, job: null, out: "", rules: "" };
+const escapeHtml = (text) => String(text == null ? "" : text)
+  .replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function keyOf(item) { return item.key || item.path || item.name || item.title; }
+function labelOf(item) { return item.title || item.name || keyOf(item); }
+function storeKey() { return "sorter-review:" + state.mode + ":" + (state.out || state.job || "upload"); }
+
+function headers(extra) {
+  const out = Object.assign({}, extra || {});
+  const token = $("token").value.trim();
+  if (token) out["X-Library-Sorter-Token"] = token;
+  return out;
+}
+
+function setStatus(text, cls) {
+  $("status").textContent = text;
+  $("status").className = cls || "";
+}
+
+function saveStaged() {
+  try { localStorage.setItem(storeKey(), JSON.stringify(state.staged)); } catch (e) {}
+  // also remember it server-side, so a browser crash is not the only memory
+  if (state.mode === "media" && state.out) {
+    fetch("/api/media/stage", { method: "POST", headers: headers({"Content-Type": "application/json"}),
+      body: JSON.stringify({ out: state.out, staged: state.staged }) }).catch(() => {});
+  } else if (state.mode === "mihon" && state.job) {
+    fetch("/api/review/stage", { method: "POST", headers: headers({"Content-Type": "application/json"}),
+      body: JSON.stringify({ job: state.job, staged: state.staged }) }).catch(() => {});
+  }
+  render();
+}
+
+function restoreStaged() {
+  const fromQueue = (state.queue && state.queue.staged) || [];
+  if (Array.isArray(fromQueue) && fromQueue.length) { state.staged = fromQueue; return; }
+  try {
+    const raw = localStorage.getItem(storeKey());
+    if (raw) state.staged = JSON.parse(raw) || [];
+  } catch (e) { state.staged = []; }
+}
+
+async function load() {
+  state.mode = $("mode").value;
+  state.out = $("out").value.trim();
+  state.rules = $("rules").value.trim();
+  setStatus("loading…");
+  try {
+    if (state.mode === "mihon") {
+      const file = $("backup").files[0];
+      if (!file) { setStatus("choose a sorted .tachibk first", "err"); return; }
+      const form = new FormData();
+      form.append("file", file, file.name);
+      const response = await fetch("/api/review/queue", { method: "POST", headers: headers(), body: form });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || ("HTTP " + response.status));
+      state.queue = data; state.job = null; state.backup = file;
+    } else {
+      const response = await fetch("/api/media/queue", { method: "POST",
+        headers: headers({"Content-Type": "application/json"}),
+        body: JSON.stringify({ out: state.out, rules: state.rules || undefined }) });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || ("HTTP " + response.status));
+      state.queue = data; state.backup = null;
+    }
+    state.items = state.queue.items || [];
+    state.selected.clear();
+    restoreStaged();
+    render();
+    const resumed = state.staged.length ? " (" + state.staged.length + " staged restored)" : "";
+    setStatus(state.queue.pending + " pending, source " + (state.queue.source || "folder") + resumed);
+  } catch (error) {
+    setStatus(String(error.message || error), "err");
+  }
+}
+
+function destinations() {
+  const names = new Set(state.queue ? (state.queue.buckets || []) : []);
+  state.items.forEach((item) => {
+    names.add(item.bucket);
+    (item.candidates || []).forEach((c) => names.add(c.bucket));
+  });
+  state.staged.forEach((entry) => names.add(entry.bucket));
+  return [...names].filter(Boolean).sort((a, b) => a.localeCompare(b));
+}
+
+function render() {
+  const stagedIds = new Set(state.staged.map((entry) => entry.id));
+  const filter = ($("filter").value || "").toLowerCase();
+  const pending = state.items.filter((item) => !stagedIds.has(keyOf(item))
+    && (!filter || labelOf(item).toLowerCase().includes(filter)));
+  $("pendingCount").textContent = pending.length + "/" + state.items.length;
+  $("pending").innerHTML = pending.map((item) => {
+    const id = keyOf(item);
+    const chips = (item.candidates || []).slice(0, 3)
+      .map((c) => '<span class="chip next" data-id="' + escapeHtml(id) + '" data-bucket="'
+        + escapeHtml(c.bucket) + '">' + escapeHtml(c.bucket) + "</span>").join(" ");
+    return '<div class="row' + (state.selected.has(id) ? " sel" : "") + '" data-id="' + escapeHtml(id) + '">'
+      + '<input type="checkbox" ' + (state.selected.has(id) ? "checked" : "") + ' data-check="' + escapeHtml(id) + '">'
+      + '<span class="name" title="' + escapeHtml(item.evidence || item.question) + '">' + escapeHtml(labelOf(item)) + "</span>"
+      + '<span class="meta">' + escapeHtml(item.bucket) + "</span>" + chips + "</div>";
+  }).join("") || '<div style="padding:10px;color:#8d97a6">nothing left</div>';
+
+  $("chips").innerHTML = destinations().map((name) =>
+    '<span class="chip" data-dest="' + escapeHtml(name) + '">' + escapeHtml(name) + "</span>").join(" ")
+    + ' <span class="chip keep" data-dest="__keep">Keep in current bucket</span>'
+    + ' <span class="chip next" data-dest="__next">Next bucket (runner-up)</span>'
+    + ' <span class="chip reject" data-dest="__reject">Reject</span>';
+
+  const groups = {};
+  state.staged.forEach((entry) => { (groups[entry.bucket] = groups[entry.bucket] || []).push(entry); });
+  $("stagedGroups").innerHTML = Object.keys(groups).sort().map((bucket) =>
+    '<div class="group"><h3>' + escapeHtml(bucket) + " (" + groups[bucket].length + ')</h3><div class="staged">'
+    + groups[bucket].map((entry) => '<span class="item" data-unstage="' + escapeHtml(entry.id) + '" title="click to take it back">'
+      + escapeHtml(String(entry.label).slice(0, 40)) + "</span>").join("")
+    + "</div></div>").join("");
+  $("stagedCount").textContent = state.staged.length ? state.staged.length + " staged" : "";
+  const total = state.items.length || 1;
+  $("progress").style.width = Math.round(100 * state.staged.length / total) + "%";
+  $("progressText").textContent = state.items.length
+    ? state.staged.length + "/" + state.items.length + " staged" : "";
+  const hasSelection = state.selected.size > 0 || state.staged.length > 0;
+  ["keep", "next", "reject", "finish"].forEach((id) => { $(id).disabled = !hasSelection; });
+  $("load").disabled = false;
+}
+
+function targets() {
+  const ids = state.selected.size ? [...state.selected]
+    : state.items.map(keyOf).filter((id) => !state.staged.some((e) => e.id === id));
+  return state.items.filter((item) => ids.includes(keyOf(item)));
+}
+
+function stage(destination) {
+  const chosen = targets().filter((item) => !state.staged.some((entry) => entry.id === keyOf(item)));
+  if (!chosen.length) return;
+  let bucket = destination, kind = "bucket";
+  if (destination === "__keep") { kind = "keep"; bucket = "Keep in current bucket"; }
+  if (destination === "__next") { kind = "next"; bucket = "Next bucket (runner-up)"; }
+  if (destination === "__reject") { kind = "reject"; bucket = "Reject"; }
+  chosen.forEach((item) => state.staged.push({
+    id: keyOf(item), label: labelOf(item), kind: kind,
+    bucket: kind === "bucket" ? destination : bucket,
+    target: kind === "bucket" ? destination : null,
+    before: item.bucket,
+  }));
+  state.selected.clear();
+  setStatus(chosen.length + " staged for " + bucket);
+  saveStaged();
+}
+
+function unstage(id) {
+  state.staged = state.staged.filter((entry) => entry.id !== id);
+  saveStaged();
+}
+
+function answers() {
+  const rows = [];
+  const groups = {};
+  state.staged.forEach((entry) => {
+    const key = entry.kind + ":" + (entry.target || "");
+    groups[key] = groups[key] || { kind: entry.kind, target: entry.target, ids: [] };
+    groups[key].ids.push(entry.id);
+  });
+  Object.values(groups).forEach((group) => {
+    const row = {};
+    if (state.mode === "mihon") row.keys = group.ids; else row.keys = group.ids;
+    if (group.kind === "keep") row.answer = true;
+    else if (group.kind === "next") row.answer = false;
+    else row.bucket = group.kind === "reject" ? (state.queue.reject_bucket || "Unsorted")
+      : group.target;
+    rows.push(row);
+  });
+  return rows;
+}
+
+async function finish() {
+  if (!state.staged.length) return;
+  $("finish").disabled = true;
+  setStatus("committing " + state.staged.length + " move(s)…");
+  try {
+    if (state.mode === "mihon") {
+      const form = new FormData();
+      form.append("file", state.backup, state.backup.name);
+      form.append("answers", JSON.stringify(answers()));
+      const response = await fetch("/api/sort/review", { method: "POST", headers: headers(), body: form });
+      if (!response.ok) {
+        const detail = await response.json().catch(() => ({}));
+        throw new Error(detail.error || ("HTTP " + response.status));
+      }
+      const blob = await response.blob();
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = "reviewed.tachibk";
+      link.click();
+      setStatus("saved reviewed.tachibk — restore it in Mihon", "ok");
+    } else {
+      const response = await fetch("/api/media/review", { method: "POST",
+        headers: headers({"Content-Type": "application/json"}),
+        body: JSON.stringify({ out: state.out, answers: answers(), on_reject: "next" }) });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || ("HTTP " + response.status));
+      setStatus("moved: " + (data.moved || 0) + ", kept: " + (data.kept || 0)
+        + ", remaining: " + (data.remaining || 0), "ok");
+    }
+    state.staged = [];
+    try { localStorage.removeItem(storeKey()); } catch (e) {}
+    await load();
+  } catch (error) {
+    $("finish").disabled = false;
+    setStatus(String(error.message || error) + " — staged list is kept, press Finish again", "err");
+  }
+}
+
+$("mode").onchange = () => {
+  const media = $("mode").value === "media";
+  $("mediaPick").classList.toggle("hidden", !media);
+  $("mihonPick").classList.toggle("hidden", media);
+};
+$("load").onclick = load;
+$("keep").onclick = () => stage("__keep");
+$("next").onclick = () => stage("__next");
+$("reject").onclick = () => stage("__reject");
+$("finish").onclick = finish;
+$("all").onclick = () => {
+  state.items.filter((item) => !state.staged.some((e) => e.id === keyOf(item)))
+    .forEach((item) => state.selected.add(keyOf(item)));
+  render();
+};
+$("none").onclick = () => { state.selected.clear(); render(); };
+$("unstaged").onclick = () => { state.staged = []; saveStaged(); };
+$("filter").oninput = render;
+$("pending").onclick = (event) => {
+  const chip = event.target.closest(".chip[data-bucket]");
+  if (chip) {
+    const id = chip.dataset.id, bucket = chip.dataset.bucket;
+    state.selected = new Set([id]);
+    stage(bucket);
+    return;
+  }
+  const row = event.target.closest(".row");
+  if (!row) return;
+  const id = row.dataset.id;
+  if (event.shiftKey && state.selected.size) {
+    const order = state.items.map(keyOf);
+    const anchor = order.indexOf([...state.selected][state.selected.size - 1]);
+    const here = order.indexOf(id);
+    const [from, to] = anchor < here ? [anchor, here] : [here, anchor];
+    for (let i = from; i <= to; i += 1) state.selected.add(order[i]);
+  } else if (state.selected.has(id) && event.target.type !== "checkbox") {
+    state.selected.delete(id);
+  } else {
+    state.selected.add(id);
+  }
+  render();
+};
+$("chips").onclick = (event) => {
+  const chip = event.target.closest(".chip[data-dest]");
+  if (chip) stage(chip.dataset.dest);
+};
+$("stagedGroups").onclick = (event) => {
+  const item = event.target.closest("[data-unstage]");
+  if (item) unstage(item.dataset.unstage);
+};
+render();
+</script></body></html>
+"""
+
+
 def cmd_serve(args):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import hmac
@@ -2892,6 +3245,70 @@ def cmd_serve(args):
     vision = None
     jobs = OrderedDict()          # sorted-backup digest -> sort summary (bounded)
 
+    media_roots = [Path(p).expanduser().resolve() for p in (args.media_root or [])]
+
+    def checked_root(raw):
+        """Media routes touch real folders on the operator host; keep them inside
+        the roots the operator declared with --media-root."""
+        if not media_roots:
+            raise SlotError("media review is off: start the slot with "
+                            "--media-root <sorted folder>")
+        try:
+            candidate = Path(str(raw or "")).expanduser().resolve()
+        except (OSError, ValueError) as exc:
+            raise SlotError(f"invalid folder: {exc}") from exc
+        for root in media_roots:
+            if candidate == root or root in candidate.parents:
+                return candidate
+        raise SlotError("that folder is outside the roots this slot was started with")
+
+    def slot_media_queue(payload):
+        root = checked_root(payload.get("out"))
+        if not root.is_dir():
+            raise SlotError(f"{root} is not a folder")
+        ruleset = ruleset_now("media")
+        if payload.get("rules"):
+            ruleset = load_rules(str(payload["rules"]), "media")
+        return media_review_queue(root, ruleset)
+
+    def slot_media_stage(payload):
+        root = checked_root(payload.get("out"))
+        if not root.is_dir():
+            raise SlotError(f"{root} is not a folder")
+        staged = payload.get("staged")
+        if not isinstance(staged, list):
+            raise SlotError("staged must be a JSON array")
+        write_session(root, staged=staged[:2000])
+        return {"staged": len(staged)}
+
+    def slot_media_review(payload):
+        root = checked_root(payload.get("out"))
+        rows = payload.get("answers")
+        if not isinstance(rows, list):
+            raise SlotError("answers must be a JSON array")
+        on_reject = str(payload.get("on_reject") or "next").lower()
+        if on_reject not in ("next", "ask", "reject"):
+            raise SlotError("on_reject must be next, ask or reject")
+        stats = media_apply_answers(
+            root, rows, on_reject=on_reject,
+            reject_bucket=payload.get("reject_bucket"),
+            dry_run=bool(payload.get("dry_run")),
+            rules_path=payload.get("rules"))
+        queue = media_review_queue(root, ruleset_now("media"))
+        return {**stats, "remaining": queue["pending"], "session": queue["session"]}
+
+    def slot_stage_mihon(payload):
+        job = str(payload.get("job") or "").strip()
+        staged = payload.get("staged")
+        if not isinstance(staged, list):
+            raise SlotError("staged must be a JSON array")
+        entry = jobs.get(job)
+        if entry is None:
+            raise SlotError("unknown job — sort the backup in this slot first, or keep "
+                            "the staged list client-side")
+        entry["staged"] = staged[:2000]
+        return {"job": job, "staged": len(staged)}
+
     def slot_queue(fields, files, cache):
         """Pending review items for a batch/trade-window UI — never a model call."""
         backup_file = next((path for name, path in files if name == "file"), None) \
@@ -2905,6 +3322,7 @@ def cmd_serve(args):
         cached = cache.get(digest) if digest else None
         if cached and cached.get("questions"):
             queue = {"pending": len(cached["questions"]),
+                     "staged": cached.get("staged") or [],
                      "review_category": REVIEW_CATEGORY,
                      "reject_bucket": args.reject_bucket or ruleset.default_bucket,
                      "buckets": [b.name for b in ruleset.buckets],
@@ -2998,6 +3416,21 @@ def cmd_serve(args):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _json_body(self):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError as exc:
+                raise SlotError("invalid Content-Length") from exc
+            if length <= 0 or length > 4 * 1024 * 1024:
+                raise SlotError("JSON body must be non-empty and at most 4 MiB")
+            try:
+                value = json.loads(self.rfile.read(length))
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise SlotError("invalid JSON body") from exc
+            if not isinstance(value, dict):
+                raise SlotError("JSON body must be an object")
+            return value
+
         def do_GET(self):
             parsed = urlparse_module(self.path)
             if parsed.path.startswith("/api/") and not self._authorized(parsed.query):
@@ -3005,13 +3438,21 @@ def cmd_serve(args):
                 return
             if parsed.path in ("/api/extra/version", "/api/health"):
                 self._json(200, slot_health(base, ruleset_now(), model, vision,
-                                            ruleset_now("media")))
+                                            ruleset_now("media"), media_roots))
             elif parsed.path == "/api/rules":
                 self._json(200, {"mihon": ruleset_now().spec,
                                  "media": ruleset_now("media").spec})
             elif parsed.path == "/api/models":
                 self._json(200, {"endpoint": base or "", "model": model or "",
                                  "vision": bool(vision)})
+            elif parsed.path in ("/", "/review"):
+                raw = REVIEW_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self._cors()
+                self.end_headers()
+                self.wfile.write(raw)
             else:
                 self._json(404, {"error": "not found"})
         def do_POST(self):
@@ -3023,7 +3464,20 @@ def cmd_serve(args):
                 self._json(401, {"error": "missing or invalid token"})
                 return
             work_dir = Path(tempfile.mkdtemp(prefix="sorter-slot-"))
+            json_routes = ("/api/media/queue", "/api/media/review", "/api/media/stage",
+                           "/api/review/stage")
             try:
+                if parsed.path in json_routes:
+                    payload = self._json_body()
+                    if parsed.path == "/api/media/queue":
+                        self._json(200, slot_media_queue(payload))
+                    elif parsed.path == "/api/media/stage":
+                        self._json(200, slot_media_stage(payload))
+                    elif parsed.path == "/api/media/review":
+                        self._json(200, slot_media_review(payload))
+                    else:
+                        self._json(200, slot_stage_mihon(payload))
+                    return
                 if parsed.path not in ("/api/sort/mihon", "/api/classify",
                                        "/api/sort/review", "/api/review/queue"):
                     self._json(404, {"error": "not found"})
@@ -3635,6 +4089,100 @@ def mihon_review_queue(backup, ruleset=None, report_path=None,
     }
 
 
+REVIEW_SESSION = "review-session.json"
+
+
+def _session_path(root):
+    return Path(root) / REVIEW_SESSION
+
+
+def read_session(root):
+    """Last staged/committed actions for a review folder (crash resume)."""
+    path = _session_path(root)
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def write_session(root, staged=None, committed=None):
+    payload = read_session(root)
+    if staged is not None:
+        payload["staged"] = staged
+    if committed is not None:
+        merged = list(payload.get("committed") or []) + list(committed)
+        payload["committed"] = merged[-500:]
+    payload["updated"] = now_iso()
+    try:
+        atomic_write_bytes(_session_path(root),
+                           json.dumps(payload, indent=1, ensure_ascii=False).encode("utf-8"))
+    except OSError as exc:
+        warn(f"could not save the review session: {exc}")
+    return payload
+
+
+def media_review_queue(out_dir, ruleset=None):
+    """Pending pictures for a two-pane review screen — bucket to bucket, no model call."""
+    root = Path(out_dir).expanduser()
+    if not root.is_dir():
+        raise SlotError(f"{root} is not a folder")
+    items = []
+    for path in sorted(p for p in root.rglob(f"{REVIEW_DIR}/*")
+                       if p.is_file() and not p.name.endswith(".json")):
+        payload = {}
+        sidecar = _sidecar_of(path)
+        if sidecar.is_file():
+            try:
+                payload = json.loads(sidecar.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                payload = {}
+        decision = payload.get("decision") or {"bucket": path.parent.parent.name}
+        probe = payload.get("probe") or {}
+        candidates = candidate_buckets(ruleset, decision, probe,
+                                       path.stem.replace("_", " "))
+        items.append({
+            "path": str(path),
+            "name": path.name,
+            "bucket": path.parent.parent.name,
+            "question": review_question(decision),
+            "evidence": str((decision.get("meta") or {}).get("evidence")
+                            or decision.get("why") or "")[:200],
+            "confidence": decision.get("confidence"),
+            "candidates": candidates,
+        })
+    session = read_session(root)
+    return {
+        "root": str(root),
+        "pending": len(items),
+        "buckets": [b.name for b in (ruleset.buckets if ruleset is not None else [])],
+        "reject_bucket": REJECT_DIR,
+        "items": items,
+        "staged": session.get("staged") or [],
+        "committed": len(session.get("committed") or []),
+        "session": str(_session_path(root)),
+    }
+
+
+def media_apply_answers(out_dir, rows, ruleset=None, on_reject="next",
+                        reject_bucket=None, dry_run=False, rules_path=None):
+    """Apply a staged batch: one call, the same engine the CLI uses."""
+    root = Path(out_dir).expanduser()
+    answers = Answers.from_rows(rows)
+    args = argparse.Namespace(
+        yes=False, no=False, no_prompt=True, dry_run=dry_run, limit=None,
+        manifest=None, reject_bucket=reject_bucket, on_reject=on_reject,
+        rules=rules_path or None)
+    stats = review_media(root, answers, args)
+    if not dry_run:
+        committed = [{"key": key, "bucket": value}
+                     for key, value in (answers.truth or {}).items()]
+        write_session(root, staged=[], committed=committed)
+    return stats
+
+
 def cmd_review(args):
     """`--out` alone = a media run; `--backup` (+ optional `--out` file) = Mihon."""
     answers = load_answers(args.answers)
@@ -3834,6 +4382,9 @@ def build_parser():
     serve.add_argument("--rules", help="Mihon rules JSON the slot sorts with (reloaded on change)")
     serve.add_argument("--media-rules",
                        help="rules JSON for /api/classify (default: built-in media taxonomy)")
+    serve.add_argument("--media-root", action="append", default=None, metavar="DIR",
+                       help="allow the media review routes (two-pane batching over a sorted "
+                            "folder) only inside this directory; repeatable. Off by default.")
     serve.add_argument("--url", help="KoboldCpp endpoint for classify/sort (default: probe)")
     serve.add_argument("--api-key", help="Bearer token for the endpoint")
     serve.add_argument("--max-upload-mb", type=int, default=256)

@@ -1428,11 +1428,12 @@ class TestMihonReview(SorterTest):
 class TestSlot(SorterTest):
     """Start the real slot in-process on an ephemeral port and speak HTTP to it."""
 
-    def start_slot(self, token="s3cret", rules=None, media_rules=None):
+    def start_slot(self, token="s3cret", rules=None, media_rules=None, media_root=None):
         args = sorter.build_parser().parse_args(
             ["serve", "--host", "127.0.0.1", "--port", "0", "--token", token,
              "--url", self.base] + (["--rules", str(rules)] if rules else [])
-            + (["--media-rules", str(media_rules)] if media_rules else []))
+            + (["--media-rules", str(media_rules)] if media_rules else [])
+            + (["--media-root", str(media_root)] if media_root else []))
         def run():
             # the slot prints its banner once; keep it out of the test output
             with contextlib.redirect_stdout(io.StringIO()):
@@ -1446,6 +1447,10 @@ class TestSlot(SorterTest):
                 return port
             time.sleep(0.02)
         self.fail("slot did not start")
+
+    def call_json(self, port, path, payload, token="s3cret"):
+        return self.call(port, path, json.dumps(payload).encode(), token=token,
+                         ctype="application/json")
 
     def call(self, port, path, data=None, token="s3cret", ctype=None):
         headers = {}
@@ -1647,6 +1652,125 @@ class TestSlot(SorterTest):
         self.assertEqual(status, 200)
         backup = sorter.MihonBackup(sorter.unwrap_backup(payload)[0])
         self.assertEqual(len(backup.mangas), 1)
+
+
+class TestMediaSlot(SorterTest):
+    """Standalone review over HTTP: bucket-to-bucket staging with crash resume."""
+
+    # reuse the HTTP client helpers without inheriting TestSlot's tests again
+    def call(self, *args, **kwargs):
+        return TestSlot.call(self, *args, **kwargs)
+
+    def call_json(self, *args, **kwargs):
+        return TestSlot.call_json(self, *args, **kwargs)
+
+    def start_slot(self, *args, **kwargs):
+        return TestSlot.start_slot(self, *args, **kwargs)
+
+    @staticmethod
+    def multipart(*args, **kwargs):
+        return TestSlot.multipart(*args, **kwargs)
+
+    def sorted_with_guesses(self):
+        folder = self.dir / "in"
+        folder.mkdir()
+        (folder / "odd.png").write_bytes(png_bytes(40, 40))
+        out = self.dir / "out"
+        rules = write_rules(self.dir / "rules.json", [
+            {"name": "Objects", "priority": 20, "any": {"subject": ["object"]}},
+            {"name": "Scenes", "priority": 10, "any": {"subject": ["scenery"]}},
+        ])
+        MockKobold.chat_content = AMBIGUOUS_META
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1", "--no-escalate"])
+        return out
+
+    def start(self, media_root):
+        return self.start_slot(media_root=media_root)
+
+    def test_queue_stage_finish_round_trip(self):
+        out = self.sorted_with_guesses()
+        rules = self.dir / "rules.json"
+        port = self.start(out)
+        # the folder's own rules decide what "the next bucket" means
+        status, _headers, body = self.call_json(port, "/api/media/queue",
+                                                {"out": str(out), "rules": str(rules)})
+        self.assertEqual(status, 200)
+        queue = json.loads(body)
+        self.assertEqual(queue["pending"], 1)
+        self.assertEqual(queue["items"][0]["bucket"], "Objects")
+        self.assertEqual(queue["items"][0]["candidates"][0]["bucket"], "Scenes")
+
+        # staging is remembered server-side, so a browser crash resumes here
+        staged = [{"id": "odd.png", "label": "odd.png", "kind": "bucket",
+                   "bucket": "Scenes", "target": "Scenes"}]
+        status, _headers, body = self.call_json(port, "/api/media/stage",
+                                                {"out": str(out), "staged": staged})
+        self.assertEqual(status, 200)
+        status, _headers, body = self.call_json(port, "/api/media/queue",
+                                                {"out": str(out)})
+        self.assertEqual(json.loads(body)["staged"], staged)
+
+        status, _headers, body = self.call_json(
+            port, "/api/media/review",
+            {"out": str(out), "answers": [{"keys": ["odd.png"], "bucket": "Scenes"}]})
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual(result["remaining"], 0)
+        self.assertTrue((out / "Scenes" / "odd.png").is_file())
+        self.assertFalse((out / "Objects" / "_ambiguous" / "odd.png").exists())
+        journal = json.loads((out / sorter.REVIEW_SESSION).read_text())
+        self.assertEqual(journal["staged"], [])
+        self.assertTrue(journal["committed"])
+
+    def test_media_routes_need_an_explicit_root(self):
+        out = self.sorted_with_guesses()
+        port = self.start_slot()
+        status, _headers, body = self.call_json(port, "/api/media/queue",
+                                                {"out": str(out)})
+        self.assertEqual(status, 400)
+        self.assertIn("media-root", json.loads(body)["error"])
+
+    def test_media_routes_refuse_folders_outside_the_root(self):
+        out = self.sorted_with_guesses()
+        port = self.start(out)
+        status, _headers, body = self.call_json(port, "/api/media/queue",
+                                                {"out": str(self.dir / "somewhere-else")})
+        self.assertEqual(status, 400)
+        self.assertIn("outside", json.loads(body)["error"])
+
+    def test_review_page_is_served(self):
+        port = self.start(self.dir)
+        status, headers, body = self.call(port, "/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers["Content-Type"])
+        html = body.decode()
+        self.assertIn("Two-pane review", html)
+        self.assertIn("Finish", html)
+        self.assertIn("/api/media/queue", html)
+        self.assertNotIn("s3cret", html)      # never bake the token into the page
+
+    def test_mihon_staging_is_remembered_by_job(self):
+        port = self.start_slot()
+        MockKobold.chat_content = json.dumps({"items": [{
+            "index": 1, "bucket": "Manga", "confidence": 0.62, "why": "a",
+            "alternatives": [{"bucket": "Doujin", "p": 0.58}]}]})
+        blob, _proto = backup_bytes([manga_bytes(url="m/1", title="Mystery",
+                                                 genres=["Drama"])])
+        body, ctype = self.multipart(fields={"mode": "auto"},
+                                         files=[("file", "in.tachibk", blob)])
+        _status, headers, _payload = self.call(port, "/api/sort/mihon", body, ctype=ctype)
+        job = headers["X-Sorter-Job"]
+        staged = [{"id": "Mystery", "label": "Mystery", "kind": "bucket",
+                   "bucket": "Doujin", "target": "Doujin"}]
+        status, _headers, body = self.call_json(port, "/api/review/stage",
+                                                {"job": job, "staged": staged})
+        self.assertEqual(status, 200)
+        body, ctype = self.multipart(files=[("file", "sorted.tachibk", _payload)])
+        _status, _headers, raw = self.call(port, "/api/review/queue", body, ctype=ctype)
+        self.assertEqual(json.loads(raw)["staged"], staged)
 
 
 # --------------------------------------------------------------------------- #

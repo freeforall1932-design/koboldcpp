@@ -71,7 +71,8 @@ async function health(entry) {
 | sorter `sort_mihon_backup` | `/api/sort/mihon` works | "Sort my library" |
 | sorter `classify_image` | a model endpoint is configured | "Where does this belong?" |
 | sorter `review_answers` | `/api/sort/review` works | the yes/no review queue |
-| sorter `media_folder_sort` | always `false` — a phone cannot hand over a local folder | keep media folder sorting in the CLI |
+| sorter `media_review` | the slot was started with `--media-root` | the folder two-pane review (browser on the operator host) |
+| sorter `media_folder_sort` | always `false` — a phone cannot hand over a local folder | keep media *folder sorting* in the CLI; only *review* is HTTP |
 | upscale `still_image_upscale`, `strip_slicing`, `upload_download` | upscaling is available | "Upscale page" |
 | upscale `learned_models_runnable` | an operator command is configured | offer *learned* model names; otherwise offer lanczos only and say it is a resize |
 
@@ -294,6 +295,49 @@ Fifty pendings are not fifty dialogs. Treat review as **two panes**:
 - The CLI asks the same question with the same text, so reviewing on the phone and later running
   `sorter.py review` stay consistent.
 
+## 4c. Same two panes for the standalone sorter (folder to bucket)
+
+The standalone sorter gets the identical interaction, one level lower: items are pictures in
+`<out>/<bucket>/_ambiguous/`, destinations are buckets (`--media-root` gates the routes).
+
+```json
+POST /api/media/queue     {"out": "/home/me/Pictures/sorted", "rules": "rules.json"}
+ -> {"root": "...", "pending": 7, "buckets": ["Characters", "Objects", …],
+     "items": [{"path": ".../Objects/_ambiguous/odd_a.png", "name": "odd_a.png",
+                "bucket": "Objects", "question": "Keep this in Objects?",
+                "evidence": "bezel and a seam are visible…", "confidence": 0.55,
+                "candidates": [{"bucket": "Photographs", "p": 0.5, "why": "next best reading"}]}],
+     "staged": [...], "committed": 12, "session": ".../review-session.json"}
+
+POST /api/media/stage     {"out": "...", "staged": [{"id": "odd_a.png", "bucket": "Photographs"}]}
+POST /api/media/review    {"out": "...", "answers": [{"keys": ["odd_a.png"], "bucket": "Photographs"}],
+                           "on_reject": "next", "dry_run": false}
+ -> {"asked": 1, "kept": 0, "moved": 1, "skipped": 0, "remaining": 0, "session": "…"}
+```
+
+- The same page (`GET /` on the slot) drives both modes: Mihon = upload a sorted `.tachibk`,
+  folder = type the sorted folder path. Click to stage, click in the destination pane to take it
+  back, `Finish` commits once.
+- Media routes are off without `--media-root DIR` and refuse any folder outside those roots.
+- `on_reject` semantics are the slot's own (`next` = runner-up bucket, `reject` = `_rejected/`),
+  identical to the CLI flags.
+
+## 4d. Interruptions: nothing is redone from scratch
+
+Both modes already make committed work durable — answered pictures leave `_ambiguous/`, answered
+Mihon entries leave `Needs review`, and every decision lands in `review-answers.jsonl` /
+`<backup>.review.jsonl`. On top of that, the *uncommitted* selection survives a crash three ways:
+
+| Where | What it holds | Survives |
+|---|---|---|
+| `review-session.json` in the sorted folder | last staged list + committed count | slot restart, browser crash, machine reboot |
+| slot job cache (16 sorts, keyed by `X-Sorter-Job`) | staged Mihon answers per sorted backup | tab crash; lost on slot restart (the browser copy still wins) |
+| browser `localStorage` (per folder / job) | the same staged list, restored on load | everything except a different browser |
+
+The queue routes return that staged list (`staged`), so the page re-opens exactly where it was.
+Re-sending the same answers is idempotent, and a `Finish` that fails mid-way keeps the staged list
+so pressing **Finish** again retries only the remainder.
+
 ## 5. One user flow, both features
 
 ```text
@@ -331,10 +375,13 @@ upscaler changes pixels. Do not merge their settings; do reuse one slot-URL/toke
    "next" ones in their runner-up category, and none remain in `Needs review`.
 5. `POST /api/classify` one manga page and one chart screenshot; confirm different `bucket`
    values and that `labels.content` distinguishes `manga_page` from `stock_chart`.
-6. `POST /api/upscale` one page (lanczos) and one tall strip; verify output dimensions are
+6. Folder review: `sorter.py media` on a folder with ambiguous pictures, then the page at
+   `http://host:5013/` → queue/stage/review. Kill the tab after staging, reopen: the selection is
+   back from `review-session.json`. Confirm the routes refuse a folder outside `--media-root`.
+7. `POST /api/upscale` one page (lanczos) and one tall strip; verify output dimensions are
    exactly `input × scale` and the seams are clean; confirm a JSON body to `/api/upscale`
    returns **400**.
-7. Extension-origin CORS: a browser fetch from the extension origin with the token reads both
+8. Extension-origin CORS: a browser fetch from the extension origin with the token reads both
    slots; without `--cors-origin` the wildcard applies, and no credentials are ever sent.
 
 Anything that fails here is a wiring bug in the extension (or a missing operator setting),

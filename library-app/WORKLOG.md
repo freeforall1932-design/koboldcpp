@@ -674,3 +674,35 @@ answers is idempotent.
 
 Tests: 86 -> **89** (queue from job cache, queue fallback without a job, batch `keys` row).
 
+## Two-pane review for the standalone sorter + crash resume in both modes
+
+**Ask.** The standalone sorter should be wired like the Mihon one: two windows, bucket to bucket,
+change the destination, confirm with Finish — and if something fails half-way, keep the cached
+answers / last action so nothing starts from scratch. Same for nh-dw.
+
+**Server.** Media mode was CLI-only, so the same interaction had nothing to talk to. Added:
+
+- `media_review_queue(out, ruleset)` — pending pictures from `<out>/**/_ambiguous/` with
+  `question`, `evidence`, decided bucket and the ranked `candidates` (from the sidecar's
+  `alternatives`, mapped through the rules). No model call.
+- `media_apply_answers(...)` — one commit through `review_media(..., no_prompt=True)`, so the web
+  path and `sorter.py review` share one engine.
+- Routes: `POST /api/media/queue`, `/api/media/stage`, `/api/media/review` (JSON), and
+  `/api/review/stage` for Mihon (staged answers attached to the `X-Sorter-Job` key). Media routes
+  are **off** unless the slot is started with `--media-root DIR` and refuse any path outside it.
+- `review-session.json` in the sorted folder holds the staged list + commit count; `staged` comes
+  back in every queue response so a refresh/crash resumes. Mihon uses the job cache for the same,
+  with the browser's `localStorage` as the third copy. Committed work was already durable
+  (answered items leave `_ambiguous/` / `Needs review`), so a retry only covers the remainder.
+- `GET /` on the slot now serves a self-contained two-pane page (no build step, no CDN): mode
+  switch (Mihon backup upload vs sorted folder), shift-range + All/None + filter, destination
+  chips from the candidates, staged groups with click-to-return, `Finish` = one commit, progress
+  bar, error text that keeps the staged list for a retry.
+
+**Docs.** README: the review loop gained the page, the route table and the resume story.
+`NHDW_WIRING.md`: capability `media_review`, §4c (folder to bucket contract) and §4d (the three
+places the staged selection survives), plus a verification step for kill-and-reopen.
+
+Tests: 89 -> **94** (queue/stage/finish round trip, routes need `--media-root`, routes refuse
+outside paths, the page is served without the token baked in, Mihon staging remembered by job).
+

@@ -127,6 +127,10 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
   or name the right bucket; `--on-reject next|ask|reject`, `--yes`/`--no`/`--answers`/`--dry-run`/
   `--limit`. Shortlist computed at sort time (`candidates` in the report and the slot), so "no"
   costs zero model calls.
+- [x] **Two-pane review for the standalone sorter**: `GET /` page + `/api/media/{queue,stage,review}`
+  (gated by `--media-root`), bucket-to-bucket staging with click-to-return and one `Finish`
+  commit; staged selections resume from `review-session.json` / the job cache / `localStorage`, so
+  an interrupted session never restarts the whole folder.
 - [x] **Batch/trade-window review for nh-dw**: `POST /api/review/queue` (pending + candidates,
   job cache keyed by the returned backup, graceful fallback) and batched answer rows
   (`{"keys": [...], "bucket": "X"}`), documented as a two-pane stage/commit flow in
