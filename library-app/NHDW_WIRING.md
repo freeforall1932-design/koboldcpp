@@ -127,10 +127,15 @@ question per entry — nothing else:
 POST /api/sort/review      multipart: file=<the sorted backup>, fields:
   answers        JSON array  [{"key": "1:abc#3", "answer": true},
                               {"key": "1:abc#4", "bucket": "Manhwa / Manhua"},
-                              {"key": "1:abc#5", "answer": false}]
+                              {"key": "1:abc#5", "answer": false},
+                              {"keys": ["1:abc#6", "1:abc#7", "1:abc#8"],
+                               "bucket": "Doujin"}]
   reject_bucket  optional    last resort when no runner-up exists (default "Unsorted")
   review_category optional   default "Needs review"
 ```
+
+A row may address **one** item (`key`) or **many** (`keys`, or `items`/`titles`) — that is the
+"move all selected to X" click: one object in the array, one request, one commit.
 
 - `answer: true` → the entry stays in its category, the `Needs review` membership is removed.
 - `"bucket": "<name>"` → **straight to the correct category** (it is created if the slot's rules
@@ -163,6 +168,28 @@ because the CLI's `sorter.py review` asks exactly the same sentence.
 
 This is the same decision the CLI writes into a sidecar; it is a *suggestion*, so the extension
 should show the bucket + evidence and let the user accept it.
+
+### 3.3b `POST /api/review/queue` — draw the review screen without re-asking the model
+
+`multipart/form-data`: `file` = the sorted backup (required), optional second part
+`report` = `<out>.report.jsonl` if you kept it, optional field `job` = the `X-Sorter-Job`
+header from the sort. Response **200** `application/json`:
+
+```json
+{"pending": 51, "review_category": "Needs review", "reject_bucket": "Unsorted",
+ "buckets": ["Doujin", "Manga", "Manhwa / Manhua", "…"],
+ "source": "job-cache",
+ "items": [{"key": "1:abc#3", "title": "…", "genres": ["Drama"],
+            "bucket": "Doujin", "question": "Keep this in Doujin?", "confidence": 0.62,
+            "candidates": [{"bucket": "Manga", "p": 0.58, "why": "runner-up reading"}]}]}
+```
+
+- `source: "job-cache"` — the slot remembers the last 16 sorts, so the returned backup resolves
+  to the full queue **with candidates**; `X-Sorter-Job` on the sort response is that key.
+- `source: "backup"` — parsed from the backup alone (bucket + question, empty `candidates`);
+  degrade gracefully, it is not an error.
+- Uploading the `report` part gives candidates even after the cache evicted the job.
+- This route never calls the model and never writes anything.
 
 ### 3.4 `GET /api/rules` — the taxonomy in force
 
@@ -210,15 +237,73 @@ Rules that matter for a combined session:
 
 ---
 
+## 4b. Manual review at scale: batch selection + the trade-window pattern
+
+Fifty pendings are not fifty dialogs. Treat review as **two panes**:
+
+```text
++-- pending (review queue) ----------------+   +-- destinations ----------------------+
+| [x] Mystery        -> Doujin?  [Manga .58] |   |  Keep in Doujin          (answer) |
+| [x] Another Title  -> Manga?   [Doujin .51]| > |  Manga                   (bucket) |
+| [ ] A Third        -> Manga?              |   |  Manhwa / Manhua         (bucket) |
+| ... 48 more                               |   |  Next bucket (runner-up) (answer:false)
++-------------------------------------------+   +------------------------------------+
+                       [ Commit 2 moves ]   [ Undo ]   [ Cancel ]
+```
+
+**Interaction, in the order that avoids mistakes**
+
+1. **Load** — `POST /api/review/queue` once, render the left pane. Show `question` verbatim and
+   the candidate chips as one-tap destinations (they are already ranked).
+2. **Click to move it over** — clicking an item stages it in the right pane and it leaves the
+   visible pending list. **Clicking it in the right pane sends it back** — the trade-window
+   behaviour: nothing is decided, the item is only on the other side of the trade.
+3. **Batch it** — checkbox multi-select with shift-range, plus the three helpers that matter:
+   *all items with this candidate* (e.g. every `Doujin .58`), *all items currently in this
+   bucket*, and a title search box. Select 20, click one destination chip, all 20 are staged.
+4. **Commit** — one request, one array:
+
+   ```js
+   const answers = [];
+   for (const [destination, items] of groupBy(staged, i => i.destination)) {
+     const keys = items.map(item => item.key);
+     answers.push(destination.kind === "keep" ? { keys, answer: true }
+                : destination.kind === "next" ? { keys, answer: false }
+                : { keys, bucket: destination.bucket });
+   }
+   const form = new FormData();
+   form.append("file", sortedBackupBlob, "sorted.tachibk");
+   form.append("answers", JSON.stringify(answers));
+   // POST /api/sort/review -> reviewed.tachibk; save as a NEW file, then restore
+   ```
+
+5. **After commit** — save the returned bytes beside the sorted backup (the input is never
+   modified). If something still looks wrong after restoring, re-run review on the *sorted*
+   file: answered items are gone from `Needs review`, so the queue only shows what is left.
+
+**Why this is safe**
+
+- Staged is not written: until Commit there is no request at all; Cancel/Undo is client state.
+- The server never mutates the uploaded backup, and a review only removes the category the sort
+  added plus the `Needs review` membership — pre-existing categories survive.
+- Answers are keyed to entries, not positions; unanswered entries default to **keep**, so a
+  half-finished session cannot scatter the library. Re-sending the same answers is idempotent.
+- Every destination is explicit: "next bucket" = `answer:false` (server picks the runner-up),
+  a named bucket = `bucket:"X"` (created if missing), a deliberate park =
+  `bucket:"<reject_bucket>"` — never an implicit delete.
+- The CLI asks the same question with the same text, so reviewing on the phone and later running
+  `sorter.py review` stay consistent.
+
 ## 5. One user flow, both features
 
 ```text
  1. pick a backup (or a page image)          extension
  2. POST /api/sort/mihon                     sorter slot 5013
  3. save sorted.tachibk, show bucket counts  extension
- 4. if X-Sorter-Review > 0: ask each
-    "Keep this in <bucket>?"  yes/no          extension (question text from the slot)
- 5. POST /api/sort/review with the answers   sorter slot 5013
+ 4. if X-Sorter-Review > 0: POST /api/review/queue
+    -> two-pane review, batch select, stage   extension (question text from the slot)
+ 5. POST /api/sort/review: one batch row per
+    destination ("keys" + bucket/answer)      sorter slot 5013
  6. save reviewed.tachibk → user restores    Mihon (Settings → Backup → Restore)
  7. optional: for a selected page,
     POST /api/upscale                         upscale slot 5012
@@ -240,8 +325,10 @@ upscaler changes pixels. Do not merge their settings; do reuse one slot-URL/toke
 3. Sort a real backup in `--mode offline` first (no model dependency), restore in Mihon,
    confirm the new categories appear and pre-existing memberships survived.
 4. Sort again with `mode=auto` and a configured endpoint; confirm `X-Sorter-Review` > 0 when
-   the model is unsure, answer them through `/api/sort/review`, restore again, confirm the
-   entries left `Needs review` and the "no" ones moved to `Unsorted`.
+   the model is unsure. `POST /api/review/queue` with the returned backup → pending list with
+   candidates (`source:"job-cache"`). Stage three entries to one destination and two to "next
+   bucket", commit as **two** batch rows, restore: the named-bucket entries landed there, the
+   "next" ones in their runner-up category, and none remain in `Needs review`.
 5. `POST /api/classify` one manga page and one chart screenshot; confirm different `bucket`
    values and that `labels.content` distinguishes `manga_page` from `stock_chart`.
 6. `POST /api/upscale` one page (lanczos) and one tall strip; verify output dimensions are

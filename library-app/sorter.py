@@ -2625,6 +2625,8 @@ def cmd_media(args):
 # --------------------------------------------------------------------------- #
 
 SLOT_NAME = "library-sorter"
+#: How many recent sorts keep their review queue available without a resend.
+JOB_CACHE_LIMIT = 16
 SLOT_VERSION = "1.0.0"
 SLOT_TOKEN_HEADER = "X-Library-Sorter-Token"
 
@@ -2782,7 +2784,10 @@ def _slot_sort_mihon(fields, files, base, rules_path, work_dir):
         "buckets": dict(Counter(row.get("bucket") for row in rows)),
         "review": len(questions),
         "questions": [{"key": row.get("key"), "title": row.get("title"),
-                       "bucket": row.get("bucket"), "question": row.get("question")}
+                       "genres": row.get("genres") or [],
+                       "bucket": row.get("bucket"), "question": row.get("question"),
+                       "confidence": row.get("confidence"),
+                       "candidates": row.get("candidates") or []}
                       for row in questions],
         "rules": ruleset.valid_names(),
         "dry_run": dry_run,
@@ -2885,6 +2890,35 @@ def cmd_serve(args):
     base = None
     model = None
     vision = None
+    jobs = OrderedDict()          # sorted-backup digest -> sort summary (bounded)
+
+    def slot_queue(fields, files, cache):
+        """Pending review items for a batch/trade-window UI — never a model call."""
+        backup_file = next((path for name, path in files if name == "file"), None) \
+            or next((path for _name, path in files), None)
+        if backup_file is None:
+            raise SlotError("a backup file part is required")
+        report_file = next((path for name, path in files if name == "report"), None)
+        ruleset = ruleset_now("mihon")
+        digest = str(fields.get("job") or "").strip() or \
+            hashlib.sha256(backup_file.read_bytes()).hexdigest()
+        cached = cache.get(digest) if digest else None
+        if cached and cached.get("questions"):
+            queue = {"pending": len(cached["questions"]),
+                     "review_category": REVIEW_CATEGORY,
+                     "reject_bucket": args.reject_bucket or ruleset.default_bucket,
+                     "buckets": [b.name for b in ruleset.buckets],
+                     "source": "job-cache",
+                     "items": cached["questions"]}
+        else:
+            queue = mihon_review_queue(
+                backup_file, ruleset, report_file,
+                review_category=fields.get("review_category") or REVIEW_CATEGORY,
+                reject_bucket=(fields.get("reject_bucket") or args.reject_bucket
+                               or ruleset.default_bucket))
+            queue["source"] = "backup"
+        return queue
+
     configured = bool(args.url or os.environ.get("KCPP_URL")
                      or Path("koboldcpp_endpoint.json").is_file()
                      or (SCRIPT_DIR / "koboldcpp_endpoint.json").is_file())
@@ -2940,12 +2974,14 @@ def cmd_serve(args):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _bytes(self, path, filename, summary):
+        def _bytes(self, path, filename, summary, extra=None):
             raw = Path(path).read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            for key, value in (extra or {}).items():
+                self.send_header(key, str(value))
             self.send_header("X-Sorter-Buckets",
                              ",".join(sorted(summary.get("buckets") or {})))
             self.send_header("X-Sorter-Review", str(summary.get("review", 0)))
@@ -2989,7 +3025,7 @@ def cmd_serve(args):
             work_dir = Path(tempfile.mkdtemp(prefix="sorter-slot-"))
             try:
                 if parsed.path not in ("/api/sort/mihon", "/api/classify",
-                                       "/api/sort/review"):
+                                       "/api/sort/review", "/api/review/queue"):
                     self._json(404, {"error": "not found"})
                     return
                 if not self.headers.get("Content-Type", "").lower().startswith(
@@ -3007,7 +3043,16 @@ def cmd_serve(args):
                     if out_path is None:
                         self._json(200, summary)
                     else:
-                        self._bytes(out_path, "sorted.tachibk", summary)
+                        digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
+                        jobs[digest] = summary
+                        while len(jobs) > JOB_CACHE_LIMIT:
+                            jobs.popitem(last=False)
+                        # X-Sorter-Job lets the caller fetch the review queue later
+                        # without ever having to keep or resend the report file.
+                        self._bytes(out_path, "sorted.tachibk", summary,
+                                    extra={"X-Sorter-Job": digest})
+                elif parsed.path == "/api/review/queue":
+                    self._json(200, slot_queue(fields, files, jobs))
                 else:
                     out_path, summary = _slot_review(fields, files, work_dir,
                                                      args.reject_bucket)
@@ -3069,9 +3114,22 @@ class Answers:
     @classmethod
     def from_rows(cls, rows):
         truth, buckets = {}, {}
+        expanded = []
         for row in rows or []:
             if not isinstance(row, dict):
                 continue
+            # Batch form: one row, many targets — {"bucket": "X", "keys": [k, k, ...]}
+            # so a "move all selected to X" click is one object, not N round trips.
+            many = row.get("keys") or row.get("items") or row.get("titles")
+            if isinstance(many, (list, tuple)) and many:
+                for value in many:
+                    clone = {k: v for k, v in row.items()
+                             if k not in ("keys", "items", "titles")}
+                    clone["key"] = value
+                    expanded.append(clone)
+                continue
+            expanded.append(row)
+        for row in expanded:
             answer = row.get("answer")
             if isinstance(answer, str):
                 answer = answer.strip().lower() in ("y", "yes", "true", "1", "keep")
@@ -3521,6 +3579,60 @@ def review_mihon(backup, answers=None, args=None):
     write_jsonl(log_path, decisions)
     info(f"answers: {log_path}")
     return stats
+
+
+def mihon_review_queue(backup, ruleset=None, report_path=None,
+                       review_category=None, reject_bucket=None):
+    """Everything a batch/trade-window UI needs about the pending guesses.
+
+    Works from the sorted backup alone (bucket + question); when the sort report is
+    available it also carries the runner-up `candidates` per entry, so a UI never has to
+    ask the model (or the sorter) again to draw the destination chips.
+    """
+    review_name = review_category or REVIEW_CATEGORY
+    loaded, _container = load_backup(backup)
+    review_order = next((c.order for c in loaded.categories
+                         if norm_text(c.name) == norm_text(review_name)), None)
+    names_by_order = {c.order: c.name for c in loaded.categories}
+    rows = {}
+    if report_path and Path(report_path).is_file():
+        for line in Path(report_path).read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row.get("title"):
+                rows[str(row["title"])] = row
+    items = []
+    if review_order is not None:
+        for manga in loaded.mangas:
+            if review_order not in manga.categories:
+                continue
+            row = rows.get(manga.title) or {}
+            added = row.get("category_order")
+            decided = ([names_by_order.get(added, "?")] if isinstance(added, int)
+                       else [names_by_order.get(o, "?") for o in sorted(manga.categories)
+                             if o != review_order])
+            decision = row or {"bucket": decided[0] if decided else ""}
+            candidates = row.get("candidates")
+            if not candidates:
+                candidates = candidate_buckets(ruleset, decision)
+            items.append({
+                "key": row.get("key") or f"{manga.title}",
+                "title": manga.title,
+                "genres": manga.genres[:8],
+                "bucket": decided[0] if decided else "",
+                "question": row.get("question") or review_question(decision),
+                "confidence": row.get("confidence"),
+                "candidates": candidates,
+            })
+    return {
+        "pending": len(items),
+        "review_category": review_name,
+        "reject_bucket": reject_bucket or "Unsorted",
+        "buckets": [b.name for b in (ruleset.buckets if ruleset is not None else [])],
+        "items": items,
+    }
 
 
 def cmd_review(args):

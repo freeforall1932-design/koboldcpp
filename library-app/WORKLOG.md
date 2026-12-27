@@ -647,3 +647,30 @@ Tests 79 -> **86** (fall-through to the runner-up for media and Mihon, `--on-rej
 `ask` with a number and with a typed new bucket, answers-file bucket jump, slot bucket jump).
 `review-answers.jsonl`/`<backup>.review.jsonl` now record the candidates that were offered.
 
+## Manual review as a batch operation (nh-dw two-pane "trade" review)
+
+**Ask.** If manual sorting is unavoidable, tell nh-dw how to make it batch-friendly — pick a
+destination and apply it to a selection, or a trade-window where clicking moves an item to the
+other side and clicking it there brings it back.
+
+**Server support added** (so the UI can be drawn without guesswork):
+
+- `POST /api/review/queue` — pending items with `question`, decided `bucket`, `genres`,
+  `confidence` and the ranked `candidates`; no model call, nothing written. The slot keeps the
+  last 16 sort summaries keyed by the returned backup's sha256 (`X-Sorter-Job` header), so the
+  queue comes back with candidates from the backup alone; a cache miss degrades to parsing the
+  backup (`source:"backup"`, empty candidates) instead of failing.
+- `answers` rows accept **`keys`** (or `items`/`titles`) as well as a single `key`, so "move all
+  selected to X" is one object in one request — one commit for the whole batch.
+- `_slot_sort_mihon`'s dry-run summary now includes `candidates` and `genres` per question.
+
+**Documented UX** (`NHDW_WIRING.md` §4b): two panes; click to stage, click again to take it back
+(trade-window); multi-select with shift-range plus "all with this candidate" / "all in this
+bucket" / title search; destination chips are the pre-ranked candidates; **Commit** sends one
+batch row per destination (`answer:true` = keep, `answer:false` = next bucket, `bucket:"X"` =
+named, `bucket:"<reject>"` = deliberate park), and the returned file is always saved as a new
+backup. Staged state is client-side only; unanswered entries default to keep; re-sending the same
+answers is idempotent.
+
+Tests: 86 -> **89** (queue from job cache, queue fallback without a job, batch `keys` row).
+

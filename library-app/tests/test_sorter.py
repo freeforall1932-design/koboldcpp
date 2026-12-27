@@ -1579,6 +1579,65 @@ class TestSlot(SorterTest):
         self.assertIn(orders["Manhwa / Manhua"], backup.mangas[0].categories)
         self.assertNotIn(orders["Manga"], backup.mangas[0].categories)
 
+    def test_queue_endpoint_lists_pending_items_with_candidates(self):
+        """The trade-window UI reads this instead of re-asking the model."""
+        port = self.start_slot()
+        MockKobold.chat_content = json.dumps({"items": [{
+            "index": 1, "bucket": "Manga", "confidence": 0.62, "why": "serialised",
+            "alternatives": [{"bucket": "Doujin", "p": 0.58}]}]})
+        blob, _proto = backup_bytes([manga_bytes(url="m/1", title="Mystery", genres=["Drama"]),
+                                     manga_bytes(url="m/2", title="Other", genres=["Drama"])])
+        body, ctype = self.multipart(fields={"mode": "auto"},
+                                     files=[("file", "in.tachibk", blob)])
+        _status, headers, payload = self.call(port, "/api/sort/mihon", body, ctype=ctype)
+        self.assertIn("X-Sorter-Job", headers)
+        # queue straight from the returned backup: candidates come from the job cache
+        body, ctype = self.multipart(files=[("file", "sorted.tachibk", payload)])
+        status, _headers, raw = self.call(port, "/api/review/queue", body, ctype=ctype)
+        self.assertEqual(status, 200)
+        queue = json.loads(raw)
+        self.assertEqual(queue["source"], "job-cache")
+        self.assertGreaterEqual(queue["pending"], 1)
+        item = next(entry for entry in queue["items"] if entry["title"] == "Mystery")
+        self.assertEqual(item["question"], "Keep this in Manga?")
+        self.assertIn("Doujin", [c["bucket"] for c in item["candidates"]])
+        self.assertIn("Manga", queue["buckets"])
+
+    def test_queue_endpoint_works_without_a_cached_job(self):
+        port = self.start_slot()
+        blob, _proto = backup_bytes([manga_bytes(url="m/1", title="Plain")])
+        body, ctype = self.multipart(files=[("file", "in.tachibk", blob)])
+        status, _headers, raw = self.call(port, "/api/review/queue", body, ctype=ctype)
+        self.assertEqual(status, 200)
+        queue = json.loads(raw)
+        self.assertEqual(queue["source"], "backup")
+        self.assertEqual(queue["pending"], 0)
+
+    def test_batch_answer_row_moves_many_entries_at_once(self):
+        """One "move all selected to X" object, not one request per entry."""
+        port = self.start_slot()
+        MockKobold.chat_content = json.dumps({"items": [
+            {"index": 1, "bucket": "Manga", "confidence": 0.62, "why": "a",
+             "alternatives": [{"bucket": "Doujin", "p": 0.58}]},
+            {"index": 2, "bucket": "Manga", "confidence": 0.62, "why": "b",
+             "alternatives": [{"bucket": "Doujin", "p": 0.58}]}]})
+        blob, _proto = backup_bytes([manga_bytes(url="m/1", title="One", genres=["Drama"]),
+                                     manga_bytes(url="m/2", title="Two", genres=["Drama"])])
+        body, ctype = self.multipart(fields={"mode": "auto"},
+                                     files=[("file", "in.tachibk", blob)])
+        _status, _headers, payload = self.call(port, "/api/sort/mihon", body, ctype=ctype)
+        answers = json.dumps([{"keys": ["One", "Two"], "bucket": "Manhwa / Manhua"}])
+        body, ctype = self.multipart(fields={"answers": answers},
+                                     files=[("file", "sorted.tachibk", payload)])
+        status, _headers, reviewed = self.call(port, "/api/sort/review", body, ctype=ctype)
+        self.assertEqual(status, 200)
+        backup = sorter.MihonBackup(sorter.unwrap_backup(reviewed)[0])
+        orders = {c.name: c.order for c in backup.categories}
+        for manga in backup.mangas:
+            self.assertIn(orders["Manhwa / Manhua"], manga.categories)
+            self.assertNotIn(orders["Manga"], manga.categories)
+            self.assertNotIn(orders["Needs review"], manga.categories)
+
     def test_review_with_nothing_parked_is_an_idempotent_no_op(self):
         port = self.start_slot()
         blob, _proto = backup_bytes([manga_bytes(url="m/1", title="Plain")])

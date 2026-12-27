@@ -127,6 +127,10 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
   or name the right bucket; `--on-reject next|ask|reject`, `--yes`/`--no`/`--answers`/`--dry-run`/
   `--limit`. Shortlist computed at sort time (`candidates` in the report and the slot), so "no"
   costs zero model calls.
+- [x] **Batch/trade-window review for nh-dw**: `POST /api/review/queue` (pending + candidates,
+  job cache keyed by the returned backup, graceful fallback) and batched answer rows
+  (`{"keys": [...], "bucket": "X"}`), documented as a two-pane stage/commit flow in
+  `NHDW_WIRING.md` §4b.
 - [x] **nh-dw HTTP slot** (`sorter.py serve`, port 5013, `LibrarySorter` identity): health,
   `/api/rules`, `/api/sort/mihon` (bytes or dry-run JSON), `/api/classify`, `/api/sort/review`
   (idempotent when nothing is parked). Same token/CORS/error shape as `manga-picture-upscale-slot`.

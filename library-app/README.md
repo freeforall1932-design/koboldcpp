@@ -276,6 +276,8 @@ Keep this in Objects? [Y/n]
   `--on-reject ask` prints the candidates under the question
   (`1. Photographs 0.50`, `2. Scenery 0.44`, …) so you pick a number, type any bucket name, or
   leave it blank to reject.
+- answers can also be **batched**: `{"keys": ["a.png", "b.png"], "bucket": "Charts & Data"}`
+  re-files a whole selection in one row (this is what the nh-dw two-pane review screen sends).
 - `--on-reject {next,ask,reject}` picks that behaviour (`next` is the default);
   `--yes` / `--no` answer everything at once, `--dry-run` prints the plan and moves nothing,
   `--limit N` does a few per sitting. Every answer is appended to `review-answers.jsonl`
