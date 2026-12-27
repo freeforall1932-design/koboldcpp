@@ -3,3 +3,13 @@ index.json
 config.json
 koboldcpp_endpoint.json
 __pycache__/
+# sorter.py outputs and caches (never commit a library sort result)
+*.tachibk
+*.proto.gz
+sort-cache.jsonl
+sort-manifest.jsonl
+sort-report.jsonl
+*.report.jsonl
+*.thumbs/
+rules.json
+

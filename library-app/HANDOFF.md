@@ -38,6 +38,14 @@ connects to the Colab `*.trycloudflare.com` URL via standard browser CORS — no
    optional `samples/*.pack` and writes the additive visual sidecar
    `library/visual-tags/<site>.jsonl` (stage-then-promote), plus lost-title `find` with
    `--exclude-tags` / batched ≤448px SSE scoring. Vision only, NEVER OCR.
+   Beside it, **`sorter.py`** (same endpoint, same preset, same stdlib-only style) files a
+   library instead of searching it: `sort mihon` reads a `.tachibk` backup, decides a Mihon
+   **category** per entry (rules → metadata model → cover vision → default) and writes a new
+   backup with categories added, memberships merged, output re-parsed/validated, plus optional
+   `ComicInfo.xml` merges for Local Source folders; `sort media` classifies arbitrary pictures
+   (subject / 2D-3D-real dimension / content incl. manga-page vs stock-chart vs UI screenshot /
+   nsfw + tags) and copies them into `out/<bucket>/` with sidecars, sha256 dedupe and a
+   resumable manifest. Rules JSON is the policy; the abliterated VLM is only the perception.
    See `library-app/README.md` for the full cross-repo data contract,
    `library-app/MODEL.md` for model choice & alternatives.
 

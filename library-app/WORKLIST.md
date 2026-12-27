@@ -72,6 +72,43 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
   tower (assessment §9; koboldcpp's `/v1/embeddings` is text-only, so a multimodal embedder
   needs its own runtime).
 
+### P1.5 — sorter (`sorter.py`) — DONE, needs one real-device pass
+
+- [x] **Mini protobuf codec + Mihon backup model**: fields parsed into
+  `(number, wire_type, value)` triples so unknown/fork fields survive byte-for-byte; gzip,
+  raw `.proto` and zip containers all accepted; output re-parsed and validated (manga count +
+  every referenced category order defined) before promotion.
+- [x] **Category semantics verified against Mihon source** (`BackupManga.categories` = category
+  *order* values, resolved through `BackupCategory.order` → name → DB id; `favorite` absent
+  means true): existing categories keep orders/flags, memberships are merged not replaced,
+  non-library entries skipped unless `--all-entries`.
+- [x] **Four-stage decision funnel**: rules (offline) → metadata-only model pass →
+  cover vision pass (downloaded, cached) → default bucket + `needs_review`. Every stage is
+  optional (`--mode offline|metadata|auto|thumbnail`) and no single failure aborts a run.
+- [x] **New-bucket suggestions**: the model may propose a bucket; accepted via `--confirm`
+  (interactive, `all`/`none`/indices), or unattended with `--auto --accept-suggestions
+  --accept-min N`. Suggestions repeating an existing bucket are dropped.
+- [x] **`media` mode**: 2D/3D/real-life + subject (character/object/scenery/text/chart) +
+  content (manga page vs stock chart vs UI screenshot) + nsfw + tags, mapped through the same
+  rules; copy-by-default into `out/<bucket>/`, `--layout tree` for `bucket/dimension`,
+  sha256 dedupe, JSON sidecars, resumable manifest, per-file error containment and
+  offline degradation after `--max-errors`.
+- [x] **ComicInfo.xml** (Local Source) merge: additive/idempotent `Genre`/`Tags`/`Summary`,
+  broken file preserved as `.broken`.
+- [x] **`suggest` + `init-rules`**: offline taxonomy from backup genres or a media report, and
+  starter rule files for both kinds.
+- [x] **Abliterated guard**: `/v1/models` check with `--require-abliterated` hard stop.
+- [x] **44 offline tests** (`tests/test_sorter.py`).
+- [ ] **Real phone restore**: build a `.tachibk` from a real Mihon install, sort it, restore on
+  the device (Mihon **and** a fork — TachiyomiSY/Komikku declare extra root fields), confirm
+  categories land and memberships of pre-existing categories are intact.
+- [ ] **Real folder run**: 200–500 mixed pictures through `media --mode auto` on a Colab T4;
+  check label accuracy (manga page vs chart vs UI), tune `MEDIA_PROMPT` if `chart_ui`/
+  `text_document` bleed into each other.
+- [ ] **Mihon dedupe of suggestions** across runs: today accepted suggestions become rules only
+  if the user edits `rules.json`; consider writing accepted names back into the rules file.
+- [ ] **Video/extras**: out of scope for now (images only).
+
 ### P2 — quality & depth
 - [x] **Bounded metadata rerank** (`find --rerank N`): model reasons over top-N titles+tags in
   ≤200-item text-only windows before the vision scan — how large libraries scale without ever
@@ -117,6 +154,14 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
    died mid-run" story (sidecar promotes partial progress; index resumes by key).
 
 ## C. Known limitations (accepted for now)
+
+- `sorter.py` `mihon` never writes into Mihon's database: restore is the only path, so the
+  user must copy the file to the device. Categories it creates are not merged into an existing
+  `rules.json` automatically (edit the file or re-run `suggest`).
+- `sorter.py` `media` classifies one image at a time internally; `--batch` only amortises HTTP
+  overhead. A 1000-image folder on a T4 is still roughly 20–40 minutes.
+- The media taxonomy is a fixed label set (subject/dimension/content/nsfw) plus free tags — a
+  bucket that needs a distinction the model was not asked for only appears via `suggest_bucket`.
 
 - Vision scanning is sequential (1 request per batch; `--batch 4` helps but a 500-title
   tag-filtered scan will take a while on T4). Mitigations exist: `--scan` cap, `--text-only`

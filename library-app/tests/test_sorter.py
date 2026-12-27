@@ -1,0 +1,957 @@
+#!/usr/bin/env python3
+"""Offline unit tests for sorter.py.
+
+No network, no real model: a local ThreadingHTTPServer mocks KoboldCpp's
+  GET  /api/extra/version    -> capability JSON
+  POST /v1/chat/completions  -> SSE with scripted content
+Mihon backup rewriting, the rules engine, ComicInfo.xml merging, the media
+folder flow and resume behaviour are exercised against fixtures in temp dirs.
+
+Run:  python3 library-app/tests/test_sorter.py
+"""
+import contextlib
+import gzip
+import io
+import json
+import os
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+import unittest.mock
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import librarian  # noqa: E402
+import sorter  # noqa: E402
+
+librarian.RETRY_BASE_SLEEP = 0
+sorter.RETRY_SLEEP = 0
+
+
+# --------------------------------------------------------------------------- #
+# mock KoboldCpp
+# --------------------------------------------------------------------------- #
+
+class MockKobold(BaseHTTPRequestHandler):
+    version_payload = {"version": "test-1", "llm": True, "vision": True,
+                       "embeddings": False, "jinja": True, "protected": False}
+    chat_content = "{}"
+    model_list = {"data": [{"id": "Qwen3-VL-8B-Instruct-abliterated-v2.Q6_K"}]}
+    requests = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/api/extra/version":
+            body = json.dumps(type(self).version_payload).encode()
+        elif self.path == "/v1/models":
+            body = json.dumps(type(self).model_list).encode()
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        payload = json.loads(self.rfile.read(length))
+        if self.path != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        type(self).requests.append(payload)
+        content = type(self).chat_content
+        if isinstance(content, list):
+            content = content.pop(0) if len(content) > 1 else content[0]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        third = max(1, len(content) // 3)
+        for chunk in (content[:third], content[third:2 * third], content[2 * third:]):
+            self.wfile.write(
+                f"data: {json.dumps({'choices': [{'delta': {'content': chunk}}]})}\n\n".encode())
+            self.wfile.flush()
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+# --------------------------------------------------------------------------- #
+# fixtures
+# --------------------------------------------------------------------------- #
+
+def png_bytes(width, height, color=(30, 60, 90)):
+    raw = b"".join(b"\x00" + bytes(color) * width for _ in range(height))
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def manga_bytes(source=1, url="m/1", title="Title", genres=(), description="",
+                author="", artist="", thumb="", categories=(), favorite=None,
+                notes="", extra=()):
+    fields = [(1, 0, source), (2, 2, url), (3, 2, title)]
+    if artist:
+        fields.append((4, 2, artist))
+    if author:
+        fields.append((5, 2, author))
+    if description:
+        fields.append((6, 2, description))
+    for genre in genres:
+        fields.append((7, 2, genre))
+    fields.append((8, 0, 2))
+    if thumb:
+        fields.append((9, 2, thumb))
+    fields.append((13, 0, 1600000000000))
+    fields.append((16, 2, sorter.pb_encode([(1, 2, "ch/1"), (2, 2, "Chapter 1")])))
+    for order in categories:
+        fields.append((17, 0, order))
+    if favorite is not None:
+        fields.append((100, 0, 1 if favorite else 0))
+    if notes:
+        fields.append((110, 2, notes))
+    fields.extend(extra)
+    return sorter.pb_encode(fields)
+
+
+def category_bytes(name, order, flags=0):
+    fields = [(1, 2, name), (2, 0, order)]
+    if flags:
+        fields.append((100, 0, flags))
+    return sorter.pb_encode(fields)
+
+
+def backup_bytes(mangas, categories=(), sources=(), prefs=(), container="gzip"):
+    fields = [(1, 2, m) for m in mangas]
+    fields += [(2, 2, category_bytes(name, order)) for name, order in categories]
+    fields += [(101, 2, sorter.pb_encode([(1, 2, name), (2, 0, sid)]))
+               for name, sid in sources]
+    fields += [(104, 2, payload) for payload in prefs]
+    proto = sorter.pb_encode(fields)
+    return sorter.wrap_backup(proto, container), proto
+
+
+def write_rules(path, buckets, **extra):
+    spec = {"version": 1, "default_bucket": "Unsorted", "mode": "offline",
+            "buckets": buckets}
+    spec.update(extra)
+    Path(path).write_text(json.dumps(spec), encoding="utf-8")
+    return path
+
+
+def fields_by_number(proto):
+    return sorter.pb_fields(proto)
+
+
+def manga_list(proto):
+    return sorter.MihonBackup(proto).mangas
+
+
+# --------------------------------------------------------------------------- #
+# base
+# --------------------------------------------------------------------------- #
+
+class SorterTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), MockKobold)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        MockKobold.chat_content = "{}"
+        MockKobold.model_list = {"data": [{"id": "Qwen3-VL-8B-Instruct-abliterated-v2.Q6_K"}]}
+        MockKobold.requests = []
+        librarian.API_KEY = None
+        librarian.API_ORIGIN = None
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self._cwd = os.getcwd()
+        os.chdir(self.dir)
+        self.addCleanup(os.chdir, self._cwd)
+
+    def run_sorter(self, argv):
+        sorter.main(argv)
+
+    def quiet(self):
+        return contextlib.redirect_stdout(io.StringIO())
+
+
+# --------------------------------------------------------------------------- #
+# protobuf + container
+# --------------------------------------------------------------------------- #
+
+class TestProtobuf(unittest.TestCase):
+    def test_varint_roundtrip_and_limits(self):
+        for value in (0, 1, 127, 128, 300, 2 ** 32, 2 ** 63 - 1):
+            encoded = sorter.pb_varint(value)
+            self.assertEqual(sorter._pb_read_varint(encoded, 0)[0], value)
+        with self.assertRaises(ValueError):
+            sorter.pb_varint(-1)
+        with self.assertRaises(ValueError):
+            sorter._pb_read_varint(b"\x80", 0)
+
+    def test_fields_preserve_wire_order_and_unknown_numbers(self):
+        fields = [(1, 2, "title"), (17, 0, 3), (110, 2, "note"), (105, 0, 2),
+                  (123, 5, b"\x01\x02\x03\x04")]
+        encoded = sorter.pb_encode(fields)
+        # length-delimited payloads decode back as bytes; numbers stay numbers
+        self.assertEqual(sorter.pb_fields(encoded),
+                         [(1, 2, b"title"), (17, 0, 3), (110, 2, b"note"), (105, 0, 2),
+                          (123, 5, b"\x01\x02\x03\x04")])
+
+    def test_truncated_message_raises(self):
+        encoded = sorter.pb_encode([(1, 2, "abcdef")])
+        with self.assertRaises(ValueError):
+            sorter.pb_fields(encoded[:-2])
+
+
+class TestContainer(unittest.TestCase):
+    def test_gzip_raw_and_zip(self):
+        blob, proto = backup_bytes([manga_bytes()], categories=[("Read", 1)])
+        self.assertEqual(sorter.unwrap_backup(blob), (proto, "gzip"))
+        self.assertEqual(sorter.unwrap_backup(proto), (proto, "proto"))
+        zipped = sorter.wrap_backup(proto, "zip")
+        self.assertEqual(sorter.unwrap_backup(zipped), (proto, "zip"))
+
+    def test_wrap_is_deterministic(self):
+        _blob, proto = backup_bytes([manga_bytes()])
+        self.assertEqual(sorter.wrap_backup(proto), sorter.wrap_backup(proto))
+
+    def test_rejects_foreign_files(self):
+        with self.assertRaises(ValueError):
+            sorter.unwrap_backup(b"hello world, not a backup")
+
+
+# --------------------------------------------------------------------------- #
+# mihon backup rewriting
+# --------------------------------------------------------------------------- #
+
+class TestMihonOffline(SorterTest):
+    def build(self):
+        mangas = [
+            manga_bytes(url="m/1", title="Fluffy Romance", genres=["Romance"],
+                        categories=[3], notes="keep me"),
+            manga_bytes(url="m/2", title="Something Odd", genres=["Horror"]),
+        ]
+        blob, proto = backup_bytes(mangas, categories=[("Read", 3)],
+                                   sources=[("MangaDex", 2499283573021220255)])
+        path = self.dir / "in.tachibk"
+        path.write_bytes(blob)
+        rules = write_rules(self.dir / "rules.json", [
+            {"name": "Romance", "priority": 10, "any": {"genre": ["romance"]}},
+            {"name": "Horror", "priority": 10, "any": {"genre": ["horror"]}},
+        ])
+        return path, rules, proto
+
+    def test_sort_creates_categories_and_keeps_everything_else(self):
+        backup_path, rules, _proto = self.build()
+        out = self.dir / "out.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(backup_path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "offline"])
+        self.assertTrue(out.is_file())
+        proto, container = sorter.unwrap_backup(out.read_bytes())
+        self.assertEqual(container, "gzip")
+        backup = sorter.MihonBackup(proto)
+        self.assertEqual(len(backup.mangas), 2)
+
+        by_name = {c.name: c.order for c in backup.categories}
+        self.assertIn("Read", by_name)                      # existing category survives
+        self.assertIn("Romance", by_name)
+        self.assertIn("Horror", by_name)
+        self.assertNotEqual(by_name["Read"], by_name["Romance"])
+
+        first, second = backup.mangas
+        self.assertEqual(first.title, "Fluffy Romance")
+        self.assertIn(by_name["Read"], first.categories)     # old membership kept
+        self.assertIn(by_name["Romance"], first.categories)  # new one appended
+        self.assertIn(by_name["Horror"], second.categories)
+        # untouched fields: notes (110), chapters (16), status (8), dateAdded (13)
+        self.assertEqual(sorter.pb_text(first.fields, 110), "keep me")
+        self.assertEqual(len(sorter.pb_all(first.fields, 16)), 1)
+        self.assertEqual(sorter.pb_int(first.fields, 8), 2)
+
+        # sources (101) still present
+        self.assertTrue(any(fno == 101 for fno, _wt, _v in backup.fields))
+
+    def test_report_and_cache_are_written(self):
+        backup_path, rules, _proto = self.build()
+        out = self.dir / "out.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(backup_path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "offline"])
+        report = Path(str(out) + ".report.jsonl")
+        self.assertTrue(report.is_file())
+        rows = [json.loads(line) for line in report.read_text().splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({row["bucket"] for row in rows}, {"Romance", "Horror"})
+
+    def test_dry_run_writes_no_backup(self):
+        backup_path, rules, _proto = self.build()
+        out = self.dir / "out.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(backup_path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "offline", "--dry-run"])
+        self.assertFalse(out.exists())
+
+    def test_refuses_to_overwrite_the_input_backup(self):
+        backup_path, rules, _proto = self.build()
+        with self.quiet(), self.assertRaises(SystemExit):
+            self.run_sorter(["mihon", "--backup", str(backup_path),
+                             "--out", str(backup_path), "--rules", str(rules),
+                             "--mode", "offline"])
+
+    def test_non_library_entries_are_skipped_by_default(self):
+        mangas = [
+            manga_bytes(url="m/1", title="In Library", genres=["Romance"]),
+            manga_bytes(url="m/2", title="Read Only", genres=["Romance"], favorite=False),
+        ]
+        blob, _proto = backup_bytes(mangas)
+        path = self.dir / "in.tachibk"
+        path.write_bytes(blob)
+        rules = write_rules(self.dir / "rules.json",
+                            [{"name": "Romance", "any": {"genre": ["romance"]}}])
+        out = self.dir / "out.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "offline"])
+        backup = sorter.MihonBackup(sorter.unwrap_backup(out.read_bytes())[0])
+        order = {c.name: c.order for c in backup.categories}["Romance"]
+        self.assertIn(order, backup.mangas[0].categories)
+        self.assertEqual(backup.mangas[1].categories, [])   # untouched
+
+        # ...and included when asked for
+        out2 = self.dir / "out-all.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(path), "--out", str(out2),
+                             "--rules", str(rules), "--mode", "offline", "--all-entries"])
+        backup = sorter.MihonBackup(sorter.unwrap_backup(out2.read_bytes())[0])
+        self.assertIn(order, backup.mangas[1].categories)
+
+    def test_unknown_category_order_still_dangles_without_aborting(self):
+        # a backup that already references an order it never defines must not fail
+        mangas = [manga_bytes(url="m/1", title="A", genres=["Romance"], categories=[99])]
+        blob, _proto = backup_bytes(mangas, categories=[("Read", 3)])
+        path = self.dir / "partial.tachibk"
+        path.write_bytes(blob)
+        rules = write_rules(self.dir / "rules.json",
+                            [{"name": "Romance", "any": {"genre": ["romance"]}}])
+        out = self.dir / "out.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "offline"])
+        backup = sorter.MihonBackup(sorter.unwrap_backup(out.read_bytes())[0])
+        self.assertEqual(backup.mangas[0].categories.count(99), 1)  # left alone
+
+
+class TestMihonRestoreSemantics(SorterTest):
+    """Replay Mihon's own restore resolution: order -> category name -> DB id."""
+
+    @staticmethod
+    def simulate_restore(proto, db_categories):
+        """CategoriesRestorer inserts missing names first, then MangaRestorer maps."""
+        backup = sorter.MihonBackup(proto)
+        name_by_order = {c.order: c.name for c in backup.categories}
+        db_by_name = dict(db_categories)  # {"Read": 5}
+        next_id = max(db_by_name.values(), default=0) + 1
+        for category in sorted(backup.categories, key=lambda c: c.order):
+            if category.name not in db_by_name:
+                db_by_name[category.name] = next_id
+                next_id += 1
+        resolved = {}
+        for manga in backup.mangas:
+            resolved[manga.key] = [db_by_name[name_by_order[order]]
+                                   for order in manga.categories
+                                   if order in name_by_order and name_by_order[order] in db_by_name]
+        return backup, resolved, name_by_order
+
+    def test_memberships_and_pre_existing_categories_resolve(self):
+        mangas = [
+            manga_bytes(url="m/1", title="Series", genres=["Drama", "Romance"],
+                        categories=[1], notes="x"),
+            manga_bytes(url="m/2", title="Doujin", genres=["Doujinshi"]),
+        ]
+        # root-level unknown fork fields (106 extension store) must survive untouched
+        blob, _proto = backup_bytes(mangas, categories=[("Read", 1)],
+                                    prefs=[sorter.pb_encode([(3, 2, "dark theme")])])
+        proto = gzip.decompress(blob)
+        proto = sorter.pb_encode(sorter.pb_fields(proto)
+                                 + [(106, 2, sorter.pb_encode([(1, 2, "keiyoushi")]))])
+        path = self.dir / "in.tachibk"
+        path.write_bytes(gzip.compress(proto, mtime=0))
+        rules = write_rules(self.dir / "rules.json", [
+            {"name": "Romance", "priority": 10, "any": {"genre": ["romance"]}},
+            {"name": "Doujin", "priority": 10, "any": {"genre": ["doujinshi"]}},
+        ])
+        out = self.dir / "out.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "offline"])
+
+        restored_proto = sorter.unwrap_backup(out.read_bytes())[0]
+        backup, resolved, name_by_order = self.simulate_restore(
+            restored_proto, {"Read": 5})  # "Read" already exists in the app
+
+        self.assertIn(106, [fno for fno, _wt, _v in backup.fields])
+        # the pre-existing category is reused, not duplicated
+        self.assertEqual([c.name for c in backup.categories].count("Read"), 1)
+        self.assertEqual(len(resolved["1:m/1"]), 2)          # Read + Romance resolve
+        self.assertEqual(len(resolved["1:m/2"]), 1)          # Doujin
+        self.assertNotIn(6, resolved["1:m/2"])
+        self.assertEqual(sorter.pb_text(backup.mangas[0].fields, 110), "x")
+        self.assertTrue(all(len(ids) == len(set(ids)) for ids in resolved.values()))
+
+    def test_categories_written_before_manga_are_still_understood(self):
+        # a hand-made or older-tool backup may put category rows first
+        mangas = [manga_bytes(url="m/1", title="A", genres=["Romance"], categories=[1])]
+        fields = [(2, 2, category_bytes("Read", 1)),
+                  (1, 2, mangas[0]),
+                  (101, 2, sorter.pb_encode([(1, 2, "MangaDex"), (2, 0, 1)]))]
+        path = self.dir / "in.tachibk"
+        path.write_bytes(gzip.compress(sorter.pb_encode(fields), mtime=0))
+        rules = write_rules(self.dir / "rules.json",
+                            [{"name": "Romance", "any": {"genre": ["romance"]}}])
+        out = self.dir / "out.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "offline"])
+        proto = sorter.unwrap_backup(out.read_bytes())[0]
+        backup, resolved, _names = self.simulate_restore(proto, {"Read": 5, "Romance": 6})
+        self.assertEqual(len(resolved["1:m/1"]), 2)
+
+
+# --------------------------------------------------------------------------- #
+# rules engine
+# --------------------------------------------------------------------------- #
+
+class TestRules(unittest.TestCase):
+    def rules(self, buckets, **extra):
+        spec = {"default_bucket": "Unsorted", "buckets": buckets}
+        spec.update(extra)
+        return sorter.RuleSet(spec)
+
+    def hay(self, genres=(), title="", text="", **kwargs):
+        hay = sorter.Haystack()
+        for genre in genres:
+            hay.add("genre", genre)
+        if title:
+            hay.add_text(title)
+        if text:
+            hay.add_text(text)
+        for key, values in kwargs.items():
+            for value in values:
+                hay.add(key, value)
+        return hay.freeze()
+
+    def test_priority_and_specificity(self):
+        rules = self.rules([
+            {"name": "Broad", "priority": 1, "any": {"genre": ["romance"]}},
+            {"name": "Narrow", "priority": 5, "any": {"genre": ["romance", "comedy"]}},
+        ])
+        # priority dominates, matched-term count only breaks ties
+        self.assertEqual(rules.match(self.hay(genres=["romance", "comedy"]))[0].name,
+                         "Narrow")
+        # "romance" alone still scores Narrow (priority 5) over Broad (priority 1)
+        self.assertEqual(rules.match(self.hay(genres=["romance"]))[0].name, "Narrow")
+
+    def test_matched_term_count_breaks_priority_ties(self):
+        rules = self.rules([
+            {"name": "One", "priority": 5, "any": {"genre": ["romance"]}},
+            {"name": "Two", "priority": 5, "any": {"genre": ["romance", "comedy"]}},
+        ])
+        self.assertEqual(rules.match(self.hay(genres=["romance", "comedy"]))[0].name, "Two")
+        self.assertEqual(rules.match(self.hay(genres=["romance"]))[0].name, "One")
+
+    def test_none_blocks_a_match(self):
+        rules = self.rules([
+            {"name": "Vanilla", "priority": 10, "any": {"genre": ["romance"]},
+             "none": {"tag": ["guro"]}},
+        ])
+        self.assertEqual(rules.match(self.hay(genres=["romance"]))[0].name, "Vanilla")
+        self.assertIsNone(rules.match(self.hay(genres=["romance"], tag=["guro"]))[0])
+
+    def test_all_terms_required(self):
+        rules = self.rules([
+            {"name": "Both", "all": {"genre": ["romance"], "tag": ["vanilla"]}},
+        ])
+        self.assertIsNone(rules.match(self.hay(genres=["romance"]))[0])
+        self.assertEqual(rules.match(self.hay(genres=["romance"], tag=["vanilla"]))[0].name,
+                         "Both")
+
+    def test_regex_terms_and_bare_terms(self):
+        rules = self.rules([
+            {"name": "Vol", "any": ["re:vol\\.\\s*\\d+"]},
+            {"name": "Bare", "any": ["wholesome"]},
+        ])
+        self.assertEqual(rules.match(self.hay(title="Series Vol. 12"))[0].name, "Vol")
+        self.assertEqual(rules.match(self.hay(text="a wholesome little story"))[0].name,
+                         "Bare")
+
+    def test_word_boundaries(self):
+        rules = self.rules([{"name": "Art", "any": ["art"]}])
+        self.assertIsNone(rules.match(self.hay(text="artwork everywhere"))[0])
+        self.assertEqual(rules.match(self.hay(text="cover art"))[0].name, "Art")
+
+    def test_catch_all_bucket_matches_last(self):
+        rules = self.rules([
+            {"name": "Catch", "priority": 0},
+            {"name": "Genre", "priority": 1, "any": {"genre": ["horror"]}},
+        ])
+        self.assertEqual(rules.match(self.hay(genres=["horror"]))[0].name, "Genre")
+        self.assertEqual(rules.match(self.hay())[0].name, "Catch")
+
+    def test_default_media_rules_cover_typical_labels(self):
+        rules = sorter.RuleSet(sorter.default_rules("media"))
+
+        def bucket(subject=None, content=None, dimension=None, tags=()):
+            hay = sorter.Haystack()
+            for key, value in (("subject", subject), ("content", content),
+                               ("dimension", dimension)):
+                if value:
+                    hay.add(key, value)
+            for tag in tags:
+                hay.add("tag", tag)
+            return rules.match(hay.freeze())[0]
+
+        self.assertEqual(bucket(subject="character", dimension="2d").name, "Characters")
+        self.assertEqual(bucket(content="stock_chart").name, "Charts & Data")
+        self.assertEqual(bucket(content="manga_page").name, "Manga & Comics")
+        self.assertEqual(bucket(subject="text_document").name, "Screenshots & Text")
+        self.assertEqual(bucket(dimension="real_life", content="photo").name, "Photographs")
+        self.assertIsNone(bucket())
+
+
+# --------------------------------------------------------------------------- #
+# ComicInfo.xml
+# --------------------------------------------------------------------------- #
+
+class TestComicInfo(SorterTest):
+    def test_creates_and_merges(self):
+        folder = self.dir / "Local Title"
+        folder.mkdir()
+        target = folder / sorter.COMICINFO_NAME
+        target.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<ComicInfo xmlns:xsd="http://www.w3.org/2001/XMLSchema">'
+            "<Series>Local Title</Series><Writer>Someone</Writer>"
+            "<Genre>Action, Romance</Genre></ComicInfo>\n", encoding="utf-8")
+        sorter.update_comicinfo(folder, genres=["Doujin"], tags=["ecchi", "vanilla"])
+        root = sorter.ET.parse(target).getroot()
+        self.assertEqual(root.findtext("Genre"), "Action, Romance, Doujin")
+        self.assertEqual(root.findtext("Tags"), "ecchi, vanilla")
+        self.assertEqual(root.findtext("Series"), "Local Title")   # untouched
+        self.assertEqual(root.findtext("Writer"), "Someone")
+
+        # second pass is idempotent: no duplicated genres
+        sorter.update_comicinfo(folder, genres=["Doujin"], tags=["vanilla"])
+        root = sorter.ET.parse(target).getroot()
+        self.assertEqual(root.findtext("Genre"), "Action, Romance, Doujin")
+        self.assertEqual(root.findtext("Tags"), "ecchi, vanilla")
+
+    def test_broken_xml_is_kept_and_replaced(self):
+        folder = self.dir / "Broken"
+        folder.mkdir()
+        target = folder / sorter.COMICINFO_NAME
+        target.write_text("<ComicInfo><Genre>unclosed", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            sorter.update_comicinfo(folder, genres=["Manga"])
+        self.assertTrue((folder / (sorter.COMICINFO_NAME + ".broken")).exists())
+        self.assertEqual(sorter.ET.parse(target).getroot().findtext("Genre"), "Manga")
+
+
+# --------------------------------------------------------------------------- #
+# image probing
+# --------------------------------------------------------------------------- #
+
+class TestProbe(unittest.TestCase):
+    def test_png_dimensions_and_buckets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wide = Path(tmp) / "wide.png"
+            wide.write_bytes(png_bytes(64, 32))
+            info = sorter.probe_image(wide)
+            self.assertEqual((info["w"], info["h"]), (64, 32))
+            self.assertEqual(info["aspect"], "wide")
+            self.assertEqual(info["size"], "small")
+
+            tall = Path(tmp) / "tall.png"
+            tall.write_bytes(png_bytes(10, 40))
+            self.assertEqual(sorter.probe_image(tall)["aspect"], "tall")
+
+            square = Path(tmp) / "sq.png"
+            square.write_bytes(png_bytes(16, 16))
+            self.assertEqual(sorter.probe_image(square)["aspect"], "square")
+
+
+class TestSuggestionPrompt(unittest.TestCase):
+    """The interactive half of "recommend a new tag", without a terminal."""
+
+    def found(self):
+        return {
+            "trading screens": {"name": "Trading Screens", "count": 4,
+                                "keys": ["a", "b", "c", "d"], "why": []},
+            "historical": {"name": "Historical", "count": 1,
+                           "keys": ["e"], "why": []},
+        }
+
+    def args(self, **kwargs):
+        from argparse import Namespace
+        base = {"accept_min": 3, "accept_suggestions": False}
+        base.update(kwargs)
+        return Namespace(**base)
+
+    def test_all_and_skip_by_flag(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(sorter.confirm_suggestions(
+                self.found(), self.args(accept_suggestions=True), interactive=False,
+                min_items=3), {"trading screens": "Trading Screens"})
+            self.assertEqual(sorter.confirm_suggestions(
+                self.found(), self.args(accept_suggestions=False), interactive=False,
+                min_items=3), {})
+
+    def test_interactive_accept_all(self):
+        with contextlib.redirect_stdout(io.StringIO()), \
+                unittest.mock.patch("builtins.input", return_value="a"):
+            accepted = sorter.confirm_suggestions(self.found(), self.args(),
+                                                  interactive=True)
+        self.assertEqual(set(accepted.values()), {"Trading Screens", "Historical"})
+
+    def test_interactive_pick_one_and_eof(self):
+        with contextlib.redirect_stdout(io.StringIO()), \
+                unittest.mock.patch("builtins.input", return_value="2"):
+            accepted = sorter.confirm_suggestions(self.found(), self.args(),
+                                                  interactive=True)
+        # candidates are ordered by count desc: 1 = Trading Screens, 2 = Historical
+        self.assertEqual(accepted, {"historical": "Historical"})
+        with contextlib.redirect_stdout(io.StringIO()), \
+                unittest.mock.patch("builtins.input", side_effect=EOFError):
+            self.assertEqual(sorter.confirm_suggestions(self.found(), self.args(),
+                                                        interactive=True), {})
+
+    def test_suggestions_matching_existing_buckets_are_ignored(self):
+        decisions = {"a": sorter.make_decision("Unsorted", "model-unsure",
+                                               suggest="Comics", review=True),
+                     "b": sorter.make_decision("Unsorted", "model-unsure",
+                                               suggest="Maps", review=True)}
+        found = sorter.collect_suggestions(decisions, known_names=["Comics"])
+        self.assertEqual(list(found), ["maps"])
+
+
+# --------------------------------------------------------------------------- #
+# mihon + model
+# --------------------------------------------------------------------------- #
+
+META_REPLY = json.dumps({"items": [
+    {"index": 1, "bucket": "Manga", "confidence": 0.92, "why": "long form series",
+     "suggest": {"name": None}},
+]})
+
+SUGGEST_REPLY = json.dumps({"items": [
+    {"index": 1, "bucket": "UNSURE", "confidence": 0.2, "why": "historical niche",
+     "suggest": {"name": "Historical", "because": "period setting"}},
+]})
+
+
+class TestMihonModel(SorterTest):
+    def fixture(self):
+        mangas = [manga_bytes(url="m/1", title="Some Series", genres=["Drama"]),
+                  manga_bytes(url="m/2", title="Another Series", genres=["Drama"])]
+        blob, _proto = backup_bytes(mangas)
+        path = self.dir / "in.tachibk"
+        path.write_bytes(blob)
+        rules = write_rules(self.dir / "rules.json",
+                            [{"name": "Manga", "any": {"genre": ["manga"]}},
+                             {"name": "Doujin", "any": {"genre": ["doujinshi"]}}])
+        return path, rules
+
+    def test_metadata_pass_assigns_bucket(self):
+        backup_path, rules = self.fixture()
+        MockKobold.chat_content = json.dumps({"items": [
+            {"index": 1, "bucket": "Manga", "confidence": 0.9, "why": "series"},
+            {"index": 2, "bucket": "Manga", "confidence": 0.8, "why": "series"},
+        ]})
+        out = self.dir / "out.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(backup_path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "metadata",
+                             "--url", self.base, "--batch", "2"])
+        backup = sorter.MihonBackup(sorter.unwrap_backup(out.read_bytes())[0])
+        orders = {c.name: c.order for c in backup.categories}
+        self.assertIn("Manga", orders)
+        for manga in backup.mangas:
+            self.assertIn(orders["Manga"], manga.categories)
+        # the metadata request carried the title and genres, not an image
+        payload = MockKobold.requests[0]
+        content = payload["messages"][-1]["content"]
+        text = content if isinstance(content, str) else json.dumps(content)
+        self.assertIn("Some Series", text)
+        self.assertNotIn("image_url", text)
+
+    def test_unusable_answer_never_stops_the_run(self):
+        backup_path, rules = self.fixture()
+        MockKobold.chat_content = "I'm sorry, I can't help with that."
+        out = self.dir / "out.tachibk"
+        with self.quiet(), contextlib.redirect_stderr(io.StringIO()):
+            self.run_sorter(["mihon", "--backup", str(backup_path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "metadata",
+                             "--url", self.base, "--batch", "2", "--no-download"])
+        backup = sorter.MihonBackup(sorter.unwrap_backup(out.read_bytes())[0])
+        orders = {c.name: c.order for c in backup.categories}
+        self.assertIn("Unsorted", orders)          # default bucket was created
+        for manga in backup.mangas:
+            self.assertIn(orders["Unsorted"], manga.categories)
+
+    def test_auto_accepted_suggestions_become_categories(self):
+        backup_path, rules = self.fixture()
+        MockKobold.chat_content = SUGGEST_REPLY
+        out = self.dir / "out.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(backup_path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "metadata",
+                             "--url", self.base, "--batch", "1",
+                             "--auto", "--accept-suggestions", "--accept-min", "1"])
+        backup = sorter.MihonBackup(sorter.unwrap_backup(out.read_bytes())[0])
+        orders = {c.name: c.order for c in backup.categories}
+        self.assertIn("Historical", orders)
+        for manga in backup.mangas:
+            self.assertIn(orders["Historical"], manga.categories)
+
+    def test_unavailable_model_is_not_cached_as_a_decision(self):
+        backup_path, rules = self.fixture()
+        MockKobold.chat_content = json.dumps({"items": [
+            {"index": 1, "bucket": "UNSURE", "confidence": 0.1, "why": "no idea",
+             "suggest": {"name": None}},
+            {"index": 2, "bucket": "UNSURE", "confidence": 0.1, "why": "no idea",
+             "suggest": {"name": None}},
+        ]})
+        out = self.dir / "out.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(backup_path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "metadata",
+                             "--url", self.base, "--batch", "2"])
+        cache_path = Path(str(out) + ".cache.jsonl")
+        cached = (cache_path.read_text().splitlines()
+                  if cache_path.exists() else [])
+        self.assertEqual(cached, [])   # nothing review-flagged was frozen in
+
+    def test_suggestions_rejected_without_the_flag(self):
+        backup_path, rules = self.fixture()
+        MockKobold.chat_content = SUGGEST_REPLY
+        out = self.dir / "out.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(backup_path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "metadata",
+                             "--url", self.base, "--batch", "1", "--auto"])
+        backup = sorter.MihonBackup(sorter.unwrap_backup(out.read_bytes())[0])
+        names = {c.name for c in backup.categories}
+        self.assertNotIn("Historical", names)
+        self.assertIn("Unsorted", names)
+
+
+# --------------------------------------------------------------------------- #
+# media mode
+# --------------------------------------------------------------------------- #
+
+MEDIA_REPLY_MANGA = json.dumps({"items": [{
+    "index": 1, "subject": "text_document", "dimension": "2d",
+    "content": "manga_page", "nsfw": "safe", "tags": ["panel", "speech bubble"],
+    "caption": "a manga page with panels", "confidence": 0.9,
+    "suggest_bucket": None}]})
+
+MEDIA_REPLY_CHART = json.dumps({"items": [{
+    "index": 1, "subject": "chart_ui", "dimension": "2d",
+    "content": "stock_chart", "nsfw": "safe", "tags": ["candlestick", "grid"],
+    "caption": "a trading chart", "confidence": 0.95, "suggest_bucket": None}]})
+
+
+class TestMedia(SorterTest):
+    def make_input(self):
+        folder = self.dir / "in"
+        folder.mkdir()
+        (folder / "a_chart.png").write_bytes(png_bytes(80, 40))
+        (folder / "b_page.png").write_bytes(png_bytes(40, 60))
+        sub = folder / "nested"
+        sub.mkdir()
+        (sub / "art.png").write_bytes(png_bytes(32, 32))
+        return folder
+
+    def rules(self):
+        return write_rules(self.dir / "rules.json", [
+            {"name": "Charts", "priority": 20, "any": {"content": ["stock chart"]}},
+            {"name": "Comics", "priority": 20, "any": {"content": ["manga page"]}},
+            {"name": "Art", "priority": 5, "any": {"dimension": ["2d"]}},
+        ])
+
+    def test_copies_into_buckets_with_sidecars_and_manifest(self):
+        folder = self.make_input()
+        rules = self.rules()
+        out = self.dir / "out"
+        # files are walked in name order: a_chart, b_page, then nested/art
+        MockKobold.chat_content = [MEDIA_REPLY_CHART, MEDIA_REPLY_MANGA, MEDIA_REPLY_MANGA]
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1"])
+        self.assertTrue((out / "Comics" / "b_page.png").is_file())
+        self.assertTrue((out / "Charts" / "a_chart.png").is_file())
+        sidecar = out / "Comics" / "b_page.png.json"
+        self.assertTrue(sidecar.is_file())
+        payload = json.loads(sidecar.read_text())
+        self.assertEqual(payload["bucket"], "Comics")
+        self.assertEqual(payload["decision"]["meta"]["content"], "manga_page")
+        manifest = [json.loads(line) for line in
+                    (out / sorter.MANIFEST_NAME).read_text().splitlines()]
+        self.assertEqual(len(manifest), 3)
+        self.assertTrue((out / sorter.REPORT_NAME).is_file())
+        # originals untouched (copy, not move)
+        self.assertTrue((folder / "b_page.png").is_file())
+
+    def test_rerun_is_free_and_does_not_duplicate(self):
+        folder = self.make_input()
+        rules = self.rules()
+        out = self.dir / "out"
+        MockKobold.chat_content = MEDIA_REPLY_MANGA
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1"])
+        first_calls = len(MockKobold.requests)
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1"])
+        self.assertEqual(len(MockKobold.requests), first_calls)  # nothing re-asked
+        self.assertEqual(len(list(out.rglob("*.png"))), 3)  # no duplicates on re-run
+
+    def test_garbage_model_output_falls_back_and_continues(self):
+        folder = self.make_input()
+        rules = self.rules()
+        out = self.dir / "out"
+        MockKobold.chat_content = "Sorry, no."
+        with self.quiet(), contextlib.redirect_stderr(io.StringIO()):
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1"])
+        manifest = [json.loads(line) for line in
+                    (out / sorter.MANIFEST_NAME).read_text().splitlines()]
+        self.assertEqual(len(manifest), 3)                    # every file still filed
+        self.assertEqual({row["bucket"] for row in manifest}, {"Unsorted"})
+
+    def test_offline_mode_needs_no_endpoint(self):
+        folder = self.make_input()
+        rules = self.rules()
+        out = self.dir / "out"
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "offline", "--limit", "1"])
+        self.assertEqual(len(list(out.rglob("*.png"))), 1)
+
+    def test_dry_run_writes_no_files(self):
+        folder = self.make_input()
+        rules = self.rules()
+        out = self.dir / "out"
+        MockKobold.chat_content = MEDIA_REPLY_CHART
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1", "--dry-run"])
+        self.assertEqual(list(out.rglob("*.png")), [])
+        self.assertTrue((out / sorter.REPORT_NAME).is_file())
+
+    def test_tree_layout_splits_by_dimension(self):
+        folder = self.dir / "in"
+        folder.mkdir()
+        (folder / "art.png").write_bytes(png_bytes(30, 30))
+        rules = write_rules(self.dir / "rules.json", [
+            {"name": "Art", "priority": 5, "any": {"dimension": ["2d", "3d"]}},
+        ])
+        out = self.dir / "out"
+        MockKobold.chat_content = json.dumps({"items": [{
+            "index": 1, "subject": "character", "dimension": "3d", "content": "illustration",
+            "nsfw": "safe", "tags": ["render"], "caption": "a 3d character",
+            "confidence": 0.9, "suggest_bucket": None}]})
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1", "--layout", "tree"])
+        self.assertTrue((out / "Art" / "3d" / "art.png").is_file())
+
+
+# --------------------------------------------------------------------------- #
+# suggest / init-rules / model guard
+# --------------------------------------------------------------------------- #
+
+class TestCliExtras(SorterTest):
+    def test_suggest_from_backup(self):
+        blob, _proto = backup_bytes([
+            manga_bytes(url="m/1", genres=["Romance"]),
+            manga_bytes(url="m/2", genres=["Romance"]),
+            manga_bytes(url="m/3", genres=["Horror"]),
+        ])
+        path = self.dir / "in.tachibk"
+        path.write_bytes(blob)
+        target = self.dir / "suggested.json"
+        with self.quiet():
+            self.run_sorter(["suggest", "--backup", str(path), "--out", str(target),
+                             "--min-items", "2"])
+        spec = json.loads(target.read_text())
+        names = [bucket["name"] for bucket in spec["buckets"]]
+        self.assertIn("Romance", names)
+        self.assertNotIn("Horror", names)  # below --min-items
+        self.assertTrue(any(bucket["name"] == "Manga" for bucket in spec["buckets"]))
+
+    def test_init_rules_both_kinds(self):
+        for kind in ("media", "mihon"):
+            target = self.dir / f"{kind}.json"
+            with self.quiet():
+                self.run_sorter(["init-rules", "--kind", kind, "--out", str(target)])
+            spec = json.loads(target.read_text())
+            self.assertTrue(spec["buckets"])
+            self.assertIn("default_bucket", spec)
+
+    def test_model_guard_warns_for_filtered_models(self):
+        MockKobold.model_list = {"data": [{"id": "gemma-2-9b-it.Q6_K"}]}
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            name = sorter.check_model(self.base)
+        self.assertEqual(name, "gemma-2-9b-it.Q6_K")
+        self.assertIn("not an abliterated", stderr.getvalue())
+
+        MockKobold.model_list = {"data": [{"id": "Qwen3-VL-8B-Instruct-abliterated-v2"}]}
+        clean = io.StringIO()
+        with contextlib.redirect_stderr(clean), contextlib.redirect_stdout(io.StringIO()):
+            sorter.check_model(self.base)
+        self.assertEqual(clean.getvalue(), "")
+
+    def test_require_abliterated_aborts(self):
+        MockKobold.model_list = {"data": [{"id": "gemma-2-9b-it.Q6_K"}]}
+        blob, _proto = backup_bytes([manga_bytes()])
+        path = self.dir / "in.tachibk"
+        path.write_bytes(blob)
+        with self.quiet(), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit):
+            self.run_sorter(["mihon", "--backup", str(path), "--out",
+                             str(self.dir / "o.tachibk"), "--mode", "metadata",
+                             "--url", self.base, "--require-abliterated"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -464,3 +464,55 @@ is now rendered at module import instead of inside `main()` (behavior identical)
 
 README gained an "Offline test suite" section; HANDOFF §2's manga-translator verification
 row points at it. The `/tmp/mtest` rig is superseded for webui verification.
+
+---
+
+## Sorter — `sorter.py` (Mihon categories + standalone picture sorting)
+
+**Goal.** `librarian.py` finds a lost title; nothing filed a library. Asked for "a simple sorter
+same like librarian": for Mihon, sort titles into buckets from their own tags/genres (and
+recommend new ones), keeping the metadata readable inside the app; standalone, sort a folder of
+pictures by what the picture *is* (character vs object vs scenery vs a manga page vs a stock
+chart) across 2D/3D/real-life. Both must use an abliterated VLM and neither may stop mid-run.
+
+**What shipped.**
+
+- `library-app/sorter.py` — new entry point, reuses `librarian.py`'s endpoint resolution,
+  streaming SSE calls, vision encoding and atomic writes; stdlib only.
+  - `mihon`: reads `.tachibk` (gzip/zip/raw protobuf), decides a category per entry through a
+    rules → metadata-model → cover-vision → default funnel, writes a NEW backup with categories
+    created and memberships merged, validates the result by re-parsing, and optionally merges
+    the bucket into `ComicInfo.xml` for Local Source folders.
+  - `media`: classifies pictures on subject/dimension/content/nsfw + tags and copies them into
+    `out/<bucket>/` (or `bucket/dimension/`), with sidecars, a resumable sha256 manifest,
+    dedupe, and per-file error containment.
+  - `suggest` / `init-rules`: taxonomy proposals from a backup's genres or a media report, and
+    starter rule files.
+- `library-app/tests/test_sorter.py` — 37 offline tests against the same mock KoboldCpp server
+  used by the librarian suite.
+- Docs: README "Sorter" section (rules schema, both modes, failure contract, Mihon wire facts),
+  MODEL.md "both tools share one preset", WORKLIST section + limitations.
+
+**Decisions worth remembering.**
+
+- Categories, not genres, are the channel Mihon actually shows and sorts by; `BackupManga.categories`
+  holds category **order** values (verified in `MangaRestorer`/`CategoriesRestorer`), so the writer
+  emits both the category list and the membership lists and treats any dangling order as a bug.
+- Membership is merged, never replaced: a restore must not silently drop folders the user made
+  by hand.
+- `favorite` defaults to true on the wire (kotlinx omits defaults), so "not in the library" has to
+  be inferred from an explicit `false`; those entries are skipped unless `--all-entries` is given.
+- Rules are the policy, the model is the perception: `priority` dominates, matched-term count only
+  breaks ties. A bucket with no conditions matches everything, so the file — not hidden logic —
+  decides when the model gets a say.
+- Automode is per-flag, not per-prompt: `--auto` never blocks, `--confirm` asks exactly once
+  (about new buckets only), and a non-tty stdin is always treated as unattended. This is what
+  makes the same command usable in Colab and from a cron job.
+- Both flows warn when the served model is not abliterated; refusals are the one failure mode
+  that looks like "low quality" in the report, so `--require-abliterated` exists for bulk runs.
+
+**Validation done here (sandbox).** 37 sorter tests + 63 librarian tests pass; the model call path
+was exercised end-to-end against the mock server (metadata pass, suggestion accept/reject, garbage
+reply fallback, resume-without-re-asking). Not yet validated: a real phone restore and a real
+folder run against the live Colab endpoint (see WORKLIST P1.5).
+

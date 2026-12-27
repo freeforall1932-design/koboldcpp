@@ -136,6 +136,141 @@ credentials are bound to the selected origin and are not forwarded by cross-orig
    describes your picture with the VLM once, embeds that caption, and runs the same funnel
    (implies `--recall 60`). Library size changes call counts, never per-request context.
 
+## Sorter (`sorter.py`) — file a library into buckets, no guessing by hand
+
+`librarian.py` answers *"which one was that title?"*. `sorter.py` answers *"where does this
+item belong?"* and writes the answer back where the app can see it. Two modes, one rules
+engine, the same abliterated vision preset.
+
+```bash
+python3 sorter.py init-rules --kind mihon --out rules.json     # starter taxonomy
+python3 sorter.py mihon --backup mihon.tachibk --out sorted.tachibk --rules rules.json --confirm
+python3 sorter.py media --input ~/Pictures/unsorted --out ~/Pictures/sorted --auto
+python3 sorter.py suggest --backup mihon.tachibk --out rules.json   # buckets from your genres
+```
+
+### `mihon` — sort a Mihon/Tachiyomi backup into categories
+
+Input is a normal backup (`.tachibk` = gzipped protobuf; raw `.proto` and a zip holding one
+are accepted too). The sorter decides one **category** per library entry, then writes a **new**
+backup with those categories added:
+
+| Step | What happens |
+|---|---|
+| 1. rules | offline match on the entry's own `genre[]`, title, author, description — zero tokens, no endpoint needed (`--mode offline`) |
+| 2. metadata | the model reads titles+genres+descriptions in batches (no images) and picks a category |
+| 3. cover | still unsure? the cover (`thumbnailUrl`) is downloaded once, cached under `<out>.thumbs/`, and shown to the vision model |
+| 4. default | anything still unresolved lands in `default_bucket` and is flagged `needs_review` — the run always finishes |
+
+Categories are what Mihon shows as filterable library folders, so this is the sort that is
+actually *readable in the app*. Wire facts the sorter respects (verified against
+`mihonapp/mihon` `Backup.kt` / `MangaRestorer` / `CategoriesRestorer`):
+
+- `BackupManga.categories` is a list of category **order** values (field 17), resolved through
+  `BackupCategory.order` (field 2) → name → DB id. Every referenced order must be defined in
+  `backupCategories` or the membership is dropped — the sorter emits both sides and validates
+  the result before writing.
+- Existing categories keep their order/flags; a bucket whose name already exists reuses that
+  order instead of creating a duplicate. Memberships are **merged** (existing ∪ new), never
+  replaced.
+- `favorite` absent means `true` (kotlinx omits defaults), so read-only entries are skipped by
+  default (`--all-entries` overrides) — catalogued-but-not-in-library items would otherwise get
+  folders nobody sees.
+- Everything the sorter does not touch (`chapters`, `tracking`, `history`, `notes`, `memo`,
+  `excludedScanlators`, unknown fork fields) is re-emitted **byte-for-byte** by a minimal
+  protobuf codec, then verified by re-parsing the output; a failed check writes nothing.
+
+Then: copy the new file to the phone → Mihon → Settings → Backup → Restore (backup file).
+Existing categories/memberships survive; new ones appear at the end. Nothing is written into
+the app database directly — restore is the only supported path.
+
+**Local Source folders:** with `--local-root ~/Mihon/local`, each decision is also merged into
+that manga folder's `ComicInfo.xml` (`Genre`, `Tags`, `Summary`), which Mihon reads for Local
+Source entries. The merge is additive and idempotent; a broken file is backed up to
+`ComicInfo.xml.broken` first and never lost.
+
+### `media` — sort arbitrary pictures by what the picture *is*
+
+Point it at a folder of mixed images; each one is classified on four axes and then filed by
+your rules:
+
+| Field | Values | Why |
+|---|---|---|
+| `subject` | `character`, `object`, `scenery`, `text_document`, `chart_ui`, `other` | *what the picture is mainly about* |
+| `dimension` | `2d`, `3d`, `real_life`, `hybrid` | drawing/render/photograph/mixed — the wide 2D→3D→real spectrum |
+| `content` | `manga_page`, `comic_panel`, `illustration`, `anime_screenshot`, `photo`, `product_shot`, `stock_chart`, `data_chart`, `ui_screenshot`, `text_document`, `meme`, `other` | keeps "a screenshot of a manga page" apart from "a screenshot of a trading app" |
+| `nsfw` | `safe`, `ecchi`, `explicit` | described plainly, never refused |
+
+Plus 3–8 free-form `tags` and a one-line `caption`. Rules map those labels onto buckets, so
+"sort to what I ask" is a file you edit, not a prompt you re-type:
+
+```
+out/
+  Characters/  Objects/  Scenery/  Charts & Data/  Screenshots & Text/
+  Manga & Comics/  Illustration/  Photographs/  Other/
+  sort-manifest.jsonl   sort-report.jsonl   sort-cache.jsonl
+```
+
+- **Copy by default** (`--move`, `--link` available). Originals are never modified.
+- `--layout tree` adds a second level (`out/Characters/3d/…`).
+- Every file gets a `<name>.json` sidecar (decision + probe + source path) and a line in the
+  **manifest**; re-running resumes: same sha256 → skipped, no duplicate, no second model call.
+- Identical files are deduplicated by sha256 before any request is made.
+- Failures are per-file: a model error, a corrupt image or an unwritable destination is counted
+  and the run continues; after `--max-errors` consecutive model failures it drops to rules-only
+  instead of dying. Nothing is ever left half-sorted.
+
+### Rules file
+
+```json
+{
+  "default_bucket": "Unsorted",
+  "mode": "auto",
+  "confidence_floor": 0.55,
+  "allow_new_buckets": true,
+  "new_bucket_min_items": 2,
+  "buckets": [
+    {"name": "Vanilla", "priority": 20,
+     "any": {"genre": ["romance", "slice of life"], "tag": ["wholesome", "vanilla"]},
+     "none": {"tag": ["guro", "scat"]},
+     "description": "gentle, non-explicit romance/fluff"},
+    {"name": "Volumes", "priority": 15, "any": ["re:vol\\.?\\s*\\d+"]}
+  ]
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `any` | at least one term must hit (dict of namespaces, or bare term list) |
+| `all` | every term must hit |
+| `none` | if any term hits, the bucket is disqualified |
+| `priority` | higher wins; matched-term count only breaks ties |
+| `description` | sent to the model as the bucket's meaning — this is how the model learns *your* taste |
+| terms | `namespace:value` (`genre:`, `tag:`, `subject:`, `content:`, `dimension:`, `nsfw:`, `author:`, `aspect:`, `size:`) · bare word (word-boundary match on title/description/caption) · `re:<regex>` |
+| bucket without `any`/`all` | matches everything — keep it last, or leave it out to let the model decide |
+
+### Automatic vs asking about new tags
+
+| Mode | Behaviour |
+|---|---|
+| `--auto` | never prompts. Suggested buckets are created only with `--accept-suggestions`, and only when at least `--accept-min` (default: rules' `new_bucket_min_items`) items want them |
+| `--confirm` | after classification, prints the suggested new buckets with item counts and asks once: `a` = all, `n` = skip, `1,3` = those. Accepted ones become real buckets, then the run is unattended |
+| neither | asks when stdin is a terminal, stays unattended when it is not (cron/Colab safe) |
+
+`--dry-run` classifies and writes only the report; `--limit N` is the smoke-test knob;
+`--require-abliterated` refuses to start on a filtered model.
+
+### Never stalls, never loses data
+
+| Risk | Handling |
+|---|---|
+| model refuses / returns prose | `extract_json` → per-batch retry → per-item retry → default bucket + report row |
+| endpoint dies mid-run | decisions are cached in `<out>.cache.jsonl`; re-run resumes exactly where it stopped |
+| cover 404 / offline | that item is decided from metadata, or defaulted, and flagged |
+| one bad image in a folder | counted, skipped, run continues |
+| wrong output path | input backup is never opened for writing; `--out` == `--backup` is refused |
+| corrupt rewrite | output is re-parsed and validated (counts + category orders) before promotion |
+
 ## Library layouts
 
 **nhdw (primary)** — auto-detected when `<library_dir>/library/*.jsonl` starts with an
@@ -177,7 +312,8 @@ KV cache scales with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs 
 ## Tests
 
 ```bash
-python3 library-app/tests/test_librarian.py
+python3 library-app/tests/test_librarian.py   # 63 tests
+python3 library-app/tests/test_sorter.py     # 44 tests
 ```
 
 63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
@@ -192,6 +328,15 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
 `--image` describe→embed→scan funnel, origin-bound endpoint credentials, catalog/pack/thumbnail
 containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
 7 image-dependent tests skip cleanly without it.
+
+`test_sorter.py` (44 tests, same mock-server approach) covers the protobuf codec (wire order and
+unknown fields), gzip/zip/raw backup containers, category creation + membership merge +
+`favorite` defaulting, report/cache output, `--out == --backup` refusal, dangling-order
+tolerance, the rules engine (priority, tie-break, `all`/`none`, namespaces, `re:` terms, word
+boundaries, catch-alls), ComicInfo.xml create/merge/idempotence/broken-file recovery, header
+probing, the media flow (buckets, sidecars, manifest, tree layout), resume-without-re-asking,
+garbage model output falling back instead of aborting, suggestion accept/reject, and the
+abliterated-model guard.
 
 ## Roadmap
 
@@ -209,6 +354,14 @@ containment, and symlink-safe sidecar/vector/index writes. With Pillow installed
       — validate recall on ~200 labelled pairs before swapping the snowflake text tower.
 - [ ] First real-Colab interop run: index a real nh-dw-2.0 data root, confirm `library.html`
       accepts the visual-tags sidecar, validate `.pack` reading once nh-dw-2.0 Phase 8 lands.
+- [x] **Sorter** (`sorter.py`): rule-first bucketing for Mihon backups (categories + ComicInfo.xml,
+      add-only, validated rewrite) and for arbitrary picture folders (2D/3D/real, character vs
+      object vs screenshot vs chart), with model fallback, suggestion confirm/auto, resume, and
+      44 offline tests.
+- [ ] Sorter: validate a rewritten `.tachibk` on a real phone restore (Mihon + a TachiyomiSY
+      fork) — schema is confirmed in source, but a round-trip through the app is the final word.
+- [ ] Sorter: expose the media taxonomy per-bucket `tags` in the sidecar so the nh-dw-2.0 UI can
+      filter sorted folders the same way it filters the library.
 
 > The tunnel URL changes every Colab session — always read it from the banner / endpoint JSON
 > fresh. The endpoint is only alive while the Colab VM runs (keep the tab open, answer captchas).
