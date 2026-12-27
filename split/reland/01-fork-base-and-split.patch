@@ -24423,7 +24423,7 @@ index 000000000..2abea9517
 +core code, so take upstream's changes and re-apply our hunks by hand.
 diff --git a/split/README.md b/split/README.md
 new file mode 100644
-index 000000000..3c0ac685c
+index 000000000..5c96cea5d
 --- /dev/null
 +++ b/split/README.md
 @@ -0,0 +1,226 @@
@@ -24530,7 +24530,7 @@ index 000000000..3c0ac685c
 +  sync: given a tag pinned before it, is the branch still an ancestor chain
 +  (`intact`), did paths vanish (`partial`), or was the branch force-reset
 +  (`reset`)? A `reset` lists exactly the paths the re-land patch has to restore
-+  — 149 of them on this tree.
++  — 152 of them on this tree.
 +- **`tools/conflict_report.py`** turns a `git ls-files -u` dump into the short
 +  list that is actually yours. On the 781-path conflict report attached to this
 +  work it reports 779 core-upstream files and exactly two decisions:
@@ -35717,7 +35717,7 @@ index 000000000..f9ae3455a
 + 
 diff --git a/split/reland/README.md b/split/reland/README.md
 new file mode 100644
-index 000000000..1135402f0
+index 000000000..df3b79297
 --- /dev/null
 +++ b/split/reland/README.md
 @@ -0,0 +1,114 @@
@@ -35757,7 +35757,7 @@ index 000000000..1135402f0
 +| file | what it is | when to use |
 +|---|---|---|
 +| `01-fork-base-and-split.patch` | everything from `bc74893e` to this branch: the fork's own work **and** the split (154 files, 2.4 MB) | you are rebuilding from pristine upstream |
-+| `02-split-only.patch` | only this branch's 10 commits (89 files, 997 KB) | the fork's earlier work is already on the target |
++| `02-split-only.patch` | only this branch's 11 commits (89 files, 997 KB) | the fork's earlier work is already on the target |
 +| `fork-and-split.bundle` | the same commits as a git bundle (needs `bc74893e` present at the receiver) | you want real commits, not a diff |
 +
 +Both patches reverse-check against this tree, i.e. they are exactly what this
@@ -35806,7 +35806,7 @@ index 000000000..1135402f0
 +cd koboldcpp-upstream
 +git fetch /path/to/fork-and-split.bundle 'refs/heads/*:refs/remotes/fork/*'
 +git checkout -b reland concedo
-+git cherry-pick bc74893e..fork/arena/42e6dc6b-koboldcpp   # 75 commits, 9 of them ours
++git cherry-pick bc74893e..fork/arena/42e6dc6b-koboldcpp   # 77 commits, 11 of them ours
 +```
 +
 +Slower and noisier than `git apply --3way` because the fork's own 66 commits are
@@ -35837,7 +35837,7 @@ index 000000000..1135402f0
 +split packages are additive, and `sync_preflight` has nothing to report.
 diff --git a/split/reland/RECOVERY-PLAN.md b/split/reland/RECOVERY-PLAN.md
 new file mode 100644
-index 000000000..336f510cb
+index 000000000..0e89e078a
 --- /dev/null
 +++ b/split/reland/RECOVERY-PLAN.md
 @@ -0,0 +1,268 @@
@@ -35850,7 +35850,7 @@ index 000000000..336f510cb
 +
 +Status when this was written: branch `arena/42e6dc6b-koboldcpp` at `2d7ac89ec`,
 +PR #8 against `concedo` (`MERGEABLE` / `CLEAN`, +87103/−1452, 89 files), merge
-+base with upstream `bc74893e` (2026-12-06), 76 commits from there to the tip.
++base with upstream `bc74893e` (2026-12-06), 77 commits from there to the tip.
 +
 +---
 +
@@ -35860,12 +35860,12 @@ index 000000000..336f510cb
 +
 +| fact | value | why it matters |
 +|---|---|---|
-+| shape of the delta `bc74893e..HEAD` | **149 added, 5 modified, 0 deleted, 0 renamed** | re-application can only collide on the 5 modified files |
++| shape of the delta `bc74893e..HEAD` | **152 added, 5 modified, 0 deleted, 0 renamed** | re-application can only collide on the 5 modified files |
 +| the 5 modified files | `.gitignore`, `README.md`, `colab.ipynb`, `kcpp_agent.py`, `koboldcpp.py` | and `colab.ipynb` last changed upstream *before* the merge base → applies cleanly |
 +| `01-fork-base-and-split.patch` on pristine upstream | **applies with zero conflicts** (dry-run, then `git write-tree` == this tree) | the patch is a complete, faithful copy of the work |
 +
 +So a sync can destroy the *branch pointer*, never the *work*: the patch carries
-+full file contents for all 149 new files, and a 3-way apply needs only the
++full file contents for all 152 new files, and a 3-way apply needs only the
 +pre-image blobs, which are the merge-base versions present in every upstream
 +clone. That is why the repair is `git apply`, not a merge.
 +
@@ -35999,7 +35999,7 @@ index 000000000..336f510cb
 +| `RESET` | 2 | anchor is not an ancestor — the branch was force-reset | Phase C Route 1, then Phase E |
 +| `UNANCHORED` / `STALE` | 3 | anchor or head missing, or head older than the anchor | `git fetch --tags`; if the anchor is really gone, use the patch's own file list |
 +
-+A `RESET` on this repo must report **149 lost paths and 5 modified** (verified by
++A `RESET` on this repo must report **152 lost paths and 5 modified** (verified by
 +pointing the tool at the pristine merge-base commit). If it reports a different
 +number, something other than the sync changed the branch — investigate before
 +applying anything.
