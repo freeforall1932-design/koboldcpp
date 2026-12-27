@@ -1,0 +1,41 @@
+# Twin-contract CI: keeps the shared drive-thru UI/API in step after the
+# video / still-image split.  Fails if TWIN.md, the shared manifest sections,
+# the live preset payloads, or the required/forbidden UI control IDs drift.
+name: twin-sync
+
+on:
+  push:
+    paths:
+      - "video-enhancer/**"
+      - "manga-picture-upscale/**"
+      - "tools/twin_sync.py"
+      - ".github/workflows/twin-sync.yml"
+  pull_request:
+    paths:
+      - "video-enhancer/**"
+      - "manga-picture-upscale/**"
+      - "tools/twin_sync.py"
+      - ".github/workflows/twin-sync.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Check the twin contract
+        run: python3 tools/twin_sync.py check
+      - name: Print the manual review checklist
+        if: always()
+        run: python3 tools/twin_sync.py review

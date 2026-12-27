@@ -131,11 +131,10 @@ process uploads on this slot's host (see PLAN.md §10).</div>
  <input id="token" type="password" placeholder="optional">
 </div>
 <div style="margin-top:10px">
- <button id="tplVideoBtn" type="button">Video template</button>
- <span id="tplHint" style="font-size:12px;color:#a1a1aa">Video template: plan builder + drive-thru with interpolation, upscaling and encoding.</span>
+ <span id="tplHint" style="font-size:12px;color:#a1a1aa">Video-only slot: plan builder + drive-thru with frame interpolation, upscaling and encoding. For pictures use the manga-picture-upscale slot.</span>
 </div></header>
 <main>
- <section class="card tpl-video-only">
+ <section class="card">
   <div class="hint">Plan builder = video plans (the template IS the mode now — no mode picker). This slot is video-only; for still images use the <code>manga-picture-upscale</code> package.</div>
   <label>Content type (chooses the model family: anime ≠ live-action ≠ manga/manhwa stills)</label>
   <select id="content_type"></select>
@@ -168,29 +167,27 @@ process uploads on this slot's host (see PLAN.md §10).</div>
   <details><summary>How to read the numbers (speed / quality / scale / versions)</summary>
   <div id="numberingGuide">loading numbering guide from /api/presets…</div></details>
  </section>
- <section class="card tpl-video-only"><label>Result</label><pre id="out">Pick options and press Lint plan.</pre></section>
+ <section class="card"><label>Result</label><pre id="out">Pick options and press Lint plan.</pre></section>
 </main>
 <section class="card" style="margin:0 16px 16px">
  <h2 style="font-size:15px;margin:0 0 4px;color:#a3e635">Drive-thru: upload → process → download</h2>
  <div id="driveInfo" style="font-size:12px;color:#a1a1aa">checking backend…</div>
  <div style="margin-top:6px">
   <span style="font-size:12px;color:#a1a1aa">Not sure which options fit your video? Start with a profile — one click sets content + model + quality together (tweak anything after):</span>
-  <span class="tpl-video-only"><button class="secondary" data-profile="anime" type="button">Anime polish</button>
+  <span><button class="secondary" data-profile="anime" type="button">Anime polish</button>
   <button class="secondary" data-profile="live-action" type="button">Live-action restore</button></span>
-  <span class="tpl-image-only" style="display:none"><button class="secondary" data-profile="manga" type="button">Manga stills</button>
-  <button class="secondary" data-profile="manhwa" type="button">Manhwa strips</button></span>
   <button class="secondary" data-profile="balanced" type="button">Balanced default</button>
  </div>
- <div class="tpl-video-only">
+ <div>
  <label>Stage order (which step runs first when both steps are on)</label><select id="driveStageOrder" data-descout="driveStageOrderDesc">
    <option value="interpolate_first" selected data-desc="Step 1 interpolate → Step 2 upscale (default: cheaper, motion from original pixels). Best for: per-frame AI upscalers (SPAN/AnimeJaNai class).">interpolate first (default)</option>
    <option value="upscale_first" data-desc="Step 1 upscale → Step 2 interpolate (sharper frames feed motion estimation; costlier; FFmpeg template path). Best for: temporal/video restorers that should clean real frames first.">upscale first</option></select>
  <div id="driveStageOrderDesc" class="hint">Step 1 interpolate → Step 2 upscale (default: cheaper, motion from original pixels). Best for: per-frame AI upscalers (SPAN/AnimeJaNai class).</div>
  </div>
  <label>File (video: mp4/mkv/mov/webm/avi/m4v · image: png/jpg/webp/bmp)</label>
- <input id="driveFile" type="file">
+ <input id="driveFile" type="file" accept=".mp4,.mkv,.mov,.webm,.avi,.m4v,video/*">
  <div id="driveFileHint" style="font-size:12px;color:#f87171"></div>
- <div class="tpl-video-only">
+ <div>
  <h3 style="font-size:14px;margin:14px 0 4px;color:#a3e635">Step 1 — Frame interpolation (new frames in between)</h3>
  <div class="hint">Traditional = FFmpeg minterpolate: motion-compensated blending on CPU, no learned model (NOT RIFE). AI = RIFE/GMFSS learned-flow model via the RVE backend (picked in the plan-builder select above).</div>
  <label>Frame interpolation (video only)</label><select id="driveInterpMode" data-descout="driveInterpModeDesc">
@@ -237,7 +234,7 @@ process uploads on this slot's host (see PLAN.md §10).</div>
   <pre id="modelProbeOut" style="font-size:12px;white-space:pre-wrap">No file checked yet. The check reads headers only — the file is never executed, never stored, and is discarded after probing. Only upload files you have the legal right to use.</pre>
   <div style="font-size:12px;color:#a1a1aa;margin-top:4px">Offline own-file path: if the check says compatible, keep that file on this host (e.g. your Colab Drive folder) and point your configured backend / operator upscaler command at it — that is how your own model runs, fully offline from the slot's side.</div>
  </div>
- <div class="tpl-video-only">
+ <div>
  <label>Output quality (auto CRF/CQ per encoder, e.g. AV1 high = CRF 18 — no bitrate to set)</label><select id="driveQuality" data-descout="driveQualityDesc">
    <option value="high" data-desc="high — lowest CRF/CQ + slowest preset (biggest, slowest). Best for: final/archive copies.">high</option>
    <option value="balanced" selected data-desc="balanced — template defaults (CRF 18 · NVENC p4/CQ 19). Best for: everyday use.">balanced</option>
@@ -245,15 +242,6 @@ process uploads on this slot's host (see PLAN.md §10).</div>
  <div id="driveQualityDesc" class="hint">balanced — template defaults (CRF 18 · NVENC p4/CQ 19). Best for: everyday use.</div>
  <label>Video/audio/subtitle presets (same labelled selects as the plan builder above)</label>
  <div class="hint">Your picks above are reused for drive-thru video jobs.</div>
- </div>
- <div class="tpl-image-only" style="display:none">
- <label>Image output format (image uploads)</label><select id="driveFormat" data-descout="driveFormatDesc">
-   <option data-desc="PNG — lossless, biggest files, keeps transparency. Best for: manga pages and art masters.">png</option>
-   <option data-desc="WebP — modern format, small files at good quality (lossless unless Image quality below 100 is set). Best for: webtoons and web delivery.">webp</option>
-   <option data-desc="JPEG — smallest, most compatible, no transparency, artifacts at low quality. Best for: photos and sharing.">jpg</option></select>
- <div id="driveFormatDesc" class="hint">PNG — lossless, biggest files, keeps transparency. Best for: manga pages and art masters.</div>
- <label>Image quality % (JPEG/WebP only, 1-100 like VideoProc's Image Quality slider; blank = template default, PNG is lossless)</label><input id="driveImageQuality" type="number" min="1" max="100" placeholder="default">
- <label>Strip height px (tall manhwa strips: slice into bands and stitch back; blank = whole image at once)</label><input id="driveStripHeight" type="number" min="0" placeholder="auto (no slicing)">
  </div>
  <div><button id="driveBtn">Upload &amp; process</button></div>
  <label>Progress</label>
@@ -314,56 +302,29 @@ function wireFollowers(){
     sel.addEventListener("change",upd); upd();
   });
 }
-// Two distinct templates on one slot: Video (plan builder +
-// interpolation/encoding drive rows) vs Picture (still-image
-// drive rows). The template IS the mode: it filters the file
-// picker, gates uploads by file type, and the plan builder is
-// video-only. Hidden rows stay in the DOM, so drive submits and
-// profile picks keep working in either template.
-let driveTemplate="video";
-function setTemplate(t){
-  const video=t==="video";
-  driveTemplate=video?"video":"image";
-  document.querySelectorAll(".tpl-video-only").forEach(el=>{el.style.display=video?"":"none";});
-  document.querySelectorAll(".tpl-image-only").forEach(el=>{el.style.display=video?"none":"";});
-  const vb=document.getElementById("tplVideoBtn"),
-        ib=document.getElementById("tplImageBtn"),
-        hint=document.getElementById("tplHint"),
-        fi=document.getElementById("driveFile");
-  if(vb)vb.className=video?"":"secondary";
-  if(ib)ib.className=video?"secondary":"";
-  if(hint)hint.textContent=video?
-    "Video template: plan builder + drive-thru with interpolation, upscaling and encoding.":
-    "Picture template: still-image upscaling (manga/manhwa) — upload a picture, get it back bigger/sharper.";
-  if(fi)fi.accept=video?".mp4,.mkv,.mov,.webm,.avi,.m4v,video/*":".png,.jpg,.jpeg,.webp,.bmp,image/*";
-  checkDriveFileType();
-  gateContentOptions();
-}
-// Wrong-kind file for the active template → inline warning (and the
-// upload handler refuses). The server still infers kind from the
-// extension as a backstop; the template gate catches it earlier.
+// Video-only slot: the still-image template is gone, so there is no
+// template switch and no hidden image rows. The drive form is fixed
+// to video inputs; a picture picked by mistake is caught by
+// checkDriveFileType() and refused by the server as a backstop.
+// Wrong-kind file → inline warning (and the upload handler refuses).
+// The server still infers kind from the extension as a backstop.
 function checkDriveFileType(){
   const fI=document.getElementById("driveFile"), hint=document.getElementById("driveFileHint");
   if(!fI||!hint)return;
   const file=fI.files&&fI.files[0];
   if(!file){hint.textContent="";return;}
   const isImg=/\.(png|jpe?g|webp|bmp)$/i.test(file.name);
-  const isVid=/\.(mp4|mkv|mov|webm|avi|m4v)$/i.test(file.name);
-  if(driveTemplate==="image"&&isVid)
-    hint.textContent="Video file in the Picture template — switch to the Video template (top) for videos, or pick a picture file.";
-  else if(driveTemplate==="video"&&isImg)
-    hint.textContent="Picture file in the Video template — switch to the Picture template (top) for pictures.";
-  else hint.textContent="";
+  hint.textContent=isImg?
+    "Picture file in the video-only slot — pick a video file (use the manga-picture-upscale slot for pictures).":"";
 }
-// Manga/manhwa are still-image content types: disabled in the
-// Video template (both the drive and plan-builder content picks);
-// anime/live-action stay available in both (anime art / photos
-// are legitimate picture work).
+// Manga/manhwa are still-image content types, so they are disabled
+// here (both the drive and plan-builder content picks); anime and
+// live-action stay available for art and live-action video.
 function gateContentOptions(){
   ["driveContent","content_type"].forEach(id=>{
     const sel=document.getElementById(id); if(!sel)return;
     [...sel.options].forEach(o=>{
-      if(o.value==="manga"||o.value==="manhwa")o.disabled=(driveTemplate==="video");
+      if(o.value==="manga"||o.value==="manhwa")o.disabled=true;
     });
     if(sel.value==="manga"||sel.value==="manhwa"){
       sel.value="auto"; sel.dispatchEvent(new Event("change"));
@@ -482,33 +443,26 @@ $("encodeBtn").onclick=async()=>{
 const $d=id=>document.getElementById(id);
 $d("driveBtn").onclick=async()=>{
   const file=$d("driveFile").files[0];
-  if(!file){$d("driveStatus").textContent="pick a "+(driveTemplate==="image"?"picture":"video")+" first";return;}
+  if(!file){$d("driveStatus").textContent="pick a video first";return;}
   const fd=new FormData();
   fd.append("file",file);
   fd.append("scale",$d("driveScale").value);
   fd.append("video_encoder",$d("video_encoder").value);
   fd.append("audio_encoder",$d("audio_encoder").value);
   fd.append("subtitle_encoder",$d("subtitle_encoder").value);
-  fd.append("format",$d("driveFormat").value);
   fd.append("content_type",$d("driveContent").value);
   fd.append("quality",$d("driveQuality").value);
   fd.append("upscale_model",$d("driveUpscaleModel").value);
   const isImg=/\.(png|jpe?g|webp|bmp)$/i.test(file.name);
   // The template is the mode: refuse the wrong kind of file here
   // (the server also infers kind from the extension, as a backstop).
-  if(driveTemplate==="image"&&!isImg){$d("driveStatus").textContent="Picture template only processes pictures — pick a png/jpg/webp/bmp file (or switch to the Video template).";return;}
-  if(driveTemplate==="video"&&isImg){$d("driveStatus").textContent="Video template only processes videos — pick a video file (or switch to the Picture template for pictures).";return;}
+  if(isImg){$d("driveStatus").textContent="this slot is video-only — pick a video file (use manga-picture-upscale for pictures).";return;}
   if(!isImg){
     const mode=$d("driveInterpMode").value;
     fd.append("interpolate_mode",mode);
     fd.append("interpolate_factor",$d("driveInterpFactor").value);
     fd.append("stage_order",$d("driveStageOrder").value);
     if(mode==="rve") fd.append("interpolate_model",$d("interpolate_model").value);
-  }else{
-    const sh=$d("driveStripHeight").value.trim();
-    if(sh)fd.append("strip_height",sh);
-    const iq=$d("driveImageQuality").value.trim();
-    if(iq)fd.append("image_quality",iq);
   }
   const h={}; const t=$d("token").value.trim();
   if(t) h["X-Video-Enhancer-Token"]=t;
@@ -617,13 +571,9 @@ $d("modelProbeBtn").onclick=async()=>{
     out.textContent=JSON.stringify(j,null,2);
   }catch(e){ out.textContent="check failed: "+e; }
 };
-// --- description followers + template switch (§22/§23) -------------
+// --- description followers + drive file-type gate (§22/§23) -------
 wireFollowers();
-setTemplate("video");
-{const vb=document.getElementById("tplVideoBtn"), ib=document.getElementById("tplImageBtn");
- if(vb)vb.addEventListener("click",()=>setTemplate("video"));
- if(ib)ib.addEventListener("click",()=>setTemplate("image"));
- const fI=document.getElementById("driveFile");
+{const fI=document.getElementById("driveFile");
  if(fI)fI.addEventListener("change",checkDriveFileType);}
 // --- pre-configured profiles: set content + model + quality --------
 // (content change also fires the model auto-suggest, honouring the
@@ -663,6 +613,19 @@ document.querySelectorAll("[data-profile]").forEach(btn=>{
 
 def _presets_payload() -> dict:
     return {
+        "capabilities": {
+            "video_encoding": True,
+            "video_interpolation": True,
+            "still_image_upscale": False,
+            "strip_slicing": False,
+            "strip_overlap": False,
+            "upload_download": True,
+            "dry_run_build": True,
+            "operator_upscale_command": False,
+            "token_auth": True,
+            "cors": True,
+            "batch_cbz": False,
+        },
         "video_encoder_presets": list(runbook.VIDEO_ENCODER_PRESETS),
         "audio_encoder_presets": list(runbook.AUDIO_ENCODER_PRESETS),
         "subtitle_encoder_presets": list(runbook.SUBTITLE_ENCODER_PRESETS),

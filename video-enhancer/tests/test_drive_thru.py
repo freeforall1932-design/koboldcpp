@@ -482,7 +482,7 @@ class TestDrivePickingUX(SlotFixture):
         payload = json.loads(raw)
         self.assertIs(payload["learned_models_runnable"], False)
 
-    def test_page_has_profiles_followers_and_templates(self):
+    def test_page_has_video_controls_and_no_picture_ui(self):
         status, _h, raw = http(self.base, "GET", "/")
         self.assertEqual(status, 200)
         html = raw.decode()
@@ -496,16 +496,11 @@ class TestDrivePickingUX(SlotFixture):
                        '<optgroup label="AI model">',
                        "Traditional — lanczos resampling",
                        "AI model — learned weights", "fillAI",
-                       "tplVideoBtn", "tplImageBtn", "setTemplate",
-                       "tpl-video-only", "tpl-image-only",
-                       "data-descout", "wireFollowers",
+                       "tplHint", "data-descout", "wireFollowers",
                        "driveStageOrderDesc", "driveInterpModeDesc",
                        "auto-detected from this slot",
-                       "free_disk_gb_auto",
-                       "driveStripHeight", "driveFileHint",
-                       "driveFormatDesc", "driveImageQuality",
-                       "checkDriveFileType", "driveTemplate",
-                       "Picture template only processes pictures",
+                       "free_disk_gb_auto", "driveFileHint",
+                       "checkDriveFileType",
                        "Plan builder = video plans",
                        "driveModelHint", 'data-profile="anime"',
                        'data-profile="live-action"',
@@ -514,6 +509,11 @@ class TestDrivePickingUX(SlotFixture):
                        "gateContentOptions",
                        "PROFILES", "Offline own-file path"):
             self.assertIn(marker, html)
+        # Video-only after the split: no still-image controls survive.
+        for gone in ("Picture template", "tplImageBtn", "tplImageOnly",
+                     "tpl-image-only", "driveFormat", "driveImageQuality",
+                     "driveStripHeight", "driveOverlap", "inputHeight"):
+            self.assertNotIn(gone, html)
 
     def test_presets_include_model_detail_cards_with_downloads(self):
         status, _h, raw = http(self.base, "GET", "/api/presets")

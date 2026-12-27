@@ -38,8 +38,24 @@ so video and picture/manga are separate, properly-named top-level folders:
 - `video-enhancer` is now **video-only** (subcommands: `lint build encode
   probe model-probe models smoke split concat`); `manga-picture-upscale`
   owns still images (subcommands: `lint models image images verify`).
+- The last still-image UI in the video page is gone too: the hidden
+  `.tpl-image-only` rows (`driveFormat`, `driveImageQuality`,
+  `driveStripHeight`), the Picture/Video template switch, and the
+  wrong-kind hint now describe a **video-only** slot. `_presets_payload()`
+  gained an explicit `capabilities` block so the twin contract can check
+  both sides honestly.
+- **`colab.ipynb`** now has a dedicated **`manga-picture-upscale` slot cell**
+  (port **5012**, health `MangaPictureUpscale`) next to the video slot cell
+  (port 5011); the video cell no longer lists the deleted `image_upscale.py`.
+- **Mirroring (`twin_sync`) is restored and re-scoped** to the new folders:
+  `tools/twin_sync.py` (`check` / `review` / `sync`), identical
+  `TWIN.md` + `twin_features.json` in both packages, and
+  `.github/workflows/twin-sync.yml`. The contract is now 5 *shared* features
+  (`upscale_models`, `upload_download`, `dry_run_build`, `token_auth`, `cors`)
+  plus explicit domain exclusions, so still-image controls/keys can no longer
+  creep back into the video package (and vice versa).
 - Tests after the restructure: **video-enhancer 188 passed**,
-  **manga-picture-upscale 30 passed**.
+  **manga-picture-upscale 33 passed**, `twin_sync.py check` **OK**.
 
 The patches in `patches/` below are the **historical previous-PR diff** and
 still use the *old* paths (`real-video-enhancer/…`, `manga-upscale/…`); they are
