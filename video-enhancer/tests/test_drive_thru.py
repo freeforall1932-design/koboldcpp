@@ -53,6 +53,17 @@ def multipart_body(fields: dict, filename: str | None, data: bytes) -> bytes:
 
 
 class TestParseMultipartChunking(unittest.TestCase):
+    def test_write_failure_reports_the_real_error(self):
+        # The mmap view is released in a finally block; otherwise the
+        # outer data.close() would raise BufferError and hide this.
+        payload = b"x" * 1024
+        body = multipart_body({}, "clip.mp4", payload)
+        missing_dir = Path(tempfile.mkdtemp()) / "nope" / "up.mp4"
+        with self.assertRaises(FileNotFoundError):
+            drive_mod.parse_multipart(
+                io.BytesIO(body), len(body), BOUNDARY.encode(), missing_dir,
+                10 ** 9)
+
     def test_large_file_part_is_copied_byte_exact(self):
         # The file part is copied out of an mmap slice in 64 KiB chunks;
         # a payload crossing that boundary must still land byte-for-byte.

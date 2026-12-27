@@ -252,6 +252,18 @@ class TestSlot(unittest.TestCase):
         self.assertFalse(payload["capabilities"]["video_interpolation"])
 
 
+class TestShippedConfig(unittest.TestCase):
+    def test_example_config_is_accepted(self):
+        # Regression: "unknown slot config keys: note" made the shipped
+        # example unusable.
+        from pathlib import Path
+        from manga_picture_upscale.server import _slot_config
+        example = Path(__file__).resolve().parents[1] / "config.example.json"
+        slot = _slot_config(example)
+        self.assertEqual(slot["port"], 5012)
+        self.assertIn("note", slot)
+
+
 class TestCorsAllowlist(unittest.TestCase):
     """cors_origins turns the wildcard into a strict allowlist."""
 

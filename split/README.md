@@ -84,9 +84,16 @@ so video and picture/manga are separate, properly-named top-level folders:
   it (`globals().get("KOBOLDCPP_GIT_REF") or "concedo"`), so the dead
   `arena/a9d15bb6` / `arena/fc0fadb6` dropdown entries are gone and the
   post-merge change is a single line.
-- Tests after the restructure: **video-enhancer 195 passed**,
-  **manga-picture-upscale 35 passed**, **twin self-test 12 passed**,
-  `twin_sync.py check` **OK**.
+- **Transition guide: [`MIGRATION.md`](MIGRATION.md)** — paths, modules, CLI
+  commands, slot ports/tokens, moved config keys, the stricter CORS default, and
+  a recipe for syncing upstream without fighting the restructure.
+- **`tools/conflict_report.py`** turns a `git ls-files -u` dump into the short
+  list that is actually yours. On the 781-path conflict report attached to this
+  work it reports 779 core-upstream files and exactly two decisions:
+  `colab.ipynb` and `kcpp_agent.py`.
+- Tests after the restructure: **video-enhancer 198 passed**,
+  **manga-picture-upscale 36 passed**, **twin self-test 12 passed**,
+  **conflict-report 12 passed**, `twin_sync.py check` **OK**.
 
 The patches in `patches/` below are the **historical previous-PR diff** and
 still use the *old* paths (`real-video-enhancer/…`, `manga-upscale/…`); they are

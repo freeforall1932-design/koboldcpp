@@ -174,10 +174,12 @@ def parse_multipart(rfile, length: int, boundary: bytes, dest_path,
                         # re-reading the spool file object would be a
                         # second pass over the same bytes.
                         view = memoryview(data)[body_start:body_end]
-                        with open(dest_path, "wb") as out:
-                            for off in range(0, len(view), 64 * 1024):
-                                out.write(view[off:off + 64 * 1024])
-                        view.release()
+                        try:
+                            with open(dest_path, "wb") as out:
+                                for off in range(0, len(view), 64 * 1024):
+                                    out.write(view[off:off + 64 * 1024])
+                        finally:
+                            view.release()   # a live view blocks data.close()
                 else:
                     fields[name] = data[body_start:body_end].decode(
                         "utf-8", errors="replace")

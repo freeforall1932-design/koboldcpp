@@ -15,7 +15,7 @@ Two different things live here, kept clearly separate:
   probed input (dimensions, fps, duration) × the requested work
   (scale, interpolation, learned models, encoder). It flags the
   known crash shapes — 4K learned upscaling on a ~15 GB-VRAM T4,
-  tall unsticed strips, runbook scratch-disk minimums unmet, very
+  runbook scratch-disk minimums unmet, very
   long sessions — and sizes the scratch/output roughly. It never
   invents a precise runtime for learned-model inference: this
   template has no measured RVE throughput (CP-0's evidence is still

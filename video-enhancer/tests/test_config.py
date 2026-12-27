@@ -74,5 +74,24 @@ class TestStrictness(unittest.TestCase):
         self.assertEqual(slot["token"], "abc")
 
 
+class TestShippedExample(unittest.TestCase):
+    """The example config is the first thing a user copies — it must load."""
+
+    def test_example_slot_block_parses(self):
+        from pathlib import Path
+        example = Path(__file__).resolve().parents[1] / "config.example.json"
+        defaults = load_slot_defaults(example)
+        self.assertEqual(defaults["port"], 5011)
+        self.assertIn("host", defaults)
+
+    def test_example_does_not_advertise_removed_keys(self):
+        # upscale_command/strip_height/overlap belong to manga-picture-upscale.
+        from pathlib import Path
+        example = Path(__file__).resolve().parents[1] / "config.example.json"
+        text = example.read_text(encoding="utf-8")
+        for gone in ("upscale_command", "strip_height", "overlap"):
+            self.assertNotIn(gone, text)
+
+
 if __name__ == "__main__":
     unittest.main()

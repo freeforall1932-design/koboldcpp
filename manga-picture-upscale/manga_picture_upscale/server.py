@@ -656,8 +656,10 @@ def _slot_config(path) -> dict:
     slot_value = value.get("slot", {})
     if not isinstance(slot_value, dict):
         raise ValueError("config slot must be an object")
+    # "note" is free text for the operator, exactly as in the video
+    # package's config, so the shipped example loads as-is.
     allowed = {"host", "port", "token", "max_upload_mb", "upscale_command",
-               "models_dir", "jobs_dir", "ffmpeg", "cors_origin"}
+               "models_dir", "jobs_dir", "ffmpeg", "cors_origin", "note"}
     unknown = set(slot_value) - allowed
     if unknown:
         raise ValueError(f"unknown slot config keys: {', '.join(sorted(unknown))}")
