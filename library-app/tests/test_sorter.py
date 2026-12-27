@@ -16,6 +16,7 @@ import json
 import os
 import struct
 import sys
+import importlib.util
 import tempfile
 import threading
 import unittest
@@ -27,6 +28,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import librarian  # noqa: E402
 import sorter  # noqa: E402
+
+HAVE_PIL = importlib.util.find_spec("PIL") is not None
 
 librarian.RETRY_BASE_SLEEP = 0
 sorter.RETRY_SLEEP = 0
@@ -51,6 +54,14 @@ class MockKobold(BaseHTTPRequestHandler):
             body = json.dumps(type(self).version_payload).encode()
         elif self.path == "/v1/models":
             body = json.dumps(type(self).model_list).encode()
+        elif self.path.startswith("/thumb/"):
+            body = png_bytes(8, 8)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         else:
             self.send_error(404)
             return
@@ -776,6 +787,23 @@ MEDIA_REPLY_MANGA = json.dumps({"items": [{
     "caption": "a manga page with panels", "confidence": 0.9,
     "suggest_bucket": None}]})
 
+MEDIA_REPLY_AMBIGUOUS = json.dumps({"items": [{
+    "index": 1, "subject": "object", "dimension": "real_life", "content": "product_shot",
+    "nsfw": "safe", "tags": ["bezel", "seam", "shadow"],
+    "caption": "a boxy object, partly out of frame", "confidence": 0.55,
+    "evidence": "bezel and a seam are visible; the rest is cut off",
+    "alternatives": [{"subject": "scenery", "content": "photo", "p": 0.5}],
+    "suggest_bucket": None}]})
+
+SECOND_OPINION_REPLY = json.dumps({
+    "readings": [
+        {"subject": "object", "content": "product_shot", "dimension": "real_life",
+         "p": 0.8, "because": "bezel, seam and a shadow consistent with a box"},
+        {"subject": "scenery", "content": "photo", "dimension": "real_life",
+         "p": 0.15, "because": "background blur"}],
+    "most_likely_present": 0.9, "bucket": "Objects", "confidence": 0.85,
+    "evidence": "three faces visible, the fourth is out of frame"})
+
 MEDIA_REPLY_CHART = json.dumps({"items": [{
     "index": 1, "subject": "chart_ui", "dimension": "2d",
     "content": "stock_chart", "nsfw": "safe", "tags": ["candlestick", "grid"],
@@ -893,6 +921,299 @@ class TestMedia(SorterTest):
                              "--rules", str(rules), "--mode", "auto", "--url", self.base,
                              "--batch", "1", "--layout", "tree"])
         self.assertTrue((out / "Art" / "3d" / "art.png").is_file())
+
+
+# --------------------------------------------------------------------------- #
+# robustness: labels, batching by index, ambiguity, escalation, caching
+# --------------------------------------------------------------------------- #
+
+class TestLabelCanon(unittest.TestCase):
+    def test_synonyms_map_onto_the_schema(self):
+        cases = {
+            ("subject", "human"): "character",
+            ("subject", "a single person"): "character",
+            ("subject", "thing"): "object",
+            ("subject", "background"): "scenery",
+            ("subject", "subtitle text"): "text_document",
+            ("subject", "trading screen"): "chart_ui",
+            ("dimension", "real_life"): "real_life",
+            ("dimension", "photograph"): "real_life",
+            ("dimension", "3d render"): "3d",
+            ("dimension", "cel shaded"): "2d",
+            ("content", "candlestick chart"): "stock_chart",
+            ("content", "comic page"): "manga_page",
+            ("content", "app screenshot"): "ui_screenshot",
+            ("content", "anime screenshot"): "anime_screenshot",
+            ("nsfw", "nudity"): "explicit",
+            ("nsfw", "suggestive"): "ecchi",
+            ("nsfw", "not nsfw"): "safe",
+        }
+        for (kind, raw), expected in cases.items():
+            self.assertEqual(sorter.canon_label(kind, raw), expected, f"{kind}:{raw}")
+
+    def test_unknown_labels_are_kept_as_tags_not_guessed(self):
+        meta = sorter.normalize_media_reply({"subject": "haunted toaster",
+                                             "tags": ["metal"],
+                                             "confidence": "0.7"})
+        self.assertNotIn("subject", meta)
+        self.assertIn("subject:haunted toaster", meta["tags"])
+        self.assertEqual(meta["confidence"], 0.7)
+
+    def test_probabilities_are_clamped(self):
+        meta = sorter.normalize_media_reply({"confidence": 7,
+                                             "alternatives": [{"p": -1, "subject": "object"}]})
+        self.assertEqual(meta["confidence"], 1.0)
+
+    def test_pick_reply_uses_the_models_own_index(self):
+        block = [{"index": 2, "bucket": "B"}, {"index": 1, "bucket": "A"}]
+        self.assertEqual(sorter.pick_reply(block, 0)["bucket"], "A")
+        self.assertEqual(sorter.pick_reply(block, 1)["bucket"], "B")
+        self.assertIsNone(sorter.pick_reply(block, 2))
+        # no index at all: fall back to positional order
+        self.assertEqual(sorter.pick_reply([{"bucket": "X"}], 0)["bucket"], "X")
+
+    def test_ambiguity_needs_a_close_runner_up(self):
+        close = {"confidence": 0.6, "alternatives": [{"p": 0.5}, {"p": 0.1}]}
+        far = {"confidence": 0.9, "alternatives": [{"p": 0.2}]}
+        self.assertTrue(sorter.looks_ambiguous(close))
+        self.assertFalse(sorter.looks_ambiguous(far))
+        self.assertFalse(sorter.looks_ambiguous({"confidence": None}))
+
+    def test_fuzzy_bucket_names_still_resolve(self):
+        rules = sorter.RuleSet({"buckets": [{"name": "Doujinshi", "any": ["x"]},
+                                            {"name": "Manga", "any": ["y"]}]})
+        self.assertEqual(rules.bucket_by_name("doujinshi").name, "Doujinshi")
+        self.assertEqual(rules.bucket_by_name("Doujin").name, "Doujinshi")
+        self.assertIsNone(rules.bucket_by_name("completely different"))
+
+    def test_suggestion_near_duplicates_merge(self):
+        decisions = {
+            "a": sorter.make_decision("Other", "model-unsure", suggest="Trading Screens"),
+            "b": sorter.make_decision("Other", "model-unsure", suggest="Trading Screen"),
+        }
+        found = sorter.collect_suggestions(decisions)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(list(found.values())[0]["count"], 2)
+
+    def test_slug_registry_keeps_colliding_bucket_names_apart(self):
+        registry = sorter.SlugRegistry()
+        self.assertEqual(registry.slug_for("A/B"), "A_B")
+        self.assertEqual(registry.slug_for("A:B"), "A_B (2)")
+        self.assertEqual(registry.slug_for("A/B"), "A_B")
+
+
+class TestMediaRobustness(SorterTest):
+    def one_image(self, name="pic.png"):
+        folder = self.dir / "in"
+        folder.mkdir(exist_ok=True)
+        (folder / name).write_bytes(png_bytes(40, 40))
+        return folder
+
+    def test_rules_edit_rebuckets_without_another_model_call(self):
+        folder = self.one_image()
+        out = self.dir / "out"
+        first = write_rules(self.dir / "rules.json", [
+            {"name": "Comics", "priority": 20, "any": {"content": ["manga page"]}},
+        ])
+        MockKobold.chat_content = MEDIA_REPLY_MANGA
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(first), "--mode", "auto", "--url", self.base,
+                             "--batch", "1", "--no-escalate"])
+        self.assertTrue((out / "Comics" / "pic.png").is_file())
+        calls = len(MockKobold.requests)
+
+        # same image, new policy: labels come from the cache, no model call
+        second = write_rules(self.dir / "rules2.json", [
+            {"name": "Bubbles", "priority": 20, "any": {"tag": ["speech bubble"]}},
+        ])
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out / "v2"),
+                             "--rules", str(second), "--mode", "auto", "--url", self.base,
+                             "--batch", "1", "--no-escalate", "--cache",
+                             str(out / "sort-cache.jsonl")])
+        self.assertEqual(len(MockKobold.requests), calls)
+        self.assertTrue((out / "v2" / "Bubbles" / "pic.png").is_file())
+
+    def test_ambiguous_picture_gets_a_second_opinion(self):
+        folder = self.one_image()
+        out = self.dir / "out"
+        rules = self.dir / "rules.json"
+        write_rules(rules, [
+            {"name": "Objects", "priority": 20, "any": {"subject": ["object"]}},
+            {"name": "Scenes", "priority": 10, "any": {"subject": ["scenery"]}},
+        ])
+        MockKobold.chat_content = [MEDIA_REPLY_AMBIGUOUS, SECOND_OPINION_REPLY]
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1"])
+        self.assertEqual(len(MockKobold.requests), 2)      # first pass + escalation
+        self.assertTrue((out / "Objects" / "pic.png").is_file())
+        row = json.loads((out / sorter.REPORT_NAME).read_text().splitlines()[0])
+        self.assertTrue(row["source"].endswith("+2nd"), row["source"])
+        self.assertFalse(row["needs_review"])
+
+    def test_no_escalate_makes_one_call_and_flags_review(self):
+        folder = self.one_image()
+        out = self.dir / "out"
+        rules = self.dir / "rules.json"
+        write_rules(rules, [{"name": "Objects", "priority": 20,
+                             "any": {"subject": ["object"]}}])
+        MockKobold.chat_content = MEDIA_REPLY_AMBIGUOUS
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1", "--no-escalate"])
+        self.assertEqual(len(MockKobold.requests), 1)
+        row = json.loads((out / sorter.REPORT_NAME).read_text().splitlines()[0])
+        self.assertTrue(row["needs_review"])               # filed, but queued for review
+
+    def test_batch_replies_are_matched_by_index_not_position(self):
+        folder = self.dir / "in"
+        folder.mkdir()
+        (folder / "a.png").write_bytes(png_bytes(30, 30))
+        (folder / "b.png").write_bytes(png_bytes(31, 31))
+        out = self.dir / "out"
+        rules = write_rules(self.dir / "rules.json", [
+            {"name": "Comics", "priority": 20, "any": {"content": ["manga page"]}},
+            {"name": "Charts", "priority": 20, "any": {"content": ["stock chart"]}},
+        ])
+        # model answers out of order: index 2 first
+        MockKobold.chat_content = json.dumps({"items": [
+            {"index": 2, "subject": "text_document", "dimension": "2d",
+             "content": "manga_page", "nsfw": "safe", "tags": [], "confidence": 0.9},
+            {"index": 1, "subject": "chart_ui", "dimension": "2d",
+             "content": "stock_chart", "nsfw": "safe", "tags": [], "confidence": 0.9}]})
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "2", "--no-escalate"])
+        self.assertTrue((out / "Comics" / "b.png").is_file())
+        self.assertTrue((out / "Charts" / "a.png").is_file())
+
+    def test_accepted_bucket_is_written_back_as_rules(self):
+        folder = self.one_image()
+        out = self.dir / "out"
+        rules = write_rules(self.dir / "rules.json",
+                            [{"name": "Comics", "priority": 20, "any": {"content": ["manga page"]}}])
+        MockKobold.chat_content = json.dumps({"items": [{
+            "index": 1, "subject": "object", "dimension": "3d", "content": "product_shot",
+            "nsfw": "safe", "tags": ["bezel", "gloss"], "confidence": 0.9,
+            "suggest_bucket": "Gadgets"}]})
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1", "--no-escalate", "--auto",
+                             "--accept-suggestions", "--accept-min", "1"])
+        self.assertTrue((out / "Gadgets" / "pic.png").is_file())
+        learned = out / "learned-rules.json"
+        self.assertTrue(learned.is_file())
+        spec = json.loads(learned.read_text())
+        gadget = [b for b in spec["buckets"] if b["name"] == "Gadgets"]
+        self.assertTrue(gadget)
+        self.assertEqual(gadget[0]["any"]["content"], ["product_shot"])
+        self.assertIn("gloss", gadget[0]["any"]["tag"])
+
+    def test_visionless_endpoint_is_refused_when_images_are_needed(self):
+        folder = self.one_image()
+        MockKobold.version_payload = {"version": "t", "llm": True, "vision": False}
+        self.addCleanup(setattr, MockKobold, "version_payload",
+                        {"version": "test-1", "llm": True, "vision": True,
+                         "embeddings": False, "jinja": True, "protected": False})
+        with self.quiet(), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit):
+            self.run_sorter(["media", "--input", str(folder),
+                             "--out", str(self.dir / "out"), "--mode", "auto",
+                             "--url", self.base])
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow needed to resize uploads")
+    def test_large_uploads_are_downscaled(self):
+        from PIL import Image
+        big = self.dir / "big.png"
+        Image.new("RGB", (1600, 900), (10, 20, 30)).save(big)
+        item = sorter.prepare_image_item(big, max_side=256)
+        self.assertIsInstance(item, tuple)
+        self.assertEqual(item[0], "bytes")
+        with Image.open(io.BytesIO(item[1])) as shrunk:
+            self.assertLessEqual(max(shrunk.size), 256)
+        self.assertEqual(sorter.prepare_image_item(big, 0), str(big))
+
+
+class TestMihonRobustness(SorterTest):
+    def test_metadata_unsure_escalates_to_the_cover(self):
+        rules = write_rules(self.dir / "rules.json",
+                            [{"name": "Manga", "priority": 5, "any": {"genre": ["manga"]}}])
+        # the cover URL has to point at the live mock port
+        mangas = [manga_bytes(url="m/1", title="Some Series", genres=["Drama"],
+                              thumb=f"{self.base}/thumb/1.png")]
+        blob, _proto = backup_bytes(mangas)
+        path = self.dir / "in.tachibk"
+        path.write_bytes(blob)
+        MockKobold.chat_content = [
+            json.dumps({"items": [{"index": 1, "bucket": "UNSURE", "confidence": 0.2,
+                                   "why": "drama could be anything"}]}),
+            json.dumps({"items": [{"index": 1, "bucket": "Manga", "confidence": 0.9,
+                                   "why": "serialised cover layout"}]}),
+        ]
+        out = self.dir / "out.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1"])
+        self.assertGreaterEqual(len(MockKobold.requests), 2)
+        payloads = json.dumps(MockKobold.requests)
+        self.assertIn("image_url", payloads)
+        backup = sorter.MihonBackup(sorter.unwrap_backup(out.read_bytes())[0])
+        orders = {c.name: c.order for c in backup.categories}
+        self.assertIn("Manga", orders)
+        self.assertIn(orders["Manga"], backup.mangas[0].categories)
+
+    def test_entries_without_urls_do_not_collide(self):
+        mangas = [manga_bytes(url="", title="Alpha", genres=["Romance"]),
+                  manga_bytes(url="", title="Beta", genres=["Horror"])]
+        blob, _proto = backup_bytes(mangas)
+        path = self.dir / "in.tachibk"
+        path.write_bytes(blob)
+        rules = write_rules(self.dir / "rules.json",
+                            [{"name": "Romance", "priority": 5, "any": {"genre": ["romance"]}}])
+        out = self.dir / "out.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "offline"])
+        backup = sorter.MihonBackup(sorter.unwrap_backup(out.read_bytes())[0])
+        orders = {c.name: c.order for c in backup.categories}
+        self.assertIn(orders["Romance"], backup.mangas[0].categories)
+        self.assertNotIn(orders["Romance"], backup.mangas[1].categories)
+        self.assertIn(orders["Unsorted"], backup.mangas[1].categories)
+
+    def test_cached_decision_is_dropped_when_rules_change(self):
+        mangas = [manga_bytes(url="m/1", title="Series", genres=["Drama"])]
+        blob, _proto = backup_bytes(mangas)
+        path = self.dir / "in.tachibk"
+        path.write_bytes(blob)
+        out = self.dir / "out.tachibk"
+        first = write_rules(self.dir / "r1.json",
+                            [{"name": "Manga", "priority": 5, "any": {"genre": ["manga"]}}])
+        MockKobold.chat_content = json.dumps({"items": [
+            {"index": 1, "bucket": "Manga", "confidence": 0.9, "why": "series"}]})
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(path), "--out", str(out),
+                             "--rules", str(first), "--mode", "metadata",
+                             "--url", self.base, "--batch", "1"])
+        calls = len(MockKobold.requests)
+        # rename the bucket: the cached "Manga" answer must not be reused blindly
+        second = write_rules(self.dir / "r2.json",
+                             [{"name": "Series", "priority": 5, "any": {"genre": ["manga"]}}])
+        MockKobold.chat_content = json.dumps({"items": [
+            {"index": 1, "bucket": "Series", "confidence": 0.9, "why": "series"}]})
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(path), "--out", str(out),
+                             "--rules", str(second), "--mode", "metadata",
+                             "--url", self.base, "--batch", "1"])
+        self.assertGreater(len(MockKobold.requests), calls)
+        backup = sorter.MihonBackup(sorter.unwrap_backup(out.read_bytes())[0])
+        self.assertIn("Series", {c.name for c in backup.categories})
 
 
 # --------------------------------------------------------------------------- #

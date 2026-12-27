@@ -98,3 +98,68 @@ Any GGUF + mmproj that (a) accepts multiple images, (b) follows a strict JSON sc
 
 Keep the abliterated 8B as the default: it is the best quality/VRAM point for *both* describing
 and classifying, and one preset keeps the two tools interchangeable.
+
+## For *hard* object understanding: what actually beats the 8B, and what cannot run yet
+
+The sorter asks a harder question than the indexer did: *what is this thing* when it is
+partly hidden, cropped, seen from an odd angle, mirrored, wrapped, recoloured, or simply
+not something the model has seen before. That is object understanding under uncertainty,
+and the honest ranking of alternatives is not just "a bigger VLM".
+
+### First, what this build can load at all
+
+KoboldCpp's vision path is `tools/mtmd/` + `src/models/`. In **this** tree the registered
+image projectors include `qwen3vl`, `qwen3vlmoe` (text side: `qwen3vl`, `qwen3vlmoe`),
+`qwen2vl`, `gemma4v`, `internvl`, `pixtral`, `glm4v`, `hunyuanvl`, `minicpmv`, `lfm3vl`,
+`ling3vl`, `mimovl`, `step3vl`, `llama4` — and **no** `molmo`, `ovis`, or `deepseek-vl`.
+That single fact rules several "best model" candidates in or out before benchmarks matter.
+
+### The realistic upgrades, in order of how much work they cost you
+
+| # | Option | Loads in this build? | What you gain | Cost |
+|---|---|---|---|---|
+| 1 | **Huihui-Qwen3-VL-30B-A3B-Instruct-abliterated** (`qwen3vlmoe`, MoE: 30B total / ~3B active) | **Yes** — arch is registered; imatrix GGUFs exist (Q4_K_M ≈ 18.7 GB, IQ4_XS ≈ 16.5 GB, Q3_K_M ≈ 14.8 GB) | Same family as the current pick, same prompt/schema, noticeably better spatial + 3D reasoning at roughly 8B-class speed because only ~3B params fire per token | needs ~24 GB VRAM (or a paid Colab GPU); abliterated text tower, image tower untouched |
+| 2 | **Huihui / prithivMLmods Qwen3-VL-32B abliterated** (`qwen3vl`) | **Yes** — mmproj-Q8_0 is ≈0.9 GB, Q4_K_M ≈ 19.9 GB, Q3_K_M ≈ 16.1 GB | Best dense quality in the family (Qwen3-VL-32B leads the 3D-grounding tables vs both 8B and 30B-A3B) | dense, so slower per image than the MoE; 24 GB card at Q4 |
+| 3 | **Molmo 3 (4B / 8B)** by Ai2 | **No, not today** | This is the model built for exactly this problem: native 2D/3D pointing, **segmentation masks**, depth + surface normals, cross-view point matching *including recognising when a point is occluded*, and a per-query **presence likelihood** you can threshold | GGUFs exist but need a **patched** llama.cpp — upstream support is still an open proposal ([llama.cpp #34191](https://github.com/ggml-org/llama.cpp/issues/34191)), so KoboldCpp cannot load the mmproj (`unknown projector type: molmo3`) |
+| 4 | **Specialist ensemble**: Grounding DINO / SAM 3 for boxes+masks, DINOv3 features for instance matching and novelty, VLM only for naming and reasoning | **No** — KoboldCpp exposes chat + text embeddings, not detection or image embeddings | The actual accuracy jump for "novel object, awkward angle": geometry models do not need to have seen the object, they segment what is there. (Published 3D-grounding numbers show specialists crushing general VLMs: e.g. N3D-VLM-7B 0.48 3D-IoU vs Qwen3-VL-30B-A3B 0.27 on RefCOCO-style sets.) | a second runtime/process; the same shape as the planned Qwen3-VL-Embedding "Phase 2" item |
+
+### Where the current 8B still wins
+
+- Fits a **free T4** (Q6_K 6.73 GB + mmproj 0.75 GB + 32k ctx) — none of the 30B/32B options do.
+- Already abliterated for captioning, so ecchi/explicit covers do not derail a run.
+- Sort decisions are coarse (character vs object vs manga page vs stock chart). The gap
+  between 8B and 30B-A3B shows up in *fine* judgement — an occluded object's identity, the
+  runner-up probability, "why is this colour like that" — not in the bucket itself.
+
+### What no model on this list fixes
+
+A single VLM still answers from priors. Given 30% of an unfamiliar object, it will name the
+nearest familiar thing with false confidence, and a larger model mainly makes that answer
+*more plausible*, not *more correct*. The only structural fix is to stop treating the first
+answer as the answer, which is what `sorter.py` now does:
+
+1. **evidence** — the model must name the cues it used (bezel, seam, silhouette, typography,
+   lighting direction, reflection) instead of only the label;
+2. **alternatives with probabilities** — a close runner-up is recorded, not averaged away;
+3. **a dedicated second pass** (`--escalate`, on by default) that re-asks only the unresolved
+   items as a ranked shortlist, plus `most_likely_present` (is the named object even in frame?);
+4. **review, not guessing** — when the shortlist stays ambiguous or presence is < 0.5 the file
+   is still filed but flagged in the report/sidecar (`needs_review`, `ambiguous`);
+5. **rules stay in charge** — labels come from the model, placement from `rules.json`, so
+   fixing a bucket never costs another model call.
+
+Order of operations I would actually recommend: keep the abliterated 8B on a T4 → move to
+**30B-A3B abliterated** when you have a 24 GB card → adopt **Molmo 3** once KoboldCpp's
+llama.cpp carries the patch (watch the upstream PR) → add a **grounding/segmentation specialist**
+only if you start caring about *which pixels* are the object, not which bucket it goes in.
+
+Sources: [Ai2 Molmo 3 announcement](https://huggingface.co/blog/allenai/molmo3),
+[Molmo3-8B model card](https://huggingface.co/allenai/Molmo3-8B),
+[molmo3-4b GGUF (patched llama.cpp required)](https://huggingface.co/brevitech/molmo3-4b-gguf),
+[llama.cpp Molmo3 port discussion](https://github.com/ggml-org/llama.cpp/issues/34191),
+[Huihui-Qwen3-VL-30B-A3B-Instruct-abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen3-VL-30B-A3B-Instruct-abliterated),
+[i1 quants for it](https://huggingface.co/mradermacher/Huihui-Qwen3-VL-30B-A3B-Instruct-abliterated-i1-GGUF),
+[Qwen3-VL-32B abliterated GGUF](https://huggingface.co/mradermacher/Qwen3-VL-32B-Thinking-abliterated-GGUF),
+[N3D-VLM 3D-grounding comparison](https://arxiv.org/html/2512.16561),
+[Qwen3-VL technical report (grounding/3D sections)](https://aiskyeye.com/wp-content/uploads/2026/05/0402%E7%BB%84%E4%BC%9Aqwen3-vl.pdf).
+

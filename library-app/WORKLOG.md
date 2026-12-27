@@ -516,3 +516,49 @@ was exercised end-to-end against the mock server (metadata pass, suggestion acce
 reply fallback, resume-without-re-asking). Not yet validated: a real phone restore and a real
 folder run against the live Colab endpoint (see WORKLIST P1.5).
 
+## Sorter review pass — 18 defects, the hard-object question, and a model answer
+
+**Ask.** Research whether a better model exists for *this* job (identifying an object from one
+awkward, partial, possibly-unseen view — colour, containment, context — and bucketing it on a
+probability rather than a certainty), and re-audit the sorter's logic and usage for gaps.
+
+**Model answer (see MODEL.md for the full table).** Nothing loadable in KoboldCpp today beats the
+abliterated Qwen3-VL family by *architecture*, so the ranked answer is: (1) same arch, more
+capacity — **Huihui-Qwen3-VL-30B-A3B-abliterated** (`qwen3vlmoe` is registered in this tree,
+MoE ≈3B active, imatrix GGUFs 14.8–18.7 GB) or the dense **32B abliterated** (`qwen3vl`,
+mmproj 0.9 GB); both want ~24 GB. (2) The model actually designed for this problem is **Molmo 3
+(4B/8B)**: occlusion-aware multi-view pointing, native segmentation, depth/normals, and a
+*per-query presence likelihood* — but its mmproj needs a patched llama.cpp (upstream proposal
+open), so KoboldCpp cannot load it yet. (3) The structural fix is an ensemble
+(Grounding DINO / SAM 3 / DINOv3 + VLM for naming), which is a second process, not a preset.
+Decision: keep the 8B as the T4 default, document the upgrade order, and make the *pipeline*
+honest about uncertainty instead of pretending a bigger model solves it.
+
+**Pipeline changes that came out of the review**
+
+| Defect | Why it mattered | Fix |
+|---|---|---|
+| Batched replies mapped by position | one reordered `items[]` mislabels a whole batch silently | match by the model's `index`, re-ask one-by-one on arity mismatch |
+| metadata-unsure ended the funnel | in `--mode auto` a low-confidence text answer never got the cover pass | hold it as provisional and escalate to the cover; fall back to it if the download dies |
+| resume re-billed the model | a warm cache still sent every picture (labels were cached, but never consulted before the call) | classify only files without cached labels |
+| cached verdicts outlived rules edits | rename a bucket and the old answer was reused forever | cache carries a rules fingerprint; answers whose bucket no longer exists are dropped |
+| decision keys collided | entries with empty/duplicate `url` shared one decision | unique keys (`source:#index~n`), used for decisions, report, ComicInfo |
+| text-only endpoint | failed per item, mid-run, after paying for setup | `/api/extra/version` check refuses to start when images are needed |
+| unbounded uploads | phone photos → huge prefill, slow or truncated requests | `--max-side` (default 1024) downscale via Pillow, warn otherwise |
+| odd extensions | `avif/jxl/tif` collected, server rejects them mid-run | decode-safe default set; `--ext` opts in with a warning |
+| label drift | `human`, `thing`, `trading screen`, `nudity` silently missed every rule | synonym canonicalisation onto the schema enums, unknowns kept as tags |
+| fuzzy bucket names | "Doujin" vs "Doujinshi" became a *new* bucket suggestion | `difflib` name resolution with a 0.78 cutoff |
+| suggestion forking | "Trading Screen" and "Trading Screens" became two buckets | near-duplicate merge before confirm |
+| invisible ambiguity | no runner-up, no evidence, no presence signal | `evidence` + `alternatives[]` + `most_likely_present`, `looks_ambiguous` → review flag, `--escalate` shortlist pass |
+| escalation spam | a dead endpoint produced one warning per picture | capped by `--max-errors` |
+| escalation lost its trail | `+2nd` decisions shipped an empty `meta` (found in a manual smoke run) | re-labelled meta/evidence carried into report + sidecar |
+| slug collisions | "A/B" and "A:B" merged into one folder | `SlugRegistry` disambiguates |
+| 64 KiB header window | EXIF-heavy JPEGs got no dimensions | 256 KiB |
+| unbounded cache file | one line per re-decision, forever | compact past 8 MiB |
+| accepted buckets evaporated | the "recommended" bucket had to be accepted again next run | `learned-rules.json` seeded from the items' labels/genres |
+
+**Tests.** 62 (was 44): label canonicalisation, index mapping, ambiguity, escalation (`+2nd` and
+`--no-escalate`), rules-edit re-bucketing with zero model calls, cache invalidation on rules
+change, url-less keys, vision guard, upload downscaling, slug registry, learned-rule write-back.
+Librarian's 63 still pass; Pillow installed locally so nothing skips.
+

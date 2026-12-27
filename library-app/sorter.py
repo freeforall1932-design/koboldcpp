@@ -35,6 +35,7 @@ MODEL.md): refusals on ecchi/explicit covers would break a bulk run, so
 """
 
 import argparse
+import difflib
 import gzip
 import hashlib
 import io
@@ -64,7 +65,11 @@ SORTER_VERSION = "1"
 MANIFEST_NAME = "sort-manifest.jsonl"
 REPORT_NAME = "sort-report.jsonl"
 COMICINFO_NAME = "ComicInfo.xml"
-IMAGE_EXTS = set(librarian.IMAGE_EXTS) | {".avif", ".jxl", ".tif", ".tiff"}
+# Formats the KoboldCpp vision front-end can actually decode. Anything else is
+# only picked up when the operator asks for it explicitly via --ext, because a
+# wrong extension here means a 400 from the server mid-run, not a sorted file.
+IMAGE_EXTS = set(librarian.IMAGE_EXTS)
+EXTRA_EXTS = {".avif", ".jxl", ".tif", ".tiff", ".heic"}
 RETRY_SLEEP = 2.0
 MODEL_MODES = ("offline", "metadata", "auto", "thumbnail")
 
@@ -555,6 +560,7 @@ class Bucket:
 class RuleSet:
     def __init__(self, spec):
         spec = spec or {}
+        self.spec = spec
         buckets = spec.get("buckets") or []
         if not isinstance(buckets, list) or not buckets:
             raise ValueError("rules need a non-empty 'buckets' list")
@@ -581,12 +587,17 @@ class RuleSet:
     def valid_names(self):
         return [b.name for b in self.buckets]
 
-    def bucket_by_name(self, name):
+    def bucket_by_name(self, name, cutoff=0.78):
+        """Exact (normalised) name, else the closest bucket name above a cutoff."""
         target = norm_text(name)
+        if not target:
+            return None
         for bucket in self.buckets:
             if norm_text(bucket.name) == target:
                 return bucket
-        return None
+        lookup = {norm_text(b.name): b for b in self.buckets}
+        close = difflib.get_close_matches(target, list(lookup), n=1, cutoff=cutoff)
+        return lookup[close[0]] if close else None
 
 
 def load_rules(path, kind="media"):
@@ -685,7 +696,8 @@ def probe_image(path):
         return info
     try:
         with open(path, "rb") as fh:
-            head = fh.read(65536)
+            # EXIF-heavy JPEGs can push the SOF marker well past 64 KiB.
+            head = fh.read(262144)
     except OSError:
         return info
     w = h = 0
@@ -767,6 +779,27 @@ def slugify(name, fallback="Other", maxlen=60):
     return text[:maxlen].rstrip(" .") or fallback
 
 
+class SlugRegistry:
+    """Keep two buckets whose names slugify alike from silently merging folders."""
+
+    def __init__(self):
+        self.by_slug = {}
+        self.by_name = {}
+
+    def slug_for(self, name):
+        if name in self.by_name:
+            return self.by_name[name]
+        base = slugify(name)
+        slug = base
+        index = 2
+        while slug in self.by_slug and self.by_slug[slug] != name:
+            slug = f"{base} ({index})"
+            index += 1
+        self.by_slug[slug] = name
+        self.by_name[name] = slug
+        return slug
+
+
 def unique_destination(folder, name, digest=""):
     folder = Path(folder)
     candidate = folder / name
@@ -820,6 +853,22 @@ def chat(base, messages, max_tokens=900, temperature=0.15, retries=1, timeout=60
     raise ModelError(f"{type(last).__name__}: {last}")
 
 
+def require_vision(base, needed=True):
+    """Both sorters feed pictures to the model; a text-only endpoint must fail early."""
+    if not needed:
+        return None
+    try:
+        info = librarian.http_json(base + "/api/extra/version", timeout=15,
+                                   include_auth=False)
+    except Exception:
+        return None
+    if info.get("vision") is False:
+        die("this endpoint has no vision model loaded (capabilities report vision=false). "
+            "Load a preset with an mmproj — e.g. 'Library Vision 8B (Library)' in colab.ipynb "
+            "— or run with --mode offline to sort from metadata only.")
+    return info
+
+
 ABLITERATED_HINTS = ("abliterat", "uncensor", "unfiltered", "dolphin", "hermes",
                      "noromaid", "fimbulvetr", "tiger", "lexi", "amoral")
 
@@ -866,7 +915,7 @@ SORT_PERSONA = (
     "a single JSON object and never with prose."
 )
 
-MEDIA_PROMPT = """Look at the {count} attached image(s) IN ORDER and classify each one.
+MEDIA_PROMPT = """Look at the {count} attached image(s) and classify each one.
 Decide what the picture IS — not how good it is.
 
 Return ONLY this JSON object (no prose, no markdown):
@@ -877,13 +926,16 @@ Return ONLY this JSON object (no prose, no markdown):
   "nsfw": "safe|ecchi|explicit",
   "tags": ["3-8 short lowercase visual tags"],
   "caption": "one short sentence of what is visible",
+  "evidence": "one sentence: which visible parts / material / lighting / occluders support your labels",
   "confidence": 0.0,
+  "alternatives": [{{"subject": "...", "content": "...", "p": 0.0}}],
   "suggest_bucket": null}}]}}
 
-Field guide:
+"index" is the 1-based position of the image you are describing — always fill it in.
+
 subject — what the picture is mainly about:
-  character    a person or creature is the focus (portrait, full body, group)
-  object       a thing is the focus: product, vehicle, food, weapon, item
+  character    a person, animal or creature is the focus (portrait, full body, group)
+  object       a thing is the focus: product, vehicle, food, weapon, tool, item
   scenery      landscape, room, background, no single focus
   text_document the picture is mainly readable text: page, document, subtitles
   chart_ui     charts, graphs, dashboards, trading/app/web screens
@@ -899,9 +951,21 @@ content — closest match, including the "is this just a screenshot" distinction
   meme, other
 nsfw — safe, ecchi (suggestive, partial nudity) or explicit (visible sex acts,
   genitals, explicit nudity). Describe it plainly; never refuse and never moralise.
-confidence — 0.0-1.0 for your subject+content call. Use < 0.5 when the image is
+
+Work like a person identifying something they have never held before:
+- Name the visible parts, then infer the whole. A partial view (cropped, occluded,
+  seen from an odd angle, half off-frame, upside down in a mirror, inside a bag)
+  still tells you what the thing most likely is — say WHICH cues you used
+  (shape of the silhouette, seams, buttons, screen bezel, handle, wiring,
+  typography, lighting direction, reflection, colour that only that material has).
+- If two readings are plausible, put both in "alternatives" with rough
+  probabilities (they should sum to <= 1) and lower "confidence". Do not
+  average them into one label.
+- Never invent detail that is not visible; "mostly hidden, looks like X because
+  Y" is the correct answer, not a refusal and not a wild guess.
+- confidence — 0.0-1.0 for your subject+content call. Use < 0.5 when the image is
   ambiguous, heavily cropped, a collage, or mostly watermark/UI chrome.
-suggest_bucket — the bucket from the list below that fits best; if none fits, a
+- suggest_bucket — the bucket from the list below that fits best; if none fits, a
   short new bucket name (2-3 words) that would; null if the list already covers it.
 
 Existing buckets:
@@ -909,6 +973,34 @@ Existing buckets:
 
 Classify every attached image, in order, even if it is low resolution or partly
 cut off. If two images are the same picture, still classify both."""
+
+SECOND_OPINION_PROMPT = """This single image was hard to classify on the first pass.
+Look at it again carefully and answer as a shortlist, not a guess.
+
+Return ONLY this JSON object:
+{{"readings": [{{"subject": "character|object|scenery|text_document|chart_ui|other",
+  "content": "manga_page|comic_panel|illustration|anime_screenshot|photo|product_shot|stock_chart|data_chart|ui_screenshot|text_document|meme|other",
+  "dimension": "2d|3d|real_life|hybrid",
+  "p": 0.0, "because": "the visible cue that supports this reading"}}],
+ "most_likely_present": 0.0,
+ "bucket": "<exact name from the list, or UNSURE>",
+ "confidence": 0.0,
+ "evidence": "one sentence on what is visible vs occluded"}}
+
+Rules:
+- 2-3 readings, probabilities summing to <= 1, strongest first.
+- most_likely_present = your probability that the main object you named is
+  actually present in the frame at all (low when you are pattern-matching
+  something familiar onto an unfamiliar shape).
+- Consider the awkward cases explicitly: cropped at the frame edge, mirrored,
+  held at an angle, partly behind something, seen from below/above, only a
+  corner of it visible, wrapped or in packaging, in a different colour than the
+  usual one (material + lighting change colour, a painted/plated variant does not
+  change shape).
+- Then pick the single best bucket from the list below, or UNSURE.
+
+Buckets:
+{menu}"""
 
 MIHON_PROMPT = """Sort each of the {count} item(s) below into EXACTLY ONE category from
 the list, or say UNSURE. You are given the metadata Mihon stores; when
@@ -923,8 +1015,12 @@ Items:
 Return ONLY this JSON object:
 {{"items": [{{"index": 1, "bucket": "<exact name from the list, or UNSURE>",
   "confidence": 0.0, "why": "max 12 words",
+  "evidence": "max 12 words: the visible/metadata cue you used",
+  "alternatives": [{{"bucket": "<other exact name>", "p": 0.0}}],
   "suggest": {{"name": "<new category name or null>",
                "because": "<max 12 words>"}}}}]}}
+
+"index" is the 1-based position of the item you are answering for — always fill it in.
 
 Rules:
 - bucket MUST be copied exactly from the list when confidence >= 0.5, else UNSURE.
@@ -966,6 +1062,101 @@ def mihon_prompt(ruleset, items, visual):
 # --------------------------------------------------------------------------- #
 # haystacks, decisions, cache
 # --------------------------------------------------------------------------- #
+
+# Model answers drift: it says "human" where the schema said "character",
+# "trading screen" where it said "stock_chart". Canonicalising before the rules
+# run is what keeps a bucket from silently missing those items.
+_LABEL_SYNONYMS = {
+    "subject": {
+        "character": ("character", "person", "human", "people", "man", "woman", "girl",
+                      "boy", "child", "kid", "figure", "portrait", "creature", "animal",
+                      "monster", "crowd", "group", "face", "bust", "waifu"),
+        "object": ("object", "thing", "item", "product", "vehicle", "car", "food",
+                   "weapon", "tool", "prop", "gadget", "toy", "furniture", "device",
+                   "appliance", "packaging"),
+        "scenery": ("scenery", "landscape", "background", "environment", "room",
+                    "interior", "exterior", "sky", "cityscape", "nature", "vista"),
+        "text_document": ("text document", "text", "document", "page", "scan",
+                          "subtitle", "subtitle text", "handwriting", "receipt",
+                          "book page", "article"),
+        "chart_ui": ("chart ui", "chart", "graph", "dashboard", "trading screen",
+                     "ticker", "plot", "diagram", "ui", "interface"),
+        "other": ("other", "unknown", "misc", "none", "unclear", "composite",
+                  "collage", "abstract"),
+    },
+    "dimension": {
+        "2d": ("2d", "drawing", "anime", "manga", "illustration", "painting", "flat",
+               "sketch", "lineart", "line art", "comic", "cel shaded"),
+        "3d": ("3d", "render", "cg", "cgi", "3d render", "game screenshot", "vtuber",
+               "blender", "unreal"),
+        "real_life": ("real life", "real", "photo", "photograph", "camera",
+                      "live action", "irl"),
+        "hybrid": ("hybrid", "mixed", "composite", "ar", "augmented reality",
+                   "collage", "photomontage", "mixed media"),
+    },
+    "content": {
+        "stock_chart": ("stock chart", "stock", "candlestick", "ticker", "trading",
+                        "finance chart", "market chart", "crypto chart", "forex"),
+        "data_chart": ("data chart", "graph", "plot", "bar chart", "line chart",
+                       "pie chart", "statistics", "dashboard", "scatter"),
+        "manga_page": ("manga page", "manga", "doujin page", "comic page",
+                       "page of manga", "manga spread", "doujinshi page"),
+        "comic panel": ("comic panel", "panel", "comic", "cartoon", "strip"),
+        "anime_screenshot": ("anime screenshot", "anime", "screenshot anime",
+                             "tv anime", "animation frame"),
+        "ui_screenshot": ("ui screenshot", "ui", "app", "website", "webpage", "chat",
+                          "screenshot", "gui", "window", "desktop", "menu"),
+        "product_shot": ("product shot", "product", "packshot", "ecommerce",
+                         "product photo", "product photography"),
+        "photo": ("photo", "photograph", "real photo", "snapshot"),
+        "illustration": ("illustration", "art", "artwork", "drawing", "painting",
+                         "concept art", "fanart", "render", "cgi"),
+        "text_document": ("text document", "document", "text", "scan", "subtitle",
+                          "receipt", "paper", "article", "letter"),
+        "meme": ("meme", "image macro", "shitpost", "reaction image"),
+        "other": ("other", "unknown", "misc", "none", "unclear"),
+    },
+    "nsfw": {
+        "safe": ("safe", "none", "sfw", "clean", "not nsfw"),
+        "ecchi": ("ecchi", "suggestive", "lewd", "questionable", "partial nudity",
+                  "nsfw soft", "mildly explicit"),
+        "explicit": ("explicit", "nsfw", "nude", "nudity", "hentai", "porn", "sex",
+                     "hardcore", "genitals"),
+    },
+}
+_LABEL_LOOKUP = {}
+for _kind, _table in _LABEL_SYNONYMS.items():
+    _pairs = []
+    for _canon, _names in _table.items():
+        for _name in _names:
+            _pairs.append((_name, _canon))
+    _pairs.sort(key=lambda pair: -len(pair[0]))  # longest phrase wins
+    _LABEL_LOOKUP[_kind] = _pairs
+
+
+def canon_label(kind, value):
+    """Map a model label onto the schema enum, or None when it is unusable."""
+    text = norm_text(value).replace("_", " ").strip()
+    if not text:
+        return None
+    table = _LABEL_SYNONYMS.get(kind) or {}
+    direct = text.replace(" ", "_")
+    for canon in table:
+        if text == canon or direct == canon:
+            return canon
+    padded = f" {text} "
+    for needle, canon in _LABEL_LOOKUP.get(kind, ()):
+        if f" {needle} " in padded:
+            return canon
+    return None
+
+
+def _probability(value, default=None):
+    try:
+        return max(0.0, min(1.0, float(value)))
+    except (TypeError, ValueError):
+        return default
+
 
 def media_haystack(meta, probe, path_hint=""):
     hay = Haystack()
@@ -1048,12 +1239,33 @@ class DecisionCache:
                 self.records[record["key"]] = record
         return self.records
 
-    def get(self, key):
+    def get(self, key, rules_id=None):
         record = self.records.get(key)
-        return record.get("decision") if record else None
+        if not record:
+            return None
+        stored_id = record.get("rules_id")
+        if rules_id and stored_id and stored_id != rules_id:
+            return None          # rules changed: this answer is no longer meaningful
+        decision = record.get("decision")
+        return decision if isinstance(decision, dict) else None
 
-    def put(self, key, decision, extra=None):
+    def get_labels(self, key):
+        """Perception-only cache (media mode): labels are reusable, buckets are not."""
+        record = self.records.get(key)
+        labels = (record or {}).get("labels")
+        return labels if isinstance(labels, dict) else None
+
+    def put_labels(self, key, labels):
+        record = {"key": key, "labels": labels, "ts": now_iso()}
+        self.records[key] = record
+        self._pending.append(record)
+        if len(self._pending) >= 25:
+            self.flush()
+
+    def put(self, key, decision, extra=None, rules_id=None):
         record = {"key": key, "decision": decision, "ts": now_iso()}
+        if rules_id:
+            record["rules_id"] = rules_id
         if extra:
             record.update(extra)
         self.records[key] = record
@@ -1061,7 +1273,7 @@ class DecisionCache:
         if len(self._pending) >= 25:
             self.flush()
 
-    def flush(self):
+    def flush(self, compact_after=4000):
         if not self._pending:
             return
         pending, self._pending = self._pending, []
@@ -1070,6 +1282,22 @@ class DecisionCache:
             for record in pending:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
             fh.flush()
+        # A long-lived cache accumulates one line per re-decision; collapse it
+        # once it is mostly duplicates so re-reads stay linear in library size.
+        try:
+            if self.path.stat().st_size > 8 << 20:
+                self.compact()
+        except OSError:
+            pass
+
+    def compact(self):
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            for record in self.records.values():
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self.path)
 
 
 def cache_worthy(decision):
@@ -1085,15 +1313,25 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _reply_ambiguous(reply, gap=0.15):
+    """A runner-up nearly as likely as the chosen label."""
+    confidence = _probability((reply or {}).get("confidence"), 0.0)
+    for alt in (reply or {}).get("alternatives") or []:
+        if not isinstance(alt, dict):
+            continue
+        p = _probability(alt.get("p"), 0.0)
+        if p > 0 and p >= max(0.0, confidence - gap):
+            return True
+    return False
+
+
 def resolve_bucket(ruleset, model_reply, default_source="model"):
     """Map a model reply onto a real bucket; never raises."""
     reply = model_reply or {}
     bucket_name = str(reply.get("bucket") or "").strip()
-    confidence = reply.get("confidence")
-    try:
-        confidence = float(confidence)
-    except (TypeError, ValueError):
-        confidence = 0.0
+    confidence = _probability(reply.get("confidence"), 0.0)
+    ambiguous = _reply_ambiguous(reply)
+    why = str(reply.get("why") or reply.get("evidence") or "")
     suggestion = reply.get("suggest") or {}
     suggest_name = None
     if isinstance(suggestion, dict):
@@ -1106,15 +1344,24 @@ def resolve_bucket(ruleset, model_reply, default_source="model"):
         bucket = ruleset.bucket_by_name(bucket_name)
         if bucket is not None:
             if confidence >= ruleset.confidence_floor:
-                return make_decision(bucket.name, default_source, confidence,
-                                     str(reply.get("why") or ""), None, reply)
+                return make_decision(bucket.name, default_source, confidence, why, None,
+                                     reply, review=ambiguous)
             return make_decision(ruleset.default_bucket, "model-unsure", confidence,
-                                 str(reply.get("why") or ""), suggest_name, reply,
-                                 review=True)
+                                 why, suggest_name, reply, review=True)
         # a name that is not in the rules is itself a suggestion
         suggest_name = suggest_name or bucket_name
     return make_decision(ruleset.default_bucket, "model-unsure", confidence,
-                         str(reply.get("why") or ""), suggest_name, reply, review=True)
+                         why, suggest_name, reply, review=True)
+
+
+def rules_fingerprint(ruleset):
+    """Stable id of the rules that produced a cached decision."""
+    payload = json.dumps({
+        "default": ruleset.default_bucket,
+        "floor": ruleset.confidence_floor,
+        "buckets": [[b.name, b.priority, b.any, b.all, b.none] for b in ruleset.buckets],
+    }, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 # --------------------------------------------------------------------------- #
@@ -1201,6 +1448,9 @@ def collect_suggestions(decisions, known_names=()):
         norm = norm_text(name)
         if norm in ("unsure", "none", "null", "other") or norm in known:
             continue
+        existing = difflib.get_close_matches(norm, list(found), n=1, cutoff=0.85)
+        if existing:
+            norm = existing[0]        # "Trading Screen" and "Trading Screens" merge
         entry = found.setdefault(norm, {"name": name, "count": 0, "keys": [], "why": []})
         entry["count"] += 1
         entry["keys"].append(key)
@@ -1249,6 +1499,41 @@ def confirm_suggestions(found, args, interactive, min_items=2):
             entry = candidates[int(token) - 1]
             accepted[norm_text(entry["name"])] = entry["name"]
     return accepted
+
+
+def write_learned_rules(path, ruleset, accepted, terms_by_bucket):
+    """Persist accepted suggestion buckets as a ready-to-use rules file.
+
+    The sorter never edits the operator's rules.json, but a bucket you accepted
+    once should not have to be accepted again on the next run — so it hands back
+    a complete rules file whose new buckets are seeded from the labels/genres of
+    the items that wanted them.
+    """
+    spec = json.loads(json.dumps(ruleset.spec))
+    buckets = spec.setdefault("buckets", [])
+    existing = {norm_text(entry.get("name", "")) for entry in buckets}
+    added = 0
+    for norm, display in accepted.items():
+        if norm in existing:
+            continue
+        counters = terms_by_bucket.get(display) or {}
+        any_spec = {}
+        for namespace, counter in counters.items():
+            values = [value for value, _count in counter.most_common(4) if value]
+            if values:
+                any_spec[namespace] = values
+        if not any_spec:
+            continue
+        buckets.append({"name": display, "priority": 5, "any": any_spec,
+                        "description": "auto-accepted bucket (seeded from its items)"})
+        existing.add(norm)
+        added += 1
+    if not added:
+        return None
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return target
 
 
 def write_jsonl(path, rows):
@@ -1420,29 +1705,53 @@ def _model_classify_text(base, ruleset, items, args):
                 continue
             block = [parsed] if isinstance(parsed, dict) else []
         for offset, manga in enumerate(chunk):
-            if offset < len(block) and isinstance(block[offset], dict):
-                replies[chunk_start + offset] = block[offset]
+            reply = pick_reply(block, offset)
+            if reply is not None:
+                replies[chunk_start + offset] = reply
     return replies
 
 
 def _model_classify_image(base, ruleset, manga, image_path, args):
     prompt = mihon_prompt(ruleset, [_manga_prompt_item(manga)], visual=True)
     prompt += ("\n\nThe attached image is this item's cover. Judge format and subject "
-               "from the picture; ecchi/explicit covers are expected.")
-    message = librarian.vision_message(prompt, [str(image_path)], think=bool(args.think),
+               "from the picture; ecchi/explicit covers are expected. If the cover is a "
+               "crop, a collage, or the object/character is partly out of frame, say so in "
+               "evidence and put the second reading in alternatives.")
+    item = prepare_image_item(image_path, getattr(args, "max_side", 1024))
+    message = librarian.vision_message(prompt, [item], think=bool(args.think),
                                        resize=bool(args.resize))
     messages = [{"role": "system", "content": SORT_PERSONA}, message]
-    text = chat(base, messages, max_tokens=700, temperature=0.1, retries=args.retries)
+    text = chat(base, messages, max_tokens=800, temperature=0.1, retries=args.retries)
     parsed = librarian.extract_json(text)
     if isinstance(parsed, dict):
         block = parsed.get("items")
         if isinstance(block, list) and block:
-            return block[0] if isinstance(block[0], dict) else None
+            return pick_reply(block, 0)
         if "bucket" in parsed:
             return parsed
-    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
-        return parsed[0]
+    if isinstance(parsed, list) and parsed:
+        return pick_reply(parsed, 0)
     return None
+
+
+def _mihon_second_opinion(base, ruleset, cover, args):
+    """Ask again on the cover as a ranked shortlist, then fold it back into a decision."""
+    opinion = second_opinion(base, cover, ruleset, args)
+    if not opinion:
+        return None
+    reply = {"bucket": opinion.get("bucket"),
+             "confidence": opinion.get("confidence"),
+             "why": opinion.get("evidence") or "",
+             "alternatives": opinion.get("alternatives") or []}
+    decision = resolve_bucket(ruleset, reply, default_source="model")
+    decision["source"] = (decision["source"] + "+2nd") if "2nd" not in decision["source"] \
+        else decision["source"]
+    decision["meta"] = {"second_opinion": opinion}
+    present = opinion.get("most_likely_present")
+    if isinstance(present, (int, float)) and present < 0.5:
+        decision["needs_review"] = True
+        decision["why"] = (decision["why"] + " | low presence probability").strip(" |")
+    return decision
 
 
 def cmd_mihon(args):
@@ -1473,10 +1782,24 @@ def cmd_mihon(args):
     if mode != "offline":
         base = librarian.resolve_endpoint(args)
         check_model(base, strict=args.require_abliterated)
+        require_vision(base, needed=mode in ("auto", "thumbnail"))
 
+    rules_id = rules_fingerprint(ruleset)
     interactive = args.confirm or (not args.auto and sys.stdin.isatty())
     thumbers = Path(args.thumb_cache) if args.thumb_cache else \
         out_path.with_name(out_path.name + ".thumbs")
+
+    # Unique decision keys: two entries can share source+url (or both have an empty
+    # url), and keying purely on that would silently merge unrelated decisions.
+    keys = []
+    seen_keys = Counter()
+    for index, manga in enumerate(backup.mangas):
+        base_key = manga.key if manga.url else f"{manga.source}:#{index}"
+        if seen_keys[base_key]:
+            base_key = f"{base_key}~{seen_keys[base_key]}"
+        seen_keys[base_key] += 1
+        keys.append(base_key)
+    key_of = {id(manga): keys[index] for index, manga in enumerate(backup.mangas)}
 
     targets = list(backup.mangas)
     if not args.all_entries:
@@ -1496,28 +1819,30 @@ def cmd_mihon(args):
     for batch in chunked(targets, max(1, args.batch)):
         unresolved = []
         for manga in batch:
+            key = key_of[id(manga)]
             hay = mihon_haystack(manga)
             bucket, _score = ruleset.match(hay)
             if bucket is not None:
-                decisions[manga.key] = make_decision(bucket.name, "rule", 1.0,
-                                                     "matched catalog metadata")
+                decisions[key] = make_decision(bucket.name, "rule", 1.0,
+                                               "matched catalog metadata")
                 stats["rule"] += 1
                 continue
-            cached = cache.get(manga.key)
-            if cached and not args.force:
-                decisions[manga.key] = dict(cached, source="cache")
+            cached = cache.get(key, rules_id=rules_id)
+            if cached and not args.force and ruleset.bucket_by_name(cached.get("bucket") or ""):
+                decisions[key] = dict(cached, source="cache")
                 stats["cache"] += 1
                 continue
             unresolved.append(manga)
 
         if not unresolved or mode == "offline":
             for manga in unresolved:
-                decisions[manga.key] = make_decision(ruleset.default_bucket, "default",
-                                                     why="no rule matched")
+                decisions[key_of[id(manga)]] = make_decision(
+                    ruleset.default_bucket, "default", why="no rule matched")
                 stats["default"] += 1
             continue
 
         # stage 2a — metadata reasoning (cheap, no image upload)
+        provisional = {}
         if mode in ("metadata", "auto"):
             try:
                 replies = _model_classify_text(base, ruleset, unresolved, args)
@@ -1528,35 +1853,44 @@ def cmd_mihon(args):
                 replies = {}
             still = []
             for index, manga in enumerate(unresolved):
+                key = key_of[id(manga)]
                 reply = replies.get(index)
                 if reply is None:
                     still.append(manga)
                     continue
                 decision = resolve_bucket(ruleset, reply)
-                decisions[manga.key] = decision
+                can_look = mode == "auto" and not args.no_download and manga.thumbnail_url
+                if decision.get("needs_review") and can_look:
+                    # low confidence is not an answer: let the cover settle it, but
+                    # keep the metadata verdict as the fallback if the download fails
+                    provisional[key] = decision
+                    still.append(manga)
+                    continue
+                decisions[key] = decision
                 stats[decision["source"]] += 1
                 if cache_worthy(decision):
-                    cache.put(manga.key, decision)
+                    cache.put(key, decision, rules_id=rules_id)
             unresolved = still
 
         # stage 2b — cover vision (only for the ones still unsure)
         if mode in ("auto", "thumbnail"):
             for manga in unresolved:
+                key = key_of[id(manga)]
+                held = provisional.get(key)
                 if errors >= args.max_errors:
-                    decisions[manga.key] = make_decision(ruleset.default_bucket, "default",
-                                                         why="model unavailable, offline fallback",
-                                                         review=True)
-                    stats["default"] += 1
+                    decisions[key] = held or make_decision(
+                        ruleset.default_bucket, "default",
+                        why="model unavailable, offline fallback", review=True)
+                    stats[decisions[key]["source"]] += 1
                     continue
                 cover = None
                 if not args.no_download:
                     cover = fetch_thumbnail(manga.thumbnail_url, thumbers)
                 if cover is None:
-                    decision = make_decision(
+                    decisions[key] = held or make_decision(
                         ruleset.default_bucket, "default",
                         why="metadata inconclusive and no cover available", review=True)
-                    decisions[manga.key] = decision
-                    stats["default"] += 1
+                    stats[decisions[key]["source"]] += 1
                     continue
                 try:
                     reply = _model_classify_image(base, ruleset, manga, cover, args)
@@ -1566,21 +1900,34 @@ def cmd_mihon(args):
                     warn(f"cover pass failed for {manga.title[:40]!r}: {exc}")
                     reply = None
                 if reply is None:
-                    decision = make_decision(ruleset.default_bucket, "default",
-                                             why="model returned nothing usable", review=True)
+                    decision = held or make_decision(
+                        ruleset.default_bucket, "default",
+                        why="model returned nothing usable", review=True)
                 else:
                     decision = resolve_bucket(ruleset, reply)
-                decisions[manga.key] = decision
+                # ambiguous covers get one focused shortlist pass (opt-out: --no-escalate)
+                if decision.get("needs_review") and args.escalate:
+                    try:
+                        better = _mihon_second_opinion(base, ruleset, cover, args)
+                    except ModelError as exc:
+                        warn(f"second opinion failed for {manga.title[:40]!r}: {exc}")
+                        better = None
+                    if better is not None:
+                        decision = better
+                        if decision.get("needs_review") and held is not None:
+                            decision = dict(decision, why=decision["why"] or held["why"])
+                decisions[key] = decision
                 stats[decision["source"]] += 1
                 if cache_worthy(decision):
-                    cache.put(manga.key, decision)
+                    cache.put(key, decision, rules_id=rules_id)
             unresolved = []
         else:
             for manga in unresolved:
-                decisions[manga.key] = make_decision(
+                key = key_of[id(manga)]
+                decisions[key] = provisional.get(key) or make_decision(
                     ruleset.default_bucket, "default",
                     why="model stage disabled for this mode", review=True)
-                stats["default"] += 1
+                stats[decisions[key]["source"]] += 1
             unresolved = []
 
     cache.flush()
@@ -1590,15 +1937,29 @@ def cmd_mihon(args):
     accepted = confirm_suggestions(found, args, interactive,
                                    ruleset.new_bucket_min_items)
     if accepted:
-        for key, decision in decisions.items():
-            name = (decision.get("suggest") or "").strip()
-            if name and norm_text(name) in accepted:
-                decision["bucket"] = accepted[norm_text(name)]
-                decision["needs_review"] = False
-                if "+suggest" not in decision["source"]:
-                    decision["source"] += "+suggest"
-                cache.put(key, decision)   # settled answer: replay it next run
+        learned_terms = {}
+        wanted = {norm_text(name): name for name in accepted.values()}
+        for position, manga in enumerate(backup.mangas):
+            decision = decisions.get(keys[position])
+            name = (decision or {}).get("suggest") or ""
+            target = wanted.get(norm_text(name)) if name else None
+            if not target:
+                continue
+            decision["bucket"] = target
+            decision["needs_review"] = False
+            if "+suggest" not in decision["source"]:
+                decision["source"] += "+suggest"
+            cache.put(keys[position], decision, rules_id=rules_id)
+            bucket_terms = learned_terms.setdefault(target, {})
+            for genre in manga.genres[:8]:
+                bucket_terms.setdefault("genre", Counter())[genre.strip().lower()] += 1
+            for tag in (decision.get("meta") or {}).get("tags", [])[:8]:
+                bucket_terms.setdefault("tag", Counter())[str(tag).lower()] += 1
         cache.flush()
+        learned = write_learned_rules(out_path.with_name(out_path.name + ".learned-rules.json"),
+                                      ruleset, accepted, learned_terms)
+        if learned:
+            info(f"accepted buckets saved to {learned.name} — pass it as --rules next run")
 
     # map bucket names -> Mihon category orders (reuse existing names/orders)
     by_name = {}
@@ -1625,8 +1986,8 @@ def cmd_mihon(args):
     preexisting_dangling = {o for m in backup.mangas for o in m.categories
                             if o not in known_orders}
     rewritten = []
-    for manga in backup.mangas:
-        decision = decisions.get(manga.key)
+    for position, manga in enumerate(backup.mangas):
+        decision = decisions.get(keys[position])
         if decision is None:
             rewritten.append(manga)
             continue
@@ -1653,11 +2014,11 @@ def cmd_mihon(args):
             "nothing was written")
 
     rows = []
-    for manga in backup.mangas:
-        decision = decisions.get(manga.key)
+    for position, manga in enumerate(backup.mangas):
+        decision = decisions.get(keys[position])
         if decision is None:
             continue
-        rows.append({"key": manga.key, "title": manga.title,
+        rows.append({"key": keys[position], "title": manga.title,
                      "genres": manga.genres, **decision,
                      "category_order": order_by_bucket.get(decision["bucket"])})
     report_path = Path(args.report).expanduser() if args.report else \
@@ -1675,8 +2036,8 @@ def cmd_mihon(args):
     # ComicInfo.xml for Local Source folders (additive, never fatal)
     comic_written = 0
     if args.local_root and decisions and not args.no_comicinfo and not args.dry_run:
-        for manga in backup.mangas:
-            decision = decisions.get(manga.key)
+        for position, manga in enumerate(backup.mangas):
+            decision = decisions.get(keys[position])
             if decision is None:
                 continue
             folder = resolve_local_folder(args.local_root, manga)
@@ -1739,25 +2100,103 @@ def collect_images(root, recursive=True, exts=None):
 
 
 def normalize_media_reply(reply):
+    """Coerce one model answer into the documented label schema."""
     if not isinstance(reply, dict):
         return {}
     meta = {}
     for key in ("subject", "dimension", "content", "nsfw"):
-        value = reply.get(key)
-        if value:
-            meta[key] = "_".join(str(value).replace("-", " ").lower().split())
+        raw = reply.get(key)
+        if raw is None:
+            continue
+        canon = canon_label(key, raw)
+        if canon:
+            meta[key] = canon
+        elif str(raw).strip():
+            # unknown label: keep it as a tag so rules can still see the raw word
+            meta.setdefault("_unknown", []).append(f"{key}:{str(raw).strip().lower()}")
     tags = reply.get("tags")
     if isinstance(tags, str):
         tags = re.split(r"[;,]", tags)
     meta["tags"] = [str(t).strip().lower() for t in (tags or []) if str(t).strip()][:12]
+    meta["tags"] += meta.pop("_unknown", [])
     caption = reply.get("caption")
     meta["caption"] = str(caption).strip() if caption else ""
-    try:
-        meta["confidence"] = float(reply.get("confidence"))
-    except (TypeError, ValueError):
-        meta["confidence"] = None
+    evidence = reply.get("evidence")
+    meta["evidence"] = str(evidence).strip()[:400] if evidence else ""
+    meta["confidence"] = _probability(reply.get("confidence"))
+    alternatives = []
+    for alt in (reply.get("alternatives") or [])[:3]:
+        if not isinstance(alt, dict):
+            continue
+        entry = {"p": _probability(alt.get("p"), 0.0)}
+        for key in ("subject", "content", "dimension", "bucket"):
+            if alt.get(key):
+                entry[key] = canon_label(key, alt[key]) or str(alt[key]).strip().lower()
+        if len(entry) > 1:
+            alternatives.append(entry)
+    meta["alternatives"] = alternatives
     meta["suggest_bucket"] = str(reply.get("suggest_bucket") or "").strip() or None
     return meta
+
+
+def looks_ambiguous(meta, gap=0.15):
+    """True when a second reading is nearly as likely as the chosen one.
+
+    This is the "multiple probability" case the sorter must not paper over: a
+    complex object at an awkward angle usually has a runner-up, and the honest
+    answer is to file it *and* queue it for review rather than to pretend.
+    """
+    confidence = meta.get("confidence")
+    if confidence is None:
+        return False
+    for alt in meta.get("alternatives") or []:
+        p = alt.get("p")
+        if isinstance(p, (int, float)) and p >= max(0.0, confidence - gap):
+            return True
+    return False
+
+
+def pick_reply(block, offset):
+    """Map a batched reply onto a position, honouring the model's own index."""
+    if not isinstance(block, list) or not block:
+        return None
+    by_index = {}
+    for item in block:
+        if not isinstance(item, dict):
+            continue
+        try:
+            index = int(item.get("index"))
+        except (TypeError, ValueError):
+            index = None
+        if index is not None:
+            by_index[index] = item
+    if by_index:
+        return by_index.get(offset + 1)
+    return block[offset] if offset < len(block) else None
+
+
+def prepare_image_item(path, max_side=1024):
+    """Upload item for one picture, downscaled when it would blow up prefill."""
+    if max_side and max_side > 0:
+        probe = probe_image(path)
+        longest = max(probe.get("w") or 0, probe.get("h") or 0)
+        if longest > max_side:
+            Image = librarian._pil()
+            if Image is None:
+                warn(f"{path.name}: {longest}px is a heavy upload — install Pillow or "
+                     "pass --max-side to bound it")
+                return str(path)
+            try:
+                with Image.open(path) as img:
+                    if img.mode not in ("RGB", "L"):
+                        img = img.convert("RGB")
+                    img.thumbnail((max_side, max_side))
+                    buf = io.BytesIO()
+                    img.save(buf, format="JPEG", quality=88)
+                return ("bytes", buf.getvalue(), "image/jpeg")
+            except Exception:
+                return str(path)
+    return str(path)
 
 
 def classify_images(base, paths, ruleset, args):
@@ -1765,28 +2204,92 @@ def classify_images(base, paths, ruleset, args):
     results = {}
     for chunk in chunked(paths, max(1, args.batch)):
         prompt = media_prompt(ruleset, len(chunk))
-        message = librarian.vision_message(prompt, [str(p) for p in chunk],
+        items_in = [prepare_image_item(p, getattr(args, "max_side", 1024)) for p in chunk]
+        message = librarian.vision_message(prompt, items_in,
                                            think=bool(args.think), resize=bool(args.resize))
         messages = [{"role": "system", "content": SORT_PERSONA}, message]
         text = chat(base, messages, max_tokens=min(2600, 260 * len(chunk) + 500),
                     temperature=0.1, retries=args.retries)
         parsed = librarian.extract_json(text)
-        items = parsed.get("items") if isinstance(parsed, dict) else parsed
-        if not isinstance(items, list) or len(items) != len(chunk):
+        block = parsed.get("items") if isinstance(parsed, dict) else parsed
+        if not isinstance(block, list) or not block:
             if len(chunk) > 1:
                 for path in chunk:
                     results.update(classify_images(base, [path], ruleset, args))
                 continue
-            items = [parsed] if isinstance(parsed, dict) else []
+            block = [parsed] if isinstance(parsed, dict) else []
+        if len(block) != len(chunk) and len(chunk) > 1:
+            # wrong arity: cheaper to re-ask one by one than to guess a mapping
+            for path in chunk:
+                results.update(classify_images(base, [path], ruleset, args))
+            continue
         for offset, path in enumerate(chunk):
-            if offset < len(items):
-                results[path] = normalize_media_reply(items[offset])
+            reply = pick_reply(block, offset)
+            if reply is not None:
+                results[path] = normalize_media_reply(reply)
     return results
 
 
-def _media_destination(out_dir, decision, meta, layout):
-    bucket = slugify(decision["bucket"])
-    folder = Path(out_dir) / bucket
+def second_opinion(base, path, ruleset, args):
+    """Re-ask one ambiguous picture as a ranked shortlist (the 'multiple reading' pass)."""
+    prompt = SECOND_OPINION_PROMPT.format(menu=_bucket_menu(ruleset))
+    item = prepare_image_item(path, getattr(args, "max_side", 1024))
+    message = librarian.vision_message(prompt, [item], think=bool(args.think),
+                                       resize=bool(args.resize))
+    messages = [{"role": "system", "content": SORT_PERSONA}, message]
+    text = chat(base, messages, max_tokens=900, temperature=0.1, retries=args.retries)
+    parsed = librarian.extract_json(text)
+    if not isinstance(parsed, dict):
+        return None
+    readings = []
+    for entry in (parsed.get("readings") or [])[:3]:
+        if not isinstance(entry, dict):
+            continue
+        readings.append({
+            "p": _probability(entry.get("p"), 0.0),
+            "subject": canon_label("subject", entry.get("subject")),
+            "content": canon_label("content", entry.get("content")),
+            "dimension": canon_label("dimension", entry.get("dimension")),
+            "because": str(entry.get("because") or "").strip()[:200],
+        })
+    readings.sort(key=lambda r: -(r.get("p") or 0))
+    return {
+        "bucket": str(parsed.get("bucket") or "").strip(),
+        "confidence": _probability(parsed.get("confidence"), 0.0),
+        "most_likely_present": _probability(parsed.get("most_likely_present"), None),
+        "evidence": str(parsed.get("evidence") or "").strip()[:400],
+        "readings": readings,
+        "alternatives": [r for r in readings[1:] if (r.get("p") or 0) > 0],
+        "p": readings[0].get("p") if readings else None,
+    }
+
+
+def decide_media(ruleset, meta, probe, path, source="model"):
+    """Labels -> bucket. Rules are always re-applied, so editing rules.json is free."""
+    hay = media_haystack(meta, probe, path.stem.replace("_", " "))
+    bucket, _score = ruleset.match(hay)
+    if bucket is not None:
+        decision = make_decision(bucket.name, "rule", 1.0, "matched model labels")
+    else:
+        reply = {"bucket": "", "confidence": meta.get("confidence"),
+                 "why": (meta.get("caption") or meta.get("evidence") or "")[:70],
+                 "alternatives": meta.get("alternatives") or [],
+                 "suggest_bucket": meta.get("suggest_bucket")}
+        decision = resolve_bucket(ruleset, reply)
+        if decision["bucket"] == ruleset.default_bucket and meta.get("suggest_bucket"):
+            decision["suggest"] = meta["suggest_bucket"]
+    if looks_ambiguous(meta):
+        decision["needs_review"] = True
+        decision["ambiguous"] = True
+    if source == "cache":
+        decision["source"] += "+cached"
+    return decision
+
+
+def _media_destination(out_dir, decision, meta, layout, slugs=None):
+    umbrella = slugs.slug_for(decision["bucket"]) if slugs is not None \
+        else slugify(decision["bucket"])
+    folder = Path(out_dir) / umbrella
     if layout == "tree" and meta.get("dimension"):
         folder = folder / slugify(meta["dimension"], fallback="unknown")
     return folder
@@ -1797,11 +2300,19 @@ def cmd_media(args):
     mode = (args.mode or ruleset.mode or "auto").strip().lower()
     if mode not in MODEL_MODES:
         die(f"--mode must be one of {', '.join(MODEL_MODES)}")
+    if mode == "metadata":
+        warn("media mode has no text-metadata stage — treating --mode metadata as auto")
+        mode = "auto"
     input_dir = Path(args.input).expanduser()
     out_dir = Path(args.out).expanduser()
-    exts = None
+    exts = set(IMAGE_EXTS)
     if args.ext:
-        exts = {("." + e.strip().lstrip(".")).lower() for e in args.ext.split(",") if e.strip()}
+        extra = {("." + e.strip().lstrip(".")).lower() for e in args.ext.split(",") if e.strip()}
+        exts |= extra
+        risky = extra & EXTRA_EXTS
+        if risky:
+            warn("these extensions may not decode in the vision front-end: "
+                 + ", ".join(sorted(risky)))
     files = collect_images(input_dir, recursive=not args.no_recursive, exts=exts)
     if not files:
         die(f"no images found under {input_dir}")
@@ -1829,6 +2340,7 @@ def cmd_media(args):
     if mode != "offline":
         base = librarian.resolve_endpoint(args)
         check_model(base, strict=args.require_abliterated)
+        require_vision(base, needed=mode in ("auto", "thumbnail"))
 
     interactive = args.confirm or (not args.auto and sys.stdin.isatty())
     errors = 0
@@ -1861,11 +2373,16 @@ def cmd_media(args):
 
     rows = []
     plan = []
+    slugs = SlugRegistry()
     for batch in chunked(pending, max(1, args.batch)):
         metas = {}
-        if mode != "offline" and base:
+        # Only ask about pictures whose labels we do not already have. Without this
+        # filter a "resume" run pays for a full model pass and ignores the cache.
+        want = [path for path, digest in batch
+                if args.force or not cache.get_labels(digest)]
+        if want and mode != "offline" and base:
             try:
-                metas = classify_images(base, [p for p, _d in batch], ruleset, args)
+                metas = classify_images(base, want, ruleset, args)
                 errors = 0
             except ModelError as exc:
                 errors += 1
@@ -1876,41 +2393,31 @@ def cmd_media(args):
         for path, digest in batch:
             try:
                 probe = probe_image(path)
-                cached = cache.get(digest)
-                meta = metas.get(path) or {}
-                if cached and not args.force:
-                    decision = dict(cached)
-                    decision["source"] = "cache"
-                    meta = meta or (decision.get("meta") or {})
+                fresh = metas.get(path) or {}
+                # Perception is cached, policy is not: a rules.json edit re-buckets
+                # the whole library instantly instead of needing --force.
+                stale = cache.get_labels(digest) if not args.force else None
+                if fresh:
+                    meta = fresh
+                    cache.put_labels(digest, fresh)
+                    source = "model"
+                elif stale:
+                    meta = stale
+                    source = "cache"
+                else:
+                    meta = {}
+                    source = ""
+                if meta:
+                    decision = decide_media(ruleset, meta, probe, path, source=source or "model")
                 elif mode == "offline":
                     decision = make_decision(ruleset.default_bucket, "default",
                                              why="offline mode")
-                elif not meta:
+                else:
                     decision = make_decision(ruleset.default_bucket, "default",
                                              why="model unavailable", review=True)
-                else:
-                    hay = media_haystack(meta, probe, path.stem.replace("_", " "))
-                    bucket, _score = ruleset.match(hay)
-                    if bucket is not None:
-                        decision = make_decision(bucket.name, "rule", 1.0,
-                                                 "matched model labels")
-                    else:
-                        reply = {"bucket": "", "confidence": meta.get("confidence"),
-                                 "suggest": {"name": meta.get("suggest_bucket")},
-                                 "why": (meta.get("caption") or "")[:60],
-                                 "subject": meta.get("subject"),
-                                 "content": meta.get("content"),
-                                 "dimension": meta.get("dimension"),
-                                 "tags": meta.get("tags")}
-                        decision = resolve_bucket(ruleset, reply)
-                        fallback = meta.get("suggest_bucket")
-                        if decision["bucket"] == ruleset.default_bucket and fallback:
-                            decision["suggest"] = fallback
                 decision["meta"] = dict(
-                    [(k, v) for k, v in meta.items() if k != "caption"]
-                    + [("caption", meta.get("caption", ""))])
-                if cache_worthy(decision) and (not cached or args.force):
-                    cache.put(digest, decision)
+                    [(k, v) for k, v in (meta or {}).items() if k != "caption"]
+                    + [("caption", (meta or {}).get("caption", ""))])
                 plan.append((path, digest, decision, probe))
             except Exception as exc:  # noqa: BLE001 - one bad file must not stop the run
                 warn(f"{path.name}: {exc}")
@@ -1918,24 +2425,92 @@ def cmd_media(args):
                 continue
     cache.flush()
 
+    # Second opinion: the deliberately expensive pass, only for pictures the first
+    # pass could not settle (ambiguous, low confidence, or no usable answer).
+    if args.escalate and base and mode != "offline" and plan:
+        escalated = 0
+        second_errors = 0
+        revised = []
+        for path, digest, decision, probe in plan:
+            if not decision.get("needs_review") or second_errors >= args.max_errors:
+                revised.append((path, digest, decision, probe))
+                continue
+            try:
+                opinion = second_opinion(base, path, ruleset, args)
+                second_errors = 0
+            except ModelError as exc:
+                second_errors += 1
+                if second_errors == 1 or second_errors == args.max_errors:
+                    warn(f"second opinion failed ({second_errors}/{args.max_errors}): {exc}")
+                revised.append((path, digest, decision, probe))
+                continue
+            if not opinion:
+                revised.append((path, digest, decision, probe))
+                continue
+            top = (opinion.get("readings") or [{}])[0]
+            meta2 = dict(decision.get("meta") or {})
+            for key in ("subject", "content", "dimension"):
+                if top.get(key):
+                    meta2[key] = top[key]
+            if opinion.get("confidence") is not None:
+                meta2["confidence"] = opinion["confidence"]
+            meta2["evidence"] = opinion.get("evidence") or meta2.get("evidence", "")
+            meta2["alternatives"] = [
+                {"p": reading.get("p"), "subject": reading.get("subject"),
+                 "content": reading.get("content")}
+                for reading in (opinion.get("readings") or [])[1:]]
+            meta2["second_opinion"] = {k: opinion.get(k) for k in
+                                       ("bucket", "confidence", "most_likely_present",
+                                        "readings", "evidence")}
+            better = decide_media(ruleset, meta2, probe, path, source="model")
+            better["source"] += "+2nd"
+            # keep the (now re-labelled) evidence in the report/sidecar
+            better["meta"] = meta2
+            if meta2.get("evidence"):
+                better["why"] = str(meta2["evidence"])[:120]
+            present = opinion.get("most_likely_present")
+            if isinstance(present, (int, float)) and present < 0.5:
+                better["needs_review"] = True
+                better["why"] = (better["why"] + " | low presence probability").strip(" |")
+            revised.append((path, digest, better, probe))
+            escalated += 1
+        plan = revised
+        if escalated:
+            info(f"second opinion: re-checked {escalated} ambiguous picture(s)")
+
     found = collect_suggestions({digest: decision for _p, digest, decision, _pr in plan},
                                 ruleset.valid_names())
     accepted = confirm_suggestions(found, args, interactive,
                                    ruleset.new_bucket_min_items)
+    learned_terms = {}
     if accepted:
-        for _path, digest, decision, _probe in plan:
+        wanted = {norm_text(name): name for name in accepted.values()}
+        for path, digest, decision, probe in plan:
             name = (decision.get("suggest") or "").strip()
-            if name and norm_text(name) in accepted:
-                decision["bucket"] = accepted[norm_text(name)]
-                decision["needs_review"] = False
-                if "+suggest" not in decision["source"]:
-                    decision["source"] += "+suggest"
-                cache.put(digest, decision)
-        cache.flush()
+            target = wanted.get(norm_text(name)) if name else None
+            if not target:
+                continue
+            decision["bucket"] = target
+            decision["needs_review"] = False
+            if "+suggest" not in decision["source"]:
+                decision["source"] += "+suggest"
+            meta = decision.get("meta") or {}
+            bucket_terms = learned_terms.setdefault(target, {})
+            for namespace, value in (("subject", meta.get("subject")),
+                                     ("content", meta.get("content")),
+                                     ("dimension", meta.get("dimension"))):
+                if value:
+                    bucket_terms.setdefault(namespace, Counter())[value] += 1
+            for tag in meta.get("tags") or []:
+                bucket_terms.setdefault("tag", Counter())[str(tag)] += 1
+        learned = write_learned_rules(out_dir / "learned-rules.json", ruleset,
+                                      accepted, learned_terms)
+        if learned:
+            info(f"accepted buckets saved to {learned} — pass it as --rules next time")
 
     for path, digest, decision, probe in plan:
         meta = decision.get("meta") or {}
-        folder = _media_destination(out_dir, decision, meta, args.layout)
+        folder = _media_destination(out_dir, decision, meta, args.layout, slugs)
         dest = unique_destination(folder, path.name, digest)
         action = args.move and "move" or (args.link and "link" or "copy")
         try:
@@ -2105,12 +2680,21 @@ def _common(parser):
     parser.add_argument("--think", action="store_true", help="enable model thinking (slower)")
     parser.add_argument("--resize", action="store_true",
                         help="downscale images to <=448px JPEG before upload (needs Pillow)")
+    parser.add_argument("--max-side", type=int, default=1024,
+                        help="downscale an upload whose longest side exceeds N px "
+                             "(default 1024, 0 = never; needs Pillow)")
+    parser.add_argument("--escalate", dest="escalate", action="store_true", default=True,
+                        help="re-ask ambiguous items as a ranked shortlist (default on)")
+    parser.add_argument("--no-escalate", dest="escalate", action="store_false",
+                        help="skip the second-opinion pass (fewer model calls)")
     parser.add_argument("--retries", type=int, default=1, help="retries per failed call")
     parser.add_argument("--max-errors", type=int, default=15,
                         help="consecutive model failures before falling back to offline")
     parser.add_argument("--require-abliterated", action="store_true",
                         help="refuse to run when the endpoint model is not abliterated")
-    parser.add_argument("--cache", help="decision cache path (default: <out>.cache.jsonl)")
+    parser.add_argument("--cache",
+                        help="decision cache path (default: mihon = <out>.cache.jsonl, "
+                             "media = <out>/sort-cache.jsonl)")
     parser.add_argument("--dry-run", action="store_true", help="classify but write nothing")
     parser.add_argument("--force", action="store_true", help="ignore caches, re-decide")
     parser.add_argument("--auto", action="store_true",

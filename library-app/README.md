@@ -147,6 +147,10 @@ python3 sorter.py init-rules --kind mihon --out rules.json     # starter taxonom
 python3 sorter.py mihon --backup mihon.tachibk --out sorted.tachibk --rules rules.json --confirm
 python3 sorter.py media --input ~/Pictures/unsorted --out ~/Pictures/sorted --auto
 python3 sorter.py suggest --backup mihon.tachibk --out rules.json   # buckets from your genres
+
+# token-tight or VRAM-tight? one call per picture, smaller uploads, no second pass
+python3 sorter.py media --input ~/Pictures/unsorted --out ~/Pictures/sorted \
+    --rules rules.json --max-side 768 --no-escalate
 ```
 
 ### `mihon` — sort a Mihon/Tachiyomi backup into categories
@@ -219,6 +223,50 @@ out/
 - Failures are per-file: a model error, a corrupt image or an unwritable destination is counted
   and the run continues; after `--max-errors` consecutive model failures it drops to rules-only
   instead of dying. Nothing is ever left half-sorted.
+
+### Ambiguous pictures: shortlist, second opinion, review
+
+A complex object at an awkward angle usually has a runner-up. The sorter refuses to average
+that away — it asks the model for the *evidence* and for the competing readings:
+
+- every classification carries `evidence` (which visible cues — bezel, seam, silhouette,
+  typography, lighting, reflection — support the labels);
+- `alternatives[]` records the other readings with rough probabilities;
+- when a runner-up is nearly as likely as the answer, the item is filed **and** flagged
+  (`ambiguous: true`, `needs_review: true`) instead of being presented as certain;
+- `--escalate` (default on) re-asks only the unresolved items once, as a ranked shortlist with
+  `most_likely_present` ("is the thing you named even in frame?"). A shortlist result replaces
+  the first answer outright; `most_likely_present < 0.5` keeps the review flag;
+- `--no-escalate` trades that pass for tokens (one call per picture, ambiguous ones stay flagged).
+
+Both flows write the full audit trail — labels, evidence, shortlist, probabilities — into
+`sort-report.jsonl` and each `<file>.json` sidecar, so a wrongly bucketed picture can be traced
+to the decision that made it.
+
+### Perception is cached, policy is not
+
+`sorter.py` caches the **labels** (`subject`/`content`/`dimension`/`nsfw`/tags/evidence) per file
+sha256, and re-applies `rules.json` on every run. Editing the rules re-buckets an entire folder
+instantly with **zero** model calls; only genuinely unseen files cost anything. (Mihon mode
+caches the model's verdict instead, keyed to a fingerprint of the rules — rename a bucket and
+the stale answer is dropped rather than reused.)
+
+Accepted suggestion buckets are written to `learned-rules.json` (`<backup>.learned-rules.json`
+for Mihon): a complete rules file with the new bucket seeded from the labels/genres that wanted
+it. Pass it as `--rules` next time and the sorter stops asking.
+
+### Upload bounds, formats, and the vision guard
+
+- `--max-side N` (default 1024) downscales an upload whose longest side exceeds N px before it
+  goes on the wire (Pillow required; without it you get a warning for very large files). Image
+  token cost scales with area, so this is the context-budget guarantee for a folder of phone
+  photos — `--max-side 0` disables it, `--resize` keeps librarian's stricter ≤448 px path.
+- Only formats the vision front-end can actually decode are picked up by default
+  (`jpg/jpeg/png/webp/gif/bmp`). `--ext tif,avif` opts into more, with a warning that they may
+  fail server-side mid-run.
+- Before a run that will send pictures, the tool asks `/api/extra/version` and **refuses to
+  start** on a text-only endpoint (`vision=false`) instead of failing item by item.
+- `--require-abliterated` turns the model-name warning into a hard stop.
 
 ### Rules file
 
@@ -313,7 +361,7 @@ KV cache scales with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs 
 
 ```bash
 python3 library-app/tests/test_librarian.py   # 63 tests
-python3 library-app/tests/test_sorter.py     # 44 tests
+python3 library-app/tests/test_sorter.py     # 62 tests
 ```
 
 63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
@@ -329,14 +377,20 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
 containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
 7 image-dependent tests skip cleanly without it.
 
-`test_sorter.py` (44 tests, same mock-server approach) covers the protobuf codec (wire order and
+`test_sorter.py` (62 tests, same mock-server approach) covers the protobuf codec (wire order and
 unknown fields), gzip/zip/raw backup containers, category creation + membership merge +
 `favorite` defaulting, report/cache output, `--out == --backup` refusal, dangling-order
 tolerance, the rules engine (priority, tie-break, `all`/`none`, namespaces, `re:` terms, word
 boundaries, catch-alls), ComicInfo.xml create/merge/idempotence/broken-file recovery, header
 probing, the media flow (buckets, sidecars, manifest, tree layout), resume-without-re-asking,
 garbage model output falling back instead of aborting, suggestion accept/reject, and the
-abliterated-model guard.
+abliterated-model guard, plus the robustness layer added after review: label-synonym
+canonicalisation (`human`→`character`, `candlestick chart`→`stock_chart`), batched replies matched
+by the model's own `index` instead of position, ambiguity detection from `alternatives[]`, the
+escalation pass (`+2nd`), rules-edit re-bucketing from cached labels with zero model calls, cached
+answers dropped when the rules fingerprint changes, unique decision keys for url-less entries,
+vision-capability refusal, upload downscaling, bucket-folder collisions, and learned-rules
+write-back.
 
 ## Roadmap
 
@@ -357,7 +411,7 @@ abliterated-model guard.
 - [x] **Sorter** (`sorter.py`): rule-first bucketing for Mihon backups (categories + ComicInfo.xml,
       add-only, validated rewrite) and for arbitrary picture folders (2D/3D/real, character vs
       object vs screenshot vs chart), with model fallback, suggestion confirm/auto, resume, and
-      44 offline tests.
+      62 offline tests.
 - [ ] Sorter: validate a rewritten `.tachibk` on a real phone restore (Mihon + a TachiyomiSY
       fork) — schema is confirmed in source, but a round-trip through the app is the final word.
 - [ ] Sorter: expose the media taxonomy per-bucket `tags` in the sidecar so the nh-dw-2.0 UI can

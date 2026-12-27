@@ -99,6 +99,21 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
   starter rule files for both kinds.
 - [x] **Abliterated guard**: `/v1/models` check with `--require-abliterated` hard stop.
 - [x] **44 offline tests** (`tests/test_sorter.py`).
+- [x] **Review pass (gap/flaw audit)** — 18 defects found and fixed, each with a regression test:
+  positional batch mapping (model reorders `items[]`), metadata-unsure ending the funnel instead
+  of escalating to the cover, resume re-billing every picture to the model while ignoring the
+  cache, cached Mihon verdicts surviving a rules rename, decision keys colliding for url-less
+  entries, text-only endpoints discovered item-by-item instead of up front, unbounded upload
+  size, unsupported extensions collected by default, label drift (`human`, `trading screen`)
+  missing rules, fuzzy bucket names treated as new buckets, near-duplicate suggestions forking
+  two buckets, ambiguity/evidence/presence invisible in the output, escalation warning spam on a
+  dead endpoint, escalated decisions losing their audit trail, slug-colliding bucket folders
+  merging, 64 KiB JPEG header window, unbounded cache growth, and accepted buckets evaporating
+  after a run (now `learned-rules.json`).
+- [x] **Hard-object handling**: `evidence` + `alternatives[]` + `most_likely_present` on every
+  answer, `looks_ambiguous` review flagging, and a `--escalate` second-opinion pass that re-asks
+  only the unresolved items as a ranked shortlist. See MODEL.md for why a bigger VLM alone does
+  not fix this.
 - [ ] **Real phone restore**: build a `.tachibk` from a real Mihon install, sort it, restore on
   the device (Mihon **and** a fork — TachiyomiSY/Komikku declare extra root fields), confirm
   categories land and memberships of pre-existing categories are intact.
@@ -107,6 +122,16 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
   `text_document` bleed into each other.
 - [ ] **Mihon dedupe of suggestions** across runs: today accepted suggestions become rules only
   if the user edits `rules.json`; consider writing accepted names back into the rules file.
+- [ ] **Multi-view identity**: two photographs of the same object from different angles are
+  sorted independently; nothing links them. The real fix is an instance embedding (DINOv3-class
+  or Molmo 3 cross-view correspondence) run as a separate process — the same shape as the
+  Qwen3-VL-Embedding "Phase 2" item below.
+- [ ] **Model upgrade path**: 30B-A3B / 32B abliterated Qwen3-VL are loadable in this tree
+  (`qwen3vlmoe`, `qwen3vl`) but need ~24 GB VRAM — add a Colab preset once a paid GPU is the
+  target; and revisit **Molmo 3** (native occlusion-aware pointing, presence probability,
+  segmentation) when `tools/mtmd/` carries the upstream patch.
+- [ ] **Default taxonomy**: no NSFW buckets by default (rules shipped are tame); add an optional
+  `--preset nsfw` taxonomy once the user's taste is known.
 - [ ] **Video/extras**: out of scope for now (images only).
 
 ### P2 — quality & depth
