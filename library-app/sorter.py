@@ -2989,6 +2989,11 @@ REVIEW_HTML = """<!doctype html>
       <button id="unstaged">Return all</button></h2>
     <div class="list">
       <div id="destinations" class="group"><h3>Move selected to</h3><div class="staged" id="chips"></div></div>
+      <div id="rejectMode" class="group hidden"><h3>A \u201cNext bucket\u201d click files into</h3>
+        <select id="onreject" style="background:#222833;color:#dde3ec;border:1px solid #39404c;border-radius:6px;padding:4px 6px">
+          <option value="next">the runner-up bucket (recommended)</option>
+          <option value="reject">_rejected — a junk draw</option>
+        </select></div>
       <div id="stagedGroups"></div>
       <div id="historyBox" class="group hidden"><h3>What I already decided
         <span id="historyCount" class="meta"></span></h3>
@@ -3093,11 +3098,25 @@ function saveStaged() {
 }
 
 function restoreStaged() {
-  const fromQueue = (state.queue && state.queue.staged) || [];
-  if (Array.isArray(fromQueue) && fromQueue.length) { state.staged = fromQueue; return; }
+  const queue = state.queue || {};
+  if (Array.isArray(queue.staged)) {
+    // The server knows: an empty list after a commit is a real answer, and a
+    // stale browser copy must not resurrect items that are already decided.
+    state.staged = queue.staged;
+    state.resumedFrom = queue.resumed ? "journal" : "";
+    return;
+  }
+  // No server-side copy (older slot, or a Mihon upload that was never staged here):
+  // the browser's copy is all there is.
+  state.resumedFrom = "";
+  try {
+    const saved = localStorage.getItem(storeKey() + ":onreject");
+    if (saved) $("onreject").value = saved;
+  } catch (e) {}
   try {
     const raw = localStorage.getItem(storeKey());
-    if (raw) state.staged = JSON.parse(raw) || [];
+    if (raw) { state.staged = JSON.parse(raw) || []; state.resumedFrom = "browser"; }
+    else { state.staged = []; }
   } catch (e) { state.staged = []; }
 }
 
@@ -3129,7 +3148,10 @@ async function load() {
     state.local = [];
     restoreStaged();
     render();
-    const resumed = state.staged.length ? " (" + state.staged.length + " staged restored)" : "";
+    const resumed = state.staged.length
+      ? " (" + state.staged.length + " staged restored"
+        + (state.resumedFrom ? " from the " + state.resumedFrom : "") + ")"
+      : "";
     setStatus(state.queue.pending + " pending, source " + (state.queue.source || "folder") + resumed);
   } catch (error) {
     setStatus(String(error.message || error), "err");
@@ -3199,6 +3221,7 @@ function render() {
   const mediaOnly = state.mode === "media" && !!state.out;
   $("defaults").classList.toggle("hidden", !state.items.length);
   $("recheck").classList.toggle("hidden", !mediaOnly);
+  $("rejectMode").classList.toggle("hidden", !mediaOnly);
   $("defaults").disabled = !pending.length;
   const hasSelection = state.selected.size > 0 || state.staged.length > 0;
   ["keep", "next", "reject", "finish"].forEach((id) => { $(id).disabled = !hasSelection; });
@@ -3279,7 +3302,8 @@ async function finish() {
     } else {
       const response = await fetch("/api/media/review", { method: "POST",
         headers: headers({"Content-Type": "application/json"}),
-        body: JSON.stringify({ out: state.out, answers: answers(), on_reject: "next" }) });
+        body: JSON.stringify({ out: state.out, answers: answers(),
+                             on_reject: $("onreject").value || "next" }) });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || ("HTTP " + response.status));
       if (data.journal) { state.queue = state.queue || {}; state.queue.journal = data.journal; }
@@ -3305,6 +3329,12 @@ $("keep").onclick = () => stage("__keep");
 $("next").onclick = () => stage("__next");
 $("reject").onclick = () => stage("__reject");
 $("finish").onclick = finish;
+$("onreject").onchange = () => {
+  try { localStorage.setItem(storeKey() + ":onreject", $("onreject").value); } catch (e) {}
+  setStatus($("onreject").value === "reject"
+    ? "a \u201cNext bucket\u201d click will file into _rejected"
+    : "a \u201cNext bucket\u201d click will use the runner-up bucket");
+};
 $("defaults").onclick = () => {
   const waiting = state.items.filter((item) => !state.staged.some((e) => e.id === keyOf(item)));
   if (!waiting.length) { setStatus("nothing pending to file"); return; }

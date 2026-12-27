@@ -1955,6 +1955,22 @@ class TestMediaSlot(SorterTest):
         self.assertEqual(sidecar["recheck"]["passes"], 1)
         self.assertIn("second_opinion", sidecar["decision"]["meta"])
 
+    def test_a_no_can_be_sent_straight_to_the_reject_bucket(self):
+        out = self.sorted_with_guesses()
+        port = self.start(out)
+        # the page offers this as "a Next bucket click files into _rejected"
+        status, _headers, body = self.call_json(
+            port, "/api/media/review",
+            {"out": str(out), "on_reject": "reject",
+             "answers": [{"keys": [str(out / "Objects" / "_ambiguous" / "odd.png")],
+                          "answer": False}]})
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual(result["moved"], 1)
+        self.assertTrue((out / sorter.REJECT_DIR / "odd.png").is_file())
+        self.assertFalse((out / "Scenes" / "odd.png").exists())
+        self.assertEqual(result["journal"][0]["changes"][0]["to"], sorter.REJECT_DIR)
+
     def test_recheck_without_a_model_endpoint_explains_itself(self):
         out = self.sorted_with_guesses()
         args = sorter.build_parser().parse_args(
