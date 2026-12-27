@@ -107,7 +107,9 @@ X-Sorter-Review: 3                                   (how many are guesses)
 ```json
 {"entries": 412, "buckets": {"Manga": 300, "Doujin": 61, "Unsorted": 51},
  "review": 51, "questions": [{"key": "1:abc#3", "title": "…", "bucket": "Doujin",
- "question": "Keep this in Doujin?"}], "rules": ["Doujin", "Manga", "…"], "dry_run": true}
+ "question": "Keep this in Doujin?",
+ "candidates": [{"bucket": "Manga", "p": 0.58, "why": "runner-up reading"}]}],
+ "rules": ["Doujin", "Manga", "…"], "dry_run": true}
 ```
 
 The extension must **save the returned bytes to a new file** and tell the user to restore it in
@@ -123,15 +125,22 @@ question per entry — nothing else:
 
 ```json
 POST /api/sort/review      multipart: file=<the sorted backup>, fields:
-  answers        JSON array  [{"key": "1:abc#3", "answer": true}, …]
-  reject_bucket  optional    where a "no" goes (default: the rules default, "Unsorted")
+  answers        JSON array  [{"key": "1:abc#3", "answer": true},
+                              {"key": "1:abc#4", "bucket": "Manhwa / Manhua"},
+                              {"key": "1:abc#5", "answer": false}]
+  reject_bucket  optional    last resort when no runner-up exists (default "Unsorted")
   review_category optional   default "Needs review"
 ```
 
 - `answer: true` → the entry stays in its category, the `Needs review` membership is removed.
-- `answer: false` → the category this run assigned is removed, the entry moves to
-  `reject_bucket`, and `Needs review` is removed. Memberships that existed **before** the sort
-  are preserved (the report says which order the run added).
+- `"bucket": "<name>"` → **straight to the correct category** (it is created if the slot's rules
+  do not have it yet); the guessed category is removed and `Needs review` is cleared. This is the
+  "I know where it goes" button — no second sort needed.
+- `answer: false` → the category this run added is removed, `Needs review` is cleared, and the
+  entry moves to the **next possible bucket** from `candidates` (the runner-up reading). Only
+  when there is no candidate does it use `reject_bucket`. Memberships that existed **before**
+  the sort are preserved (the report says which order the run added).
+- Unanswered entries default to "keep" — the server never blocks on a prompt.
 - Nothing parked for review → **200** with the input backup returned unchanged (idempotent).
 - Response is the reviewed backup bytes. Save it as a new file; restore the same way.
 

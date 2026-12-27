@@ -2052,6 +2052,8 @@ def cmd_mihon(args):
             continue
         rows.append({"key": keys[position], "title": manga.title,
                      "genres": manga.genres, **decision,
+                     "candidates": candidate_buckets(ruleset, decision)
+                     if decision.get("needs_review") else [],
                      "category_order": order_by_bucket.get(decision["bucket"])})
     report_path = Path(args.report).expanduser() if args.report else \
         out_path.with_name(out_path.name + ".report.jsonl")
@@ -2584,6 +2586,9 @@ def cmd_media(args):
                          "confidence": decision["confidence"], "why": decision["why"],
                          "needs_review": decision["needs_review"],
                          "question": review_question(decision) if decision["needs_review"] else "",
+                         "candidates": (candidate_buckets(ruleset, decision, probe,
+                                                          path.stem.replace("_", " "))
+                                        if decision["needs_review"] else []),
                          "meta": meta, "probe": probe})
         except OSError as exc:
             warn(f"could not file {path.name}: {exc}")
@@ -2829,7 +2834,7 @@ def _slot_review(fields, files, work_dir, reject_bucket):
     if backup_file is None:
         raise SlotError("a backup file part is required")
     raw = (fields.get("answers") or "").strip()
-    answers = {}
+    answers = Answers()
     if raw:
         try:
             rows = json.loads(raw)
@@ -2837,7 +2842,7 @@ def _slot_review(fields, files, work_dir, reject_bucket):
             raise SlotError(f"answers field is not valid JSON: {exc}") from exc
         if not isinstance(rows, list):
             raise SlotError("answers must be a JSON array")
-        answers = load_answers_list(rows)
+        answers = Answers.from_rows(rows)
     out_path = Path(work_dir) / "reviewed.tachibk"
     args = build_parser().parse_args(["review", "--backup", str(backup_file),
                                       "--out", str(out_path)])
@@ -2851,30 +2856,13 @@ def _slot_review(fields, files, work_dir, reject_bucket):
             review_mihon(backup_file, answers, args)
     except SystemExit as exc:
         raise SlotError(stderr.getvalue().strip() or f"review failed ({exc.code})") from exc
+    summary = {"answers": len(answers.truth),
+               "targets": sorted(set(answers.buckets.values()))}
     if not out_path.is_file():
         # Nothing was parked for review — hand the input back unchanged so a caller
         # can loop "sort, ask, review" without special-casing an empty queue.
-        return backup_file, {"answers": len(answers), "review": 0, "reviewed": 0}
-    return out_path, {"answers": len(answers)}
-
-
-def load_answers_list(rows):
-    """Apply the same key aliases as load_answers(), for an in-memory list."""
-    answers = {}
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        answer = row.get("answer")
-        if isinstance(answer, str):
-            answer = answer.strip().lower() in ("y", "yes", "true", "1", "keep")
-        if answer is None:
-            continue
-        for key in ("path", "dest", "src", "key", "title", "name"):
-            value = row.get(key)
-            if value:
-                answers[str(value)] = bool(answer)
-                answers[Path(str(value)).name] = bool(answer)
-    return answers
+        return backup_file, {**summary, "review": 0, "reviewed": 0}
+    return out_path, summary
 
 
 def cmd_serve(args):
@@ -3064,38 +3052,84 @@ def parse_qs(query):
 # review: one yes/no answer per ambiguous item
 # --------------------------------------------------------------------------- #
 
+class Answers:
+    """Review answers: ``answer`` is yes/no, ``bucket`` jumps straight to a bucket.
+
+    A "no" is only half an answer — the useful half is *where it belongs*. Rows may
+    therefore carry ``bucket`` (or an ``answer`` plus ``bucket``); answering a bucket
+    counts as "not this one, that one".
+    """
+
+    ALIASES = ("path", "dest", "src", "key", "title", "name")
+
+    def __init__(self, truth=None, buckets=None):
+        self.truth = dict(truth or {})
+        self.buckets = dict(buckets or {})
+
+    @classmethod
+    def from_rows(cls, rows):
+        truth, buckets = {}, {}
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            answer = row.get("answer")
+            if isinstance(answer, str):
+                answer = answer.strip().lower() in ("y", "yes", "true", "1", "keep")
+            bucket = str(row.get("bucket") or "").strip() or None
+            if bucket:
+                answer = True
+            if answer is None and bucket is None:
+                continue
+            for key in cls.ALIASES:
+                value = row.get(key)
+                if not value:
+                    continue
+                for alias in (str(value), Path(str(value)).name):
+                    if answer is not None:
+                        truth[alias] = bool(answer)
+                    if bucket:
+                        buckets[alias] = bucket
+        return cls(truth, buckets)
+
+    @classmethod
+    def from_file(cls, path):
+        if not path:
+            return cls()
+        raw = Path(path).expanduser().read_text(encoding="utf-8").strip()
+        if not raw:
+            return cls()
+        if raw.startswith("["):
+            rows = json.loads(raw)
+        else:
+            rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        return cls.from_rows(rows)
+
+    @staticmethod
+    def _lookup(mapping, name):
+        for alias in (str(name), Path(str(name)).name):
+            if alias in mapping:
+                return mapping[alias]
+        return None
+
+    def answer(self, name):
+        return self._lookup(self.truth, name)
+
+    def bucket(self, name):
+        return self._lookup(self.buckets, name)
+
+    def __bool__(self):
+        return bool(self.truth or self.buckets)
+
+
 def load_answers(path):
-    """JSONL/JSON answers keyed by absolute path, backup key or basename."""
-    if not path:
-        return {}
-    raw = Path(path).expanduser().read_text(encoding="utf-8").strip()
-    answers = {}
-    if not raw:
-        return answers
-    if raw.startswith("["):
-        rows = json.loads(raw)
-    else:
-        rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        answer = row.get("answer")
-        if isinstance(answer, str):
-            answer = answer.strip().lower() in ("y", "yes", "true", "1", "keep")
-        if answer is None:
-            continue
-        for key in ("path", "dest", "src", "key", "name"):
-            value = row.get(key)
-            if value:
-                answers[str(value)] = bool(answer)
-                answers[Path(str(value)).name] = bool(answer)
-    return answers
+    """JSON/JSONL answers keyed by path, backup key, title or basename."""
+    return Answers.from_file(path)
 
 
 def _answered(name, answers, args):
-    for candidate in (name, Path(name).name):
-        if candidate in answers:
-            return answers[candidate]
+    value = answers.answer(name) if isinstance(answers, Answers) else None
+    if value is not None:
+        return value
     if getattr(args, "yes", False):
         return True
     if getattr(args, "no", False):
@@ -3103,12 +3137,89 @@ def _answered(name, answers, args):
     return None
 
 
-def _ask(question, stream=sys.stdout):
+def _wanted_bucket(name, answers):
+    return answers.bucket(name) if isinstance(answers, Answers) else None
+
+
+def _ask(question):
     try:
         reply = input(f"{question} [Y/n] ").strip().lower()
     except EOFError:
         return True
     return reply in ("", "y", "yes")
+
+
+def candidate_buckets(ruleset, decision, probe=None, stem="", limit=4):
+    """The next possible buckets for a guess: runner-up readings, then the suggestion.
+
+    Media replies carry *labels* in ``alternatives`` (mapped through the rules engine);
+    Mihon replies carry bucket names directly. Both end up as a best-first shortlist so a
+    "no" can fall through to the next real bucket instead of a junk pile.
+    """
+    decision = decision or {}
+    meta = decision.get("meta") or {}
+    found = []
+    seen = {decision.get("bucket")} if decision.get("bucket") else set()
+    for alt in meta.get("alternatives") or []:
+        if not isinstance(alt, dict):
+            continue
+        p = _probability(alt.get("p"), 0.0)
+        name = str(alt.get("bucket") or alt.get("name") or "").strip()
+        bucket = ruleset.bucket_by_name(name) if (ruleset is not None and name) else None
+        if bucket is None and ruleset is not None and any(
+                alt.get(key) for key in ("subject", "content", "dimension", "nsfw")):
+            probe_meta = dict(meta)
+            for key in ("subject", "content", "dimension", "nsfw"):
+                if alt.get(key):
+                    probe_meta[key] = alt[key]
+            try:
+                bucket, _score = ruleset.match(
+                    media_haystack(probe_meta, probe or {}, stem or ""))
+            except Exception:
+                bucket = None
+        if bucket is None or bucket.name in seen:
+            continue
+        seen.add(bucket.name)
+        found.append({"bucket": bucket.name, "p": round(p, 3),
+                      "why": "runner-up reading" if name else "next best reading"})
+    suggestion = meta.get("suggest_bucket") or meta.get("suggest")
+    suggestion = str(suggestion or "").strip()
+    if suggestion:
+        bucket = ruleset.bucket_by_name(suggestion) if ruleset is not None else None
+        name = bucket.name if bucket is not None else suggestion
+        if name not in seen:
+            seen.add(name)
+            found.append({"bucket": name, "p": 0.0, "why": "model suggestion"})
+    found.sort(key=lambda item: item["p"], reverse=True)
+    return found[:limit] if limit else found
+
+
+def _choose_bucket(candidates, ruleset, args):
+    """Show the runner-ups and let the operator name the right bucket."""
+    if not candidates:
+        return None
+    if getattr(args, "no_prompt", False):
+        return candidates[0]["bucket"]
+    print()
+    print("  other possibilities:")
+    for index, item in enumerate(candidates, 1):
+        share = f" {item['p']:.2f}" if item.get("p") else ""
+        print(f"    {index}. {item['bucket']}{share}  ({item['why']})")
+    try:
+        reply = input(f"  move to which? [1-{len(candidates)}, a bucket name, "
+                      "blank = reject] ").strip()
+    except EOFError:
+        return None
+    if not reply:
+        return None
+    if reply.isdigit():
+        index = int(reply)
+        return candidates[index - 1]["bucket"] if 1 <= index <= len(candidates) else None
+    if ruleset is not None:
+        bucket = ruleset.bucket_by_name(reply)
+        if bucket is not None:
+            return bucket.name
+    return reply                      # a brand-new bucket name is allowed on purpose
 
 
 def _sidecar_of(path):
@@ -3170,19 +3281,31 @@ def _rewrite_manifest_paths(manifest_path, moves):
     return changed
 
 
+def _review_destination(root, bucket_name, slugs):
+    """Folder for a re-bucketed picture after a "no" (same slugs as the sort run)."""
+    slug = slugs.slug_for(bucket_name) if slugs is not None else slugify(bucket_name)
+    return Path(root) / (slug or REJECT_DIR)
+
+
 def review_media(root, answers=None, args=None):
-    """Walk every <bucket>/_ambiguous/ group and ask one yes/no question per file."""
+    """Walk every <bucket>/_ambiguous/ group; one question, then the next bucket or a pick."""
     root = Path(root).expanduser()
     if not root.is_dir():
         die(f"{root} is not a folder — pass the --out directory of a media run")
+    answers = answers if isinstance(answers, Answers) else Answers()
     files = sorted(p for p in root.rglob(f"{REVIEW_DIR}/*") if p.is_file()
                    and not p.name.endswith(".json"))
-    stats = {"asked": 0, "kept": 0, "rejected": 0, "skipped": 0, "dry": 0}
+    stats = {"asked": 0, "kept": 0, "rejected": 0, "moved": 0, "skipped": 0, "dry": 0}
     if not files:
         info(f"nothing to review: no {REVIEW_DIR}/ groups under {root}")
         return stats
+    # The built-in media taxonomy unless a custom rules file is given, so a "no"
+    # resolves to a real next bucket instead of a junk drawer.
+    ruleset = load_rules(getattr(args, "rules", None), "media")
     reject_dir = root / (getattr(args, "reject_bucket", None) or REJECT_DIR)
     answers_log = root / REVIEW_MANIFEST
+    on_reject = (getattr(args, "on_reject", None) or "next").lower()
+    slugs = SlugRegistry()
     moves = {}
     manifest_path = getattr(args, "manifest", None) or root / MANIFEST_NAME
     limit = getattr(args, "limit", None) or 0
@@ -3192,14 +3315,19 @@ def review_media(root, answers=None, args=None):
         bucket_dir = path.parent.parent
         bucket = bucket_dir.name
         decision = {"bucket": bucket}
+        probe = {}
         sidecar = _sidecar_of(path)
         if sidecar.is_file():
             try:
-                decision = json.loads(sidecar.read_text(encoding="utf-8")).get("decision") or decision
+                payload = json.loads(sidecar.read_text(encoding="utf-8"))
+                decision = payload.get("decision") or decision
+                probe = payload.get("probe") or {}
             except (OSError, json.JSONDecodeError):
                 pass
+        stem = path.stem.replace("_", " ")
+        candidates = candidate_buckets(ruleset, decision, probe, stem)
         question = review_question(decision)
-        answer = _answered(str(path), answers or {}, args)
+        answer = _answered(str(path), answers, args)
         if answer is None and getattr(args, "no_prompt", False):
             answer = True                      # unattended: keep, and say so
             stats["unanswered"] = stats.get("unanswered", 0) + 1
@@ -3210,12 +3338,33 @@ def review_media(root, answers=None, args=None):
                 if evidence:
                     print(f"  evidence: {str(evidence)[:160]}")
             answer = _ask(question)
+
+        target_bucket = _wanted_bucket(str(path), answers)
+        if answer and target_bucket is None:
+            target = bucket_dir / path.name          # yes: promote in place
+        else:
+            if target_bucket is None:
+                target_bucket = None
+                if answer is False:
+                    if on_reject == "reject":
+                        target_bucket = reject_dir.name
+                    elif on_reject == "ask" and not getattr(args, "no_prompt", False):
+                        target_bucket = _choose_bucket(candidates, ruleset, args)
+                    if not target_bucket and on_reject != "reject":
+                        target_bucket = (candidates[0]["bucket"]
+                                         if candidates else reject_dir.name)
+            if not target_bucket:
+                target_bucket = reject_dir.name
+            target = _review_destination(root, target_bucket, slugs) / path.name
         stats["asked"] += 1
-        target = bucket_dir / path.name if answer else reject_dir / path.name
         if getattr(args, "dry_run", False):
             stats["dry"] += 1
-            verdict = "keep" if answer else f"reject -> {target.relative_to(root)}"
-            info(f"{path.relative_to(root)}: {question} {verdict}")
+            verdict = ("keep" if (answer and target_bucket is None)
+                       else f"-> {target.parent.name}/")
+            extra = ""
+            if candidates and not answer:
+                extra = "  (next: " + ", ".join(c["bucket"] for c in candidates[:3]) + ")"
+            info(f"{path.relative_to(root)}: {question} {verdict}{extra}")
             continue
         try:
             final = _move_with_sidecar(path, target)
@@ -3224,41 +3373,48 @@ def review_media(root, answers=None, args=None):
             stats["skipped"] += 1
             continue
         moves[str(path)] = str(final)
-        stats["kept" if answer else "rejected"] += 1
-        _patch_sidecar(final, {"answer": answer, "question": question, "at": now_iso()})
+        kept = bool(answer) and target_bucket is None
+        stats["kept" if kept else "rejected"] += 1
+        if not kept:
+            stats["moved"] += 1
+        _patch_sidecar(final, {"answer": answer, "question": question,
+                               "bucket": final.parent.name, "at": now_iso()})
         with open(answers_log, "a", encoding="utf-8") as handle:
             handle.write(json.dumps({"path": str(path), "dest": str(final),
-                                     "bucket": bucket, "answer": answer,
-                                     "question": question, "at": now_iso()},
+                                     "bucket": final.parent.name, "answer": answer,
+                                     "question": question,
+                                     "candidates": [c["bucket"] for c in candidates],
+                                     "at": now_iso()},
                                     ensure_ascii=False) + "\n")
     changed = _rewrite_manifest_paths(manifest_path, moves)
     if not getattr(args, "dry_run", False):
         info("")
-        rejected = (f", {stats['rejected']} rejected (-> {reject_dir.name}/)"
-                    if stats["rejected"] else "")
+        rejected = (f", {stats['moved']} re-bucketed" if stats["moved"] else "")
         info(f"review: {stats['kept']} kept{rejected}, {stats['skipped']} error(s)"
              + (f", {changed} manifest line(s) updated" if changed else ""))
-        if stats["kept"] or stats["rejected"]:
+        if stats["kept"] or stats["moved"]:
             info(f"answers: {answers_log}")
     return stats
 
 
 def review_mihon(backup, answers=None, args=None):
-    """Ask the yes/no question for every entry parked in the review category."""
+    """One question per entry in the review category; a "no" moves it to the next bucket."""
     review_name = getattr(args, "review_category", None) or REVIEW_CATEGORY
     reject_name = (getattr(args, "reject_bucket", None)
                    or (getattr(args, "default_bucket", None) or "Unsorted"))
+    on_reject = (getattr(args, "on_reject", None) or "next").lower()
+    answers = answers if isinstance(answers, Answers) else Answers()
+    ruleset = load_rules(getattr(args, "rules", None), "mihon")
     loaded, container = load_backup(backup)
     review_order = next((c.order for c in loaded.categories
                          if norm_text(c.name) == norm_text(review_name)), None)
-    stats = {"asked": 0, "kept": 0, "rejected": 0, "dry": 0}
+    stats = {"asked": 0, "kept": 0, "rejected": 0, "moved": 0, "dry": 0}
     if review_order is None:
         info(f"nothing to review: no {review_name!r} category in {backup}")
         return stats
     names_by_order = {c.order: c.name for c in loaded.categories}
-    # The sort report says which category the run itself added; removing exactly
-    # that one on "no" keeps memberships that existed before the sort.
-    added_by_run = {}
+    # The sort report says which category the run added and what the alternatives were.
+    added_by_run, rows_by_title = {}, {}
     report_path = Path(backup).with_name(Path(backup).name + ".report.jsonl")
     if report_path.is_file():
         for line in report_path.read_text(encoding="utf-8").splitlines():
@@ -3269,31 +3425,43 @@ def review_mihon(backup, answers=None, args=None):
             order = row.get("category_order")
             if row.get("title") and isinstance(order, int):
                 added_by_run[str(row["title"])] = order
+            if row.get("title"):
+                rows_by_title[str(row["title"])] = row
     pending = [m for m in loaded.mangas if review_order in m.categories]
     if not pending:
         info(f"nothing to review: no entry is in {review_name!r}")
         return stats
-    reject_order = next((c.order for c in loaded.categories
-                         if norm_text(c.name) == norm_text(reject_name)), None)
     categories = list(loaded.categories)
-    if reject_order is None:
-        reject_order = max([c.order for c in categories], default=0) + 1
-        categories.append(MihonCategory(reject_name[:60], reject_order))
+    order_by_name = {norm_text(c.name): c.order for c in categories}
+    next_order = max([c.order for c in categories], default=0) + 1
+
+    def order_for(name):
+        nonlocal next_order
+        key = norm_text(name)
+        if key in order_by_name:
+            return order_by_name[key]
+        categories.append(MihonCategory(_xml_text(name)[:60] or reject_name, next_order))
+        order_by_name[key] = next_order
+        next_order += 1
+        return order_by_name[key]
+
     limit = getattr(args, "limit", None) or 0
     rewritten = []
     decisions = []
-    pending_set = {id(m) for m in pending}
+    pending_set = {id(manga) for manga in pending}
     for manga in loaded.mangas:
         if id(manga) not in pending_set or (limit and stats["asked"] >= limit):
             rewritten.append(manga)
             continue
+        row = rows_by_title.get(manga.title) or {}
         decided_orders = {o for o in manga.categories if o != review_order}
         if manga.title in added_by_run:
             decided_orders = {added_by_run[manga.title]}
         decided = [names_by_order.get(o, "?") for o in sorted(decided_orders)]
-        decision = {"bucket": decided[0] if decided else reject_name}
+        decision = dict(row) if row else {"bucket": decided[0] if decided else reject_name}
+        candidates = candidate_buckets(ruleset, decision)
         question = review_question(decision)
-        answer = _answered(manga.title, answers or {}, args)
+        answer = _answered(manga.title, answers, args)
         if answer is None and getattr(args, "no_prompt", False):
             answer = True
             stats["unanswered"] = stats.get("unanswered", 0) + 1
@@ -3302,18 +3470,37 @@ def review_mihon(backup, answers=None, args=None):
             if manga.genres:
                 print(f"  genres: {', '.join(manga.genres[:6])}")
             answer = _ask(question)
+
+        target_name = _wanted_bucket(manga.title, answers)
+        if answer and target_name is None:
+            target_name = decided[0] if decided else reject_name   # yes: keep the guess
+        elif target_name is None:
+            if on_reject == "reject":
+                target_name = reject_name
+            elif on_reject == "ask" and not getattr(args, "no_prompt", False):
+                target_name = _choose_bucket(candidates, ruleset, args)
+            if not target_name:
+                target_name = candidates[0]["bucket"] if candidates else reject_name
         stats["asked"] += 1
-        stats["kept" if answer else "rejected"] += 1
-        decisions.append({"title": manga.title, "bucket": decision["bucket"],
-                          "answer": answer, "question": question})
+        kept = bool(answer) and _wanted_bucket(manga.title, answers) is None
+        stats["kept" if kept else "rejected"] += 1
+        if not kept and norm_text(target_name) != norm_text(decided[0] if decided else ""):
+            stats["moved"] += 1
+        decisions.append({"title": manga.title, "bucket": decided[0] if decided else "",
+                          "answer": answer, "question": question,
+                          "moved_to": target_name,
+                          "candidates": [c["bucket"] for c in candidates]})
         keep = set(manga.categories) - {review_order}
-        if not answer:
-            keep = (keep - decided_orders) | {reject_order}
+        if not kept:
+            keep = (keep - decided_orders) | {order_for(target_name)}
         rewritten.append(manga.with_categories(keep))
     if getattr(args, "dry_run", False):
         for row in decisions:
-            info(f"{row['title']}: {row['question']} -> "
-                 f"{'keep' if row['answer'] else 'reject'}")
+            verdict = ("keep" if row["answer"] and row["moved_to"] == row["bucket"]
+                       else f"-> {row['moved_to']}")
+            extra = ("  (next: " + ", ".join(row["candidates"][:3]) + ")"
+                     if row["candidates"] and not row["answer"] else "")
+            info(f"{row['title']}: {row['question']} {verdict}{extra}")
         return stats
     loaded.replace_mangas(rewritten)
     out_path = Path(args.out).expanduser() if getattr(args, "out", None) else \
@@ -3327,7 +3514,8 @@ def review_mihon(backup, answers=None, args=None):
         die("reviewed backup lost manga entries; nothing was written")
     atomic_write_bytes(out_path, wrap_backup(proto, container))
     info("")
-    info(f"review: {stats['kept']} kept, {stats['rejected']} moved to {reject_name!r}")
+    info(f"review: {stats['kept']} kept, {stats['rejected']} answered \"no\""
+         f" ({stats['moved']} moved to another category)")
     info(f"wrote {out_path}  ({out_path.stat().st_size / 1024:.0f} KB, {container})")
     log_path = out_path.with_name(out_path.name + ".review.jsonl")
     write_jsonl(log_path, decisions)
@@ -3550,7 +3738,14 @@ def build_parser():
     review.add_argument("--answers", help="JSONL answers: {path|title, answer: true/false}")
     review.add_argument("--yes", action="store_true", help="accept every guess (no prompting)")
     review.add_argument("--no", action="store_true", help="reject every guess (no prompting)")
-    review.add_argument("--reject-bucket", help=f"where 'no' goes (default: {REJECT_DIR}/)")
+    review.add_argument("--on-reject", choices=("next", "ask", "reject"), default="next",
+                        help="on 'no': next = fall through to the runner-up bucket (default); "
+                             "ask = show the candidates and let you pick; reject = park it")
+    review.add_argument("--reject-bucket",
+                        help=f"last-resort bucket/dir when no runner-up exists (default: {REJECT_DIR}/)")
+    review.add_argument("--rules",
+                        help="rules JSON used to resolve a 'no' to the next bucket "
+                             "(default: the built-in taxonomy for the kind being reviewed)")
     review.add_argument("--review-category", default=REVIEW_CATEGORY,
                         help=f"Mihon review category (default: {REVIEW_CATEGORY!r})")
     review.add_argument("--limit", type=int, help="answer at most N questions this pass")

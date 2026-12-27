@@ -123,8 +123,10 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
 - [ ] **Mihon dedupe of suggestions** across runs: today accepted suggestions become rules only
   if the user edits `rules.json`; consider writing accepted names back into the rules file.
 - [x] **Yes/no review loop** (`sorter.py review`, `_ambiguous/` group, `Needs review` category,
-  `review-answers.jsonl`): guess -> one yes/no question -> promote or reject; `--yes`/`--no`/
-  `--answers`/`--dry-run`/`--limit`; `no` never triggers a re-classification.
+  `review-answers.jsonl`): guess -> one question -> promote, fall through to the runner-up bucket,
+  or name the right bucket; `--on-reject next|ask|reject`, `--yes`/`--no`/`--answers`/`--dry-run`/
+  `--limit`. Shortlist computed at sort time (`candidates` in the report and the slot), so "no"
+  costs zero model calls.
 - [x] **nh-dw HTTP slot** (`sorter.py serve`, port 5013, `LibrarySorter` identity): health,
   `/api/rules`, `/api/sort/mihon` (bytes or dry-run JSON), `/api/classify`, `/api/sort/review`
   (idempotent when nothing is parked). Same token/CORS/error shape as `manga-picture-upscale-slot`.

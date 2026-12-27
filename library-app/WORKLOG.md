@@ -620,3 +620,30 @@ writes to a library). README gained a reconciliation table; MODEL.md a per-job b
 reject paths, slot health/auth/sort/dry-run/classify/review/idempotence, non-multipart refusal);
 `test_librarian.py` 63 unchanged; upscaler suite **40**. pyflakes clean on every touched file.
 
+## Review follow-up: "no" now means "the next bucket", not "the bin"
+
+**Ask.** When the answer is "no", does the item drop into a rejection pile, or does it move to
+the next possible bucket — or straight to the manually correct one?
+
+**Answer, before this change:** it went to `_rejected/` (media) / `Unsorted` (Mihon) — a dead end
+that then needed a manual move. **Now:**
+
+- the shortlist is computed *at sort time* (`candidate_buckets`): each `alternatives[]` entry is
+  mapped through the rules engine to a real bucket (media: alternative labels -> `rules.match`;
+  Mihon: bucket names -> fuzzy name resolution), plus any `suggest_bucket`; it is stored in the
+  report row and returned by the slot, best first;
+- **`--on-reject next` (default)**: a "no" re-files the item into the top candidate immediately —
+  no model call, no prompt;
+- **`--on-reject ask`**: prints the candidates under the question and accepts a number, any bucket
+  name (new ones are created on purpose), or blank to reject;
+- **`--on-reject reject`**: previous behaviour (park in `_rejected/` / `Unsorted`);
+- **answers can name the bucket directly** — `{"name": "a.png", "bucket": "Charts & Data"}` (CLI)
+  or `{"key": "1:abc#4", "bucket": "Manhwa / Manhua"}` (slot) puts the item straight into the
+  right bucket; the guessed category and the review membership are removed.
+- Mihon review now defaults to the built-in taxonomy (same fuzzy resolution as the sort), so a
+  "no" lands in `Doujin`/`Manga`/… instead of depending on a `--reject-bucket` flag.
+
+Tests 79 -> **86** (fall-through to the runner-up for media and Mihon, `--on-reject reject`,
+`ask` with a number and with a typed new bucket, answers-file bucket jump, slot bucket jump).
+`review-answers.jsonl`/`<backup>.review.jsonl` now record the candidates that were offered.
+

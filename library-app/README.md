@@ -266,16 +266,24 @@ Keep this in Objects? [Y/n]
 
 - **yes** — media: the file moves up into the bucket (sidecar + manifest updated);
   Mihon: the `Needs review` membership is removed, the category stays.
-- **no** — media: the file moves to `_rejected/` (`--reject-bucket` to change);
-  Mihon: the category this run assigned is removed and the entry moves to `Unsorted`; memberships
-  that existed before the sort are left alone.
-- `--yes` / `--no` answer everything at once, `--answers answers.jsonl` answers per item
-  (`{"name": "blurry.png", "answer": false}`), `--dry-run` prints the questions and moves nothing,
+- **no** — the next possible bucket is already known, so the file goes **straight there**:
+  the runner-up reading from `alternatives[]` is mapped through the rules to a real bucket
+  (`Photographs`, `Doujin`, …) and the entry is re-filed into it — no re-prompting the model, no
+  junk pile. Only when there is no runner-up does it fall back to `_rejected/` (media) or
+  `Unsorted` (Mihon); memberships that existed before the sort are left alone.
+- **no, and you know better** — name the bucket and it jumps straight there:
+  `--answers` accepts `{"name": "blurry.png", "bucket": "Charts & Data"}`, and
+  `--on-reject ask` prints the candidates under the question
+  (`1. Photographs 0.50`, `2. Scenery 0.44`, …) so you pick a number, type any bucket name, or
+  leave it blank to reject.
+- `--on-reject {next,ask,reject}` picks that behaviour (`next` is the default);
+  `--yes` / `--no` answer everything at once, `--dry-run` prints the plan and moves nothing,
   `--limit N` does a few per sitting. Every answer is appended to `review-answers.jsonl`
-  (`<backup>.review.jsonl` for Mihon), so the decision is auditable later.
+  (`<backup>.review.jsonl` for Mihon) with its candidates, so the decision is auditable later.
 
-That is deliberately a **yes/no** loop, not a re-classification: if the answer is "no", the
-sorter does not try again — you either add a rule or the file goes to the rejection bucket.
+The shortlist is computed at sort time and stored in each report row (`candidates`) and returned
+by the slot, so a UI can show the same options without guessing. `--rules` tells the review pass
+which taxonomy to resolve against (default: the built-in one of the same kind).
 
 ### Perception is cached, policy is not
 
@@ -429,7 +437,7 @@ KV cache scales with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs 
 
 ```bash
 python3 library-app/tests/test_librarian.py   # 63 tests
-python3 library-app/tests/test_sorter.py     # 79 tests
+python3 library-app/tests/test_sorter.py     # 86 tests
 ```
 
 63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
@@ -445,7 +453,7 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
 containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
 7 image-dependent tests skip cleanly without it.
 
-`test_sorter.py` (79 tests, same mock-server approach) covers the protobuf codec (wire order and
+`test_sorter.py` (86 tests, same mock-server approach) covers the protobuf codec (wire order and
 unknown fields), gzip/zip/raw backup containers, category creation + membership merge +
 `favorite` defaulting, report/cache output, `--out == --backup` refusal, dangling-order
 tolerance, the rules engine (priority, tie-break, `all`/`none`, namespaces, `re:` terms, word
@@ -458,8 +466,9 @@ by the model's own `index` instead of position, ambiguity detection from `altern
 escalation pass (`+2nd`), rules-edit re-bucketing from cached labels with zero model calls, cached
 answers dropped when the rules fingerprint changes, unique decision keys for url-less entries,
 vision-capability refusal, upload downscaling, bucket-folder collisions, learned-rules write-back,
-the `_ambiguous/` + `Needs review` yes/no review loop (media and Mihon), and the `serve` HTTP
-slot (health, auth, sort, dry-run, classify, review).
+the `_ambiguous/` + `Needs review` yes/no review loop (media and Mihon) including the
+`next`/`ask`/`reject` fall-through and bucket-by-name answers, and the `serve` HTTP slot
+(health, auth, sort, dry-run, classify, review).
 
 ## Roadmap
 
@@ -480,7 +489,7 @@ slot (health, auth, sort, dry-run, classify, review).
 - [x] **Sorter** (`sorter.py`): rule-first bucketing for Mihon backups (categories + ComicInfo.xml,
       add-only, validated rewrite) and for arbitrary picture folders (2D/3D/real, character vs
       object vs screenshot vs chart), with model fallback, suggestion confirm/auto, resume, and
-      79 offline tests.
+      86 offline tests.
 - [ ] Sorter: validate a rewritten `.tachibk` on a real phone restore (Mihon + a TachiyomiSY
       fork) — schema is confirmed in source, but a round-trip through the app is the final word.
 - [ ] Sorter: expose the media taxonomy per-bucket `tags` in the sidecar so the nh-dw-2.0 UI can
