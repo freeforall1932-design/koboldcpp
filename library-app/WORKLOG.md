@@ -706,3 +706,34 @@ places the staged selection survives), plus a verification step for kill-and-reo
 Tests: 89 -> **94** (queue/stage/finish round trip, routes need `--media-root`, routes refuse
 outside paths, the page is served without the token baked in, Mihon staging remembered by job).
 
+## Log the whole manual pass, not just the commit
+
+**Ask.** Make sure the logging covers the entire manual sorting work — including the actions taken
+before Finish actually applies anything — and keep that usable when a run dies half-way.
+
+**What was missing.** A snapshot (`review-session.json`) said where things stood, but nothing said
+*how they got there*: staging clicks were overwritten in place, the Mihon staged list lived only in
+memory plus the browser, and a `Finish` quietly promoted every unasked picture out of `_ambiguous/`
+(`no_prompt` counts unanswered as "keep"), which resolved items the human never looked at.
+
+**What was added.**
+
+- `review-journal.jsonl` (media: the sorted folder; Mihon: `--session-dir`): one JSON line per
+  stage / take-back / commit with the changed items, their from/to bucket and a timestamp. Append,
+  never rewrite; rotated at 4 MB. Bad lines are skipped, so a torn write costs one line.
+- `staged_changes(before, after)` — the journal stores the *diff*, so a batch of ten clicks reads
+  like ten decisions, not ten copies of the selection.
+- `read_session` now replays the journal when the snapshot is missing, unreadable or has no staged
+  list — the snapshot is documented and implemented as a cache.
+- `--session-dir DIR` on the slot: `stage-<digest>.json` keeps Mihon staging on disk keyed by the
+  sorted-backup digest, so re-sorting the same backup after a slot restart resumes the pane, and
+  `/api/sort/review` journals its commit there too.
+- The stage routes return the journal tail, the page renders it as *What I already decided* (with a
+  local echo for clicks whose POST has not landed yet), and `finish` reports `unasked`/`remaining`.
+- `media_apply_answers` gained `skip_unanswered`: a `Finish` commits exactly the answers it was
+  given, leaves the rest in `_ambiguous/`, and keeps an unanswered staged item staged.
+
+Tests: 94 -> **99** (staging is journaled before Finish, journal rebuild after a lost snapshot,
+commit is journaled and clears only what it answered, a restarted slot resumes Mihon staging from
+`--session-dir`, a narrow Finish leaves the other item as a question).
+

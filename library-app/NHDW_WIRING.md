@@ -330,13 +330,21 @@ Mihon entries leave `Needs review`, and every decision lands in `review-answers.
 
 | Where | What it holds | Survives |
 |---|---|---|
-| `review-session.json` in the sorted folder | last staged list + committed count | slot restart, browser crash, machine reboot |
-| slot job cache (16 sorts, keyed by `X-Sorter-Job`) | staged Mihon answers per sorted backup | tab crash; lost on slot restart (the browser copy still wins) |
+| `review-journal.jsonl` (folder, or `--session-dir` for Mihon) | append-only log of every stage / take-back / commit, with the items and their destinations | everything — this is the record of the whole pass, and the recovery source |
+| `review-session.json` in the sorted folder | last staged list + committed count (a cache over the journal) | slot restart, browser crash, machine reboot |
+| `--session-dir` `stage-<job>.json` | staged Mihon answers keyed by the sorted-backup digest | slot restart: re-sort the same backup, the digest matches, the pane comes back |
+| slot job cache (16 sorts, keyed by `X-Sorter-Job`) | staged Mihon answers per sorted backup | tab crash; lost on slot restart, which is what `--session-dir` fixes |
 | browser `localStorage` (per folder / job) | the same staged list, restored on load | everything except a different browser |
+
+Every stage / take-back / commit is logged *before* it is applied, so "what did I already decide?"
+has an answer even when the pass never reached `Finish`. If `review-session.json` is missing,
+unreadable or carries no staged list, `read_session` replays the journal instead.
 
 The queue routes return that staged list (`staged`), so the page re-opens exactly where it was.
 Re-sending the same answers is idempotent, and a `Finish` that fails mid-way keeps the staged list
-so pressing **Finish** again retries only the remainder.
+so pressing **Finish** again retries only the remainder. A `Finish` also commits *only* what was
+answered: the media route reports `unasked` items, leaves them in `_ambiguous/`, and keeps any
+staged item the commit did not cover staged.
 
 ## 5. One user flow, both features
 
@@ -378,10 +386,13 @@ upscaler changes pixels. Do not merge their settings; do reuse one slot-URL/toke
 6. Folder review: `sorter.py media` on a folder with ambiguous pictures, then the page at
    `http://host:5013/` → queue/stage/review. Kill the tab after staging, reopen: the selection is
    back from `review-session.json`. Confirm the routes refuse a folder outside `--media-root`.
-7. `POST /api/upscale` one page (lanczos) and one tall strip; verify output dimensions are
+7. Kill-and-reopen, then range: stage three pictures, `Finish` one of them, reload — one moves,
+   two are still questions, the history shows both actions, and deleting `review-session.json`
+   still leaves the staged two in place (rebuilt from `review-journal.jsonl`);
+8. `POST /api/upscale` one page (lanczos) and one tall strip; verify output dimensions are
    exactly `input × scale` and the seams are clean; confirm a JSON body to `/api/upscale`
    returns **400**.
-8. Extension-origin CORS: a browser fetch from the extension origin with the token reads both
+9. Extension-origin CORS: a browser fetch from the extension origin with the token reads both
    slots; without `--cors-origin` the wildcard applies, and no credentials are ever sent.
 
 Anything that fails here is a wiring bug in the extension (or a missing operator setting),

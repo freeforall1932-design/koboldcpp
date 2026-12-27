@@ -158,7 +158,8 @@ python3 sorter.py review --backup sorted.tachibk --out reviewed.tachibk
 
 # the slot nh-dw-2.0 talks to (sibling of manga-picture-upscale on 5012)
 python3 sorter.py serve --port 5013 --token '<secret>' --url "$KCPP_URL" \
-    --media-root ~/Pictures/sorted          # enables the folder review routes
+    --media-root ~/Pictures/sorted \        # enables the folder review routes
+    --session-dir ~/.sorter-slot            # keeps Mihon review state across restarts
 # then open http://127.0.0.1:5013/ — the two-pane review page
 ```
 
@@ -308,14 +309,23 @@ which taxonomy to resolve against (default: the built-in one of the same kind).
   **Folder mode**: point at a sorted folder (`--media-root` gates it), review, Finish moves the
   files on disk.
 - **Interruptions resume**: staged choices are saved to `review-session.json` in the folder (Mihon
-  keeps them against the slot's job key) *and* to the browser's `localStorage`, so a refresh, a
-  closed tab or a crash brings the same selection back — committed work is never redone, because
-  answered pictures leave `_ambiguous/` (media) and the `Needs review` category (Mihon).
+  keeps them against the slot's job key, and on disk under `--session-dir`) *and* to the browser's
+  `localStorage`, so a refresh, a closed tab or a crash brings the same selection back — committed
+  work is never redone, because answered pictures leave `_ambiguous/` (media) and the `Needs review`
+  category (Mihon).
+- **Everything is logged before it is committed**: every stage, take-back and commit appends a line
+  to `review-journal.jsonl` (media: in the sorted folder; Mihon: in `--session-dir`), rendered as a
+  *What I already decided* list under the destinations. The snapshot is only a cache — if
+  `review-session.json` is lost or corrupt, the staged list is rebuilt from the journal, so an
+  interrupted pass resumes from the last action instead of from the top.
+- **Finish commits what you selected, not the whole folder**: unpicked items stay in `_ambiguous/`
+  as open questions (the response reports them as `unasked`/`remaining`), and a staged item that a
+  narrower commit did not answer stays staged.
 
 | Route (JSON except where noted) | Purpose |
 |---|---|
 | `POST /api/media/queue` `{out, rules?}` | pending pictures + candidate chips |
-| `POST /api/media/stage` `{out, staged[]}` | persist the staged selection (crash resume) |
+| `POST /api/media/stage` `{out, staged[]}` | persist + journal the staged selection (crash resume) |
 | `POST /api/media/review` `{out, answers[], on_reject?, dry_run?}` | apply one commit; returns remaining |
 | `POST /api/review/queue` (multipart backup) | same for a sorted Mihon backup |
 | `POST /api/review/stage` `{job, staged[]}` | persist staged Mihon answers against the job key |
@@ -475,7 +485,7 @@ KV cache scales with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs 
 
 ```bash
 python3 library-app/tests/test_librarian.py   # 63 tests
-python3 library-app/tests/test_sorter.py     # 94 tests
+python3 library-app/tests/test_sorter.py     # 99 tests
 ```
 
 63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
@@ -491,7 +501,7 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
 containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
 7 image-dependent tests skip cleanly without it.
 
-`test_sorter.py` (94 tests, same mock-server approach) covers the protobuf codec (wire order and
+`test_sorter.py` (99 tests, same mock-server approach) covers the protobuf codec (wire order and
 unknown fields), gzip/zip/raw backup containers, category creation + membership merge +
 `favorite` defaulting, report/cache output, `--out == --backup` refusal, dangling-order
 tolerance, the rules engine (priority, tie-break, `all`/`none`, namespaces, `re:` terms, word
@@ -527,7 +537,7 @@ the `_ambiguous/` + `Needs review` yes/no review loop (media and Mihon) includin
 - [x] **Sorter** (`sorter.py`): rule-first bucketing for Mihon backups (categories + ComicInfo.xml,
       add-only, validated rewrite) and for arbitrary picture folders (2D/3D/real, character vs
       object vs screenshot vs chart), with model fallback, suggestion confirm/auto, resume, and
-      94 offline tests.
+      99 offline tests.
 - [ ] Sorter: validate a rewritten `.tachibk` on a real phone restore (Mihon + a TachiyomiSY
       fork) — schema is confirmed in source, but a round-trip through the app is the final word.
 - [ ] Sorter: expose the media taxonomy per-bucket `tags` in the sidecar so the nh-dw-2.0 UI can

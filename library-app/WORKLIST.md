@@ -127,6 +127,10 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
   or name the right bucket; `--on-reject next|ask|reject`, `--yes`/`--no`/`--answers`/`--dry-run`/
   `--limit`. Shortlist computed at sort time (`candidates` in the report and the slot), so "no"
   costs zero model calls.
+- [x] **Journal the whole manual pass**: `review-journal.jsonl` records every stage / take-back /
+  commit before it applies (folder, or `--session-dir` for Mihon), the staged list is rebuilt from
+  it when the snapshot is lost, and `Finish` commits only the answers it was given — the rest stay
+  open questions instead of being silently kept.
 - [x] **Two-pane review for the standalone sorter**: `GET /` page + `/api/media/{queue,stage,review}`
   (gated by `--media-root`), bucket-to-bucket staging with click-to-return and one `Finish`
   commit; staged selections resume from `review-session.json` / the job cache / `localStorage`, so

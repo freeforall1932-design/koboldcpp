@@ -1428,12 +1428,14 @@ class TestMihonReview(SorterTest):
 class TestSlot(SorterTest):
     """Start the real slot in-process on an ephemeral port and speak HTTP to it."""
 
-    def start_slot(self, token="s3cret", rules=None, media_rules=None, media_root=None):
+    def start_slot(self, token="s3cret", rules=None, media_rules=None, media_root=None,
+                   session_dir=None):
         args = sorter.build_parser().parse_args(
             ["serve", "--host", "127.0.0.1", "--port", "0", "--token", token,
              "--url", self.base] + (["--rules", str(rules)] if rules else [])
             + (["--media-rules", str(media_rules)] if media_rules else [])
-            + (["--media-root", str(media_root)] if media_root else []))
+            + (["--media-root", str(media_root)] if media_root else [])
+            + (["--session-dir", str(session_dir)] if session_dir else []))
         def run():
             # the slot prints its banner once; keep it out of the test output
             with contextlib.redirect_stdout(io.StringIO()):
@@ -1751,6 +1753,147 @@ class TestMediaSlot(SorterTest):
         self.assertIn("Finish", html)
         self.assertIn("/api/media/queue", html)
         self.assertNotIn("s3cret", html)      # never bake the token into the page
+
+    def test_staging_is_journaled_before_finish(self):
+        out = self.sorted_with_guesses()
+        port = self.start(out)
+        staged = [{"id": "odd.png", "label": "odd.png", "kind": "bucket",
+                   "bucket": "Scenes", "target": "Scenes"}]
+        status, _headers, body = self.call_json(port, "/api/media/stage",
+                                                {"out": str(out), "staged": staged})
+        self.assertEqual(status, 200)
+        # every stage click is on disk immediately — Finish is not required to log it
+        journal_path = out / sorter.REVIEW_JOURNAL
+        self.assertTrue(journal_path.is_file())
+        events = [json.loads(line) for line in journal_path.read_text().splitlines()]
+        stages = [e for e in events if e["event"] == "stage"]
+        self.assertEqual(len(stages), 1)
+        self.assertEqual(stages[0]["changes"][0]["id"], "odd.png")
+        self.assertEqual(stages[0]["changes"][0]["to"], "Scenes")
+        self.assertEqual(stages[0]["staged"], 1)
+        # and the page gets the history back with the queue
+        _status, _headers, body = self.call_json(port, "/api/media/queue",
+                                                 {"out": str(out)})
+        queue = json.loads(body)
+        self.assertEqual([e["event"] for e in queue["journal"]], ["stage"])
+        self.assertEqual(queue["journal_path"], str(journal_path))
+        # taking an item back is journaled as well, with an explicit "to": null
+        _status, _headers, body = self.call_json(port, "/api/media/stage",
+                                                 {"out": str(out), "staged": []})
+        events = [json.loads(line) for line in journal_path.read_text().splitlines()]
+        self.assertEqual(events[-1]["changes"][0]["to"], None)
+        self.assertEqual(events[-1]["staged"], 0)
+
+    def test_journal_is_the_quiet_source_of_truth(self):
+        out = self.sorted_with_guesses()
+        port = self.start(out)
+        staged = [{"id": "odd.png", "label": "odd.png", "kind": "bucket",
+                   "bucket": "Scenes", "target": "Scenes"}]
+        self.call_json(port, "/api/media/stage", {"out": str(out), "staged": staged})
+        # the snapshot is a cache: lose it and the staged list comes back from the log
+        (out / sorter.REVIEW_SESSION).unlink()
+        _status, _headers, body = self.call_json(port, "/api/media/queue",
+                                                 {"out": str(out)})
+        queue = json.loads(body)
+        self.assertEqual(queue["staged"], [{"id": "odd.png", "bucket": "Scenes"}])
+        self.assertTrue(queue["resumed"])
+
+    def test_finish_is_journaled(self):
+        out = self.sorted_with_guesses()
+        port = self.start(out)
+        self.call_json(port, "/api/media/stage", {"out": str(out), "staged": [
+            {"id": "odd.png", "label": "odd.png", "kind": "bucket",
+             "bucket": "Scenes", "target": "Scenes"}]})
+        status, _headers, body = self.call_json(
+            port, "/api/media/review",
+            {"out": str(out), "answers": [{"keys": ["odd.png"], "bucket": "Scenes"}]})
+        self.assertEqual(status, 200)
+        events = [json.loads(line) for line in
+                  (out / sorter.REVIEW_JOURNAL).read_text().splitlines()]
+        commit = [e for e in events if e["event"] == "commit"]
+        self.assertEqual(len(commit), 1)
+        self.assertEqual(commit[0]["moved"], 1)
+        self.assertEqual(commit[0]["changes"][0]["to"], "Scenes")
+        # a committed decision is not staged any more, even for a journal replay
+        self.assertEqual(sorter.replay_staged(out), [])
+
+    def test_finish_only_commits_what_was_staged(self):
+        out = self.sorted_with_guesses()
+        second = out / "Objects" / "_ambiguous" / "odd_b.png"
+        second.write_bytes(png_bytes(30, 30))
+        (out / "Objects" / "_ambiguous" / "odd_b.png.json").write_text(
+            (out / "Objects" / "_ambiguous" / "odd.png.json").read_text())
+        port = self.start(out)
+        _status, _headers, body = self.call_json(port, "/api/media/queue",
+                                                 {"out": str(out)})
+        self.assertEqual(json.loads(body)["pending"], 2)
+        staged = [{"id": str(out / "Objects" / "_ambiguous" / "odd.png"),
+                   "kind": "bucket", "bucket": "Scenes", "target": "Scenes"},
+                  {"id": str(out / "Objects" / "_ambiguous" / "odd_b.png"),
+                   "kind": "bucket", "bucket": "Scenes", "target": "Scenes"}]
+        self.call_json(port, "/api/media/stage", {"out": str(out), "staged": staged})
+        # answer exactly one of the two
+        status, _headers, body = self.call_json(
+            port, "/api/media/review",
+            {"out": str(out), "answers": [{"keys": ["odd.png"], "bucket": "Scenes"}]})
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual(result["moved"], 1)
+        self.assertEqual(result["unasked"], 1)
+        self.assertEqual(result["remaining"], 1)      # not "keep" for the other one
+        self.assertTrue((out / "Scenes" / "odd.png").is_file())
+        self.assertTrue(second.is_file())             # never silently promoted
+        # the staged item this commit did not answer is still staged, not forgotten
+        self.assertEqual([entry["id"] for entry in result["staged"]],
+                         [staged[1]["id"]])
+        self.assertEqual([e["event"] for e in result["journal"]], ["stage", "commit"])
+
+    def test_mihon_staging_survives_a_slot_restart(self):
+        state = self.dir / "slot-state"
+        MockKobold.chat_content = json.dumps({"items": [{
+            "index": 1, "bucket": "Manga", "confidence": 0.62, "why": "a",
+            "alternatives": [{"bucket": "Doujin", "p": 0.58}]}]})
+        blob, _proto = backup_bytes([manga_bytes(url="m/1", title="Mystery",
+                                                 genres=["Drama"])])
+        body, ctype = self.multipart(fields={"mode": "auto"},
+                                     files=[("file", "in.tachibk", blob)])
+        port = self.start_slot(session_dir=state)
+        _status, headers, sorted_blob = self.call(port, "/api/sort/mihon", body,
+                                                  ctype=ctype)
+        job = headers["X-Sorter-Job"]
+        staged = [{"id": "Mystery", "label": "Mystery", "kind": "bucket",
+                   "bucket": "Doujin", "target": "Doujin"}]
+        status, _headers, body = self.call_json(port, "/api/review/stage",
+                                                {"job": job, "staged": staged})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["saved"])
+        self.assertTrue((state / sorter.REVIEW_JOURNAL).is_file())
+
+        # a brand-new slot (empty job cache, nothing in memory) still resumes
+        restarted = self.start_slot(session_dir=state)
+        body, ctype = self.multipart(files=[("file", "sorted.tachibk", sorted_blob)])
+        status, _headers, raw = self.call(restarted, "/api/review/queue", body,
+                                         ctype=ctype)
+        self.assertEqual(status, 200)
+        queue = json.loads(raw)
+        self.assertEqual(queue["staged"], staged)
+        self.assertTrue(queue["resumed"])
+        self.assertEqual([e["event"] for e in queue["journal"]], ["stage"])
+
+        # committing the review leaves its own journal record
+        body, ctype = self.multipart(
+            fields={"answers": json.dumps([{"keys": ["Mystery"], "bucket": "Doujin"}]),
+                    "job": job},
+            files=[("file", "sorted.tachibk", sorted_blob)])
+        status, _headers, _raw = self.call(restarted, "/api/sort/review", body,
+                                          ctype=ctype)
+        self.assertEqual(status, 200)
+        events = [json.loads(line) for line in
+                  (state / sorter.REVIEW_JOURNAL).read_text().splitlines()]
+        commits = [e for e in events if e["event"] == "commit"]
+        self.assertEqual(len(commits), 1)
+        self.assertEqual(commits[0]["mode"], "mihon")
+        self.assertEqual(commits[0]["job"], job)
 
     def test_mihon_staging_is_remembered_by_job(self):
         port = self.start_slot()

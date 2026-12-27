@@ -2836,7 +2836,7 @@ def _slot_classify(fields, files, base, ruleset, work_dir):
     }
 
 
-def _slot_review(fields, files, work_dir, reject_bucket):
+def _slot_review(fields, files, work_dir, reject_bucket, journal_dir=None):
     backup_file = next((path for _name, path in files), None)
     if backup_file is None:
         raise SlotError("a backup file part is required")
@@ -2865,6 +2865,13 @@ def _slot_review(fields, files, work_dir, reject_bucket):
         raise SlotError(stderr.getvalue().strip() or f"review failed ({exc.code})") from exc
     summary = {"answers": len(answers.truth),
                "targets": sorted(set(answers.buckets.values()))}
+    if journal_dir is not None and answers.truth:
+        rows = [{"id": str(key), "from": None, "to": bucket}
+                for key, bucket in (answers.buckets or {}).items()]
+        journal_append(journal_dir, "commit", mode="mihon",
+                       job=str(fields.get("job") or ""),
+                       asked=len(answers.truth),
+                       changes=rows or None)
     if not out_path.is_file():
         # Nothing was parked for review — hand the input back unchanged so a caller
         # can loop "sort, ask, review" without special-casing an empty queue.
@@ -2907,7 +2914,12 @@ REVIEW_HTML = """<!doctype html>
  footer { padding:6px 14px; color:#8d97a6; font-size:12px; display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
  .bar { height:6px; background:#222833; border-radius:3px; overflow:hidden; flex:1; min-width:120px; }
  .bar > i { display:block; height:100%; background:#3d8a63; width:0; }
- .err { color:#e08b8b; }
+ .events { font-size:12px; color:#9aa4b2; max-height:190px; overflow:auto; }
+.events div { padding:3px 4px; border-bottom:1px solid #21262e; }
+.events .t { color:#6b7684; margin-right:6px; font-variant-numeric:tabular-nums; }
+.events .n { color:#cdd6e2; }
+.events .local { color:#8d97a6; font-style:italic; }
+.err { color:#e08b8b; }
  .ok { color:#7fd6a6; }
  .hidden { display:none !important; }
 </style></head><body>
@@ -2944,6 +2956,9 @@ REVIEW_HTML = """<!doctype html>
     <div class="list">
       <div id="destinations" class="group"><h3>Move selected to</h3><div class="staged" id="chips"></div></div>
       <div id="stagedGroups"></div>
+      <div id="historyBox" class="group hidden"><h3>What I already decided
+        <span id="historyCount" class="meta"></span></h3>
+        <div id="history" class="events"></div></div>
     </div>
   </section>
 </main>
@@ -2955,7 +2970,7 @@ REVIEW_HTML = """<!doctype html>
 <script>
 const $ = (id) => document.getElementById(id);
 const state = { mode: "mihon", queue: null, items: [], staged: [], selected: new Set(),
-                backup: null, job: null, out: "", rules: "" };
+                backup: null, job: null, out: "", rules: "", local: [] };
 const escapeHtml = (text) => String(text == null ? "" : text)
   .replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
@@ -2975,15 +2990,70 @@ function setStatus(text, cls) {
   $("status").className = cls || "";
 }
 
+function shortId(id) {
+  const text = String(id || "");
+  const parts = text.split(/[\\/]/);
+  return parts[parts.length - 1] || text;
+}
+
+function describe(record) {
+  const changes = record.changes || [];
+  const n = changes.length;
+  const sample = changes.slice(0, 2)
+    .map((c) => shortId(c.id) + (c.to ? " \u2192 " + c.to : " \u21a9 back"))
+    .join(", ");
+  if (record.event === "commit") {
+    if (record.dry) return "dry run over " + (record.asked || n) + " item(s)";
+    const bits = ["moved", "kept", "rejected", "skipped"]
+      .filter((key) => record[key]).map((key) => record[key] + " " + key);
+    return "finished" + (bits.length ? ": " + bits.join(", ") : "")
+      + (n ? " \u00b7 " + n + " item(s)" : "");
+  }
+  if (record.event === "stage") {
+    return (record.staged != null ? record.staged + " staged" : n + " changed")
+      + (sample ? ": " + sample : "");
+  }
+  return record.event;
+}
+
+function stamp(value) {
+  const text = String(value || "");
+  const time = text.slice(11, 19);
+  return time || text;
+}
+
+function renderHistory() {
+  const server = (state.queue && state.queue.journal) || [];
+  const rows = state.local.concat(server).slice(0, 14);
+  $("historyBox").classList.toggle("hidden", !rows.length);
+  $("historyCount").textContent = rows.length ? "(" + rows.length + ")" : "";
+  $("history").innerHTML = rows.map((record) =>
+    '<div><span class="t">' + escapeHtml(stamp(record.t)) + "</span>"
+    + '<span class="n' + (record.local ? " local" : "") + '">'
+    + escapeHtml(describe(record)) + "</span></div>").join("");
+}
+
+function noteLocal(text) {
+  state.local.unshift({ t: new Date().toISOString(), local: true,
+                        changes: [{ id: text, to: null }] });
+  state.local = state.local.slice(0, 8);
+}
+
 function saveStaged() {
   try { localStorage.setItem(storeKey(), JSON.stringify(state.staged)); } catch (e) {}
   // also remember it server-side, so a browser crash is not the only memory
   if (state.mode === "media" && state.out) {
     fetch("/api/media/stage", { method: "POST", headers: headers({"Content-Type": "application/json"}),
-      body: JSON.stringify({ out: state.out, staged: state.staged }) }).catch(() => {});
+      body: JSON.stringify({ out: state.out, staged: state.staged }) })
+      .then((response) => response.json())
+      .then((data) => { if (data.journal) { state.queue = state.queue || {}; state.queue.journal = data.journal; renderHistory(); } })
+      .catch(() => {});
   } else if (state.mode === "mihon" && state.job) {
     fetch("/api/review/stage", { method: "POST", headers: headers({"Content-Type": "application/json"}),
-      body: JSON.stringify({ job: state.job, staged: state.staged }) }).catch(() => {});
+      body: JSON.stringify({ job: state.job, staged: state.staged }) })
+      .then((response) => response.json())
+      .then((data) => { if (data.journal) { state.queue = state.queue || {}; state.queue.journal = data.journal; renderHistory(); } })
+      .catch(() => {});
   }
   render();
 }
@@ -3022,6 +3092,7 @@ async function load() {
     }
     state.items = state.queue.items || [];
     state.selected.clear();
+    state.local = [];
     restoreStaged();
     render();
     const resumed = state.staged.length ? " (" + state.staged.length + " staged restored)" : "";
@@ -3076,6 +3147,7 @@ function render() {
   $("progress").style.width = Math.round(100 * state.staged.length / total) + "%";
   $("progressText").textContent = state.items.length
     ? state.staged.length + "/" + state.items.length + " staged" : "";
+  renderHistory();
   const hasSelection = state.selected.size > 0 || state.staged.length > 0;
   ["keep", "next", "reject", "finish"].forEach((id) => { $(id).disabled = !hasSelection; });
   $("load").disabled = false;
@@ -3102,11 +3174,13 @@ function stage(destination) {
   }));
   state.selected.clear();
   setStatus(chosen.length + " staged for " + bucket);
+  noteLocal("staged " + chosen.length + " \u2192 " + bucket + " (not committed)");
   saveStaged();
 }
 
 function unstage(id) {
   state.staged = state.staged.filter((entry) => entry.id !== id);
+  noteLocal("took " + shortId(id) + " back (not committed)");
   saveStaged();
 }
 
@@ -3156,8 +3230,9 @@ async function finish() {
         body: JSON.stringify({ out: state.out, answers: answers(), on_reject: "next" }) });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || ("HTTP " + response.status));
+      if (data.journal) { state.queue = state.queue || {}; state.queue.journal = data.journal; }
       setStatus("moved: " + (data.moved || 0) + ", kept: " + (data.kept || 0)
-        + ", remaining: " + (data.remaining || 0), "ok");
+        + ", still pending: " + (data.remaining || 0), "ok");
     }
     state.staged = [];
     try { localStorage.removeItem(storeKey()); } catch (e) {}
@@ -3246,6 +3321,50 @@ def cmd_serve(args):
     jobs = OrderedDict()          # sorted-backup digest -> sort summary (bounded)
 
     media_roots = [Path(p).expanduser().resolve() for p in (args.media_root or [])]
+    session_dir = Path(args.session_dir).expanduser() if args.session_dir else None
+    if session_dir is not None:
+        try:
+            session_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            warn(f"cannot use --session-dir {session_dir}: {exc}")
+            session_dir = None
+
+    def _job_slug(job):
+        text = str(job or "")
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,96}", text):
+            return text
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def mihon_staged(job):
+        """Staged Mihon answers on disk, keyed by the sorted-backup digest.
+
+        The job cache dies with the process; a re-sort of the same backup produces the
+        same digest, so this is what makes the pane resume after a slot restart.
+        """
+        if session_dir is None or not job:
+            return []
+        path = session_dir / f"stage-{_job_slug(job)}.json"
+        if not path.is_file():
+            return []
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        staged = payload.get("staged") if isinstance(payload, dict) else None
+        return staged if isinstance(staged, list) else []
+
+    def save_mihon_staged(job, staged):
+        if session_dir is None or not job:
+            return False
+        path = session_dir / f"stage-{_job_slug(job)}.json"
+        try:
+            atomic_write_bytes(path, json.dumps(
+                {"job": job, "staged": staged, "updated": now_iso()},
+                ensure_ascii=False).encode("utf-8"))
+        except OSError as exc:
+            warn(f"could not save staged Mihon answers: {exc}")
+            return False
+        return True
 
     def checked_root(raw):
         """Media routes touch real folders on the operator host; keep them inside
@@ -3278,8 +3397,15 @@ def cmd_serve(args):
         staged = payload.get("staged")
         if not isinstance(staged, list):
             raise SlotError("staged must be a JSON array")
-        write_session(root, staged=staged[:2000])
-        return {"staged": len(staged)}
+        before = (read_session(root) or {}).get("staged") or []
+        staged = staged[:2000]
+        changes = staged_changes(before, staged)
+        write_session(root, staged=staged)
+        if changes:
+            journal_append(root, "stage", mode="media", staged=len(staged),
+                           changes=changes)
+        return {"staged": len(staged), "review": changes and "staged" or "unchanged",
+                "journal": read_journal(root, limit=50)}
 
     def slot_media_review(payload):
         root = checked_root(payload.get("out"))
@@ -3295,7 +3421,8 @@ def cmd_serve(args):
             dry_run=bool(payload.get("dry_run")),
             rules_path=payload.get("rules"))
         queue = media_review_queue(root, ruleset_now("media"))
-        return {**stats, "remaining": queue["pending"], "session": queue["session"]}
+        return {**stats, "remaining": queue["pending"], "session": queue["session"],
+                "staged": queue["staged"], "journal": queue["journal"]}
 
     def slot_stage_mihon(payload):
         job = str(payload.get("job") or "").strip()
@@ -3303,11 +3430,20 @@ def cmd_serve(args):
         if not isinstance(staged, list):
             raise SlotError("staged must be a JSON array")
         entry = jobs.get(job)
-        if entry is None:
+        if entry is None and session_dir is None:
             raise SlotError("unknown job — sort the backup in this slot first, or keep "
-                            "the staged list client-side")
-        entry["staged"] = staged[:2000]
-        return {"job": job, "staged": len(staged)}
+                            "the staged list client-side, or run with --session-dir")
+        previous = (entry or {}).get("staged") or mihon_staged(job) or []
+        staged = staged[:2000]
+        if entry is not None:
+            entry["staged"] = staged
+        saved = save_mihon_staged(job, staged)
+        changes = staged_changes(previous, staged)
+        if changes and session_dir is not None:
+            journal_append(session_dir, "stage", mode="mihon", job=job,
+                           staged=len(staged), changes=changes)
+        return {"job": job, "staged": len(staged), "saved": saved,
+                "journal": read_journal(session_dir, limit=50) if session_dir else []}
 
     def slot_queue(fields, files, cache):
         """Pending review items for a batch/trade-window UI — never a model call."""
@@ -3335,6 +3471,14 @@ def cmd_serve(args):
                 reject_bucket=(fields.get("reject_bucket") or args.reject_bucket
                                or ruleset.default_bucket))
             queue["source"] = "backup"
+        if not queue.get("staged"):
+            resumed = mihon_staged(digest)
+            if resumed:
+                queue["staged"] = resumed
+                queue["resumed"] = True
+        if session_dir is not None:
+            queue["journal"] = read_journal(session_dir, limit=50)
+            queue["journal_path"] = str(session_dir / REVIEW_JOURNAL)
         return queue
 
     configured = bool(args.url or os.environ.get("KCPP_URL")
@@ -3509,7 +3653,8 @@ def cmd_serve(args):
                     self._json(200, slot_queue(fields, files, jobs))
                 else:
                     out_path, summary = _slot_review(fields, files, work_dir,
-                                                     args.reject_bucket)
+                                                     args.reject_bucket,
+                                                     journal_dir=session_dir)
                     self._bytes(out_path, "reviewed.tachibk", summary)
             except SlotError as exc:
                 self._json(400, {"error": str(exc)})
@@ -3819,6 +3964,7 @@ def review_media(root, answers=None, args=None):
     on_reject = (getattr(args, "on_reject", None) or "next").lower()
     slugs = SlugRegistry()
     moves = {}
+    decisions = []
     manifest_path = getattr(args, "manifest", None) or root / MANIFEST_NAME
     limit = getattr(args, "limit", None) or 0
     for path in files:
@@ -3840,6 +3986,11 @@ def review_media(root, answers=None, args=None):
         candidates = candidate_buckets(ruleset, decision, probe, stem)
         question = review_question(decision)
         answer = _answered(str(path), answers, args)
+        if answer is None and getattr(args, "skip_unanswered", False):
+            # A human reviewed *some* items and pressed Finish: the rest are still
+            # questions, not decisions. Leave them parked so the pane can resume.
+            stats["unasked"] = stats.get("unasked", 0) + 1
+            continue
         if answer is None and getattr(args, "no_prompt", False):
             answer = True                      # unattended: keep, and say so
             stats["unanswered"] = stats.get("unanswered", 0) + 1
@@ -3886,6 +4037,8 @@ def review_media(root, answers=None, args=None):
             continue
         moves[str(path)] = str(final)
         kept = bool(answer) and target_bucket is None
+        decisions.append({"id": str(path), "name": path.name, "from": bucket,
+                          "to": None if kept else final.parent.name})
         stats["kept" if kept else "rejected"] += 1
         if not kept:
             stats["moved"] += 1
@@ -3899,6 +4052,14 @@ def review_media(root, answers=None, args=None):
                                      "at": now_iso()},
                                     ensure_ascii=False) + "\n")
     changed = _rewrite_manifest_paths(manifest_path, moves)
+    if getattr(args, "dry_run", False):
+        journal_append(root, "commit", mode="media", dry=True,
+                       asked=stats["asked"], changes=decisions)
+    else:
+        journal_append(root, "commit", mode="media",
+                       asked=stats["asked"], kept=stats["kept"],
+                       moved=stats["moved"], rejected=stats["rejected"],
+                       skipped=stats["skipped"], changes=decisions)
     if not getattr(args, "dry_run", False):
         info("")
         rejected = (f", {stats['moved']} re-bucketed" if stats["moved"] else "")
@@ -4097,15 +4258,27 @@ def _session_path(root):
 
 
 def read_session(root):
-    """Last staged/committed actions for a review folder (crash resume)."""
+    """Last staged/committed actions for a review folder (crash resume).
+
+    The snapshot is a cache: if it is missing, unreadable, or simply does not carry a
+    ``staged`` list (an older run, or a crash between the journal write and the
+    rename), the staged list is replayed from ``review-journal.jsonl`` instead.
+    """
     path = _session_path(root)
-    if not path.is_file():
-        return {}
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
+    payload = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            loaded = {}
+        if isinstance(loaded, dict):
+            payload = loaded
+    if "staged" not in payload:
+        rebuilt = replay_staged(root)
+        if rebuilt:
+            payload["staged"] = rebuilt
+            payload["replayed"] = True
+    return payload
 
 
 def write_session(root, staged=None, committed=None):
@@ -4122,6 +4295,119 @@ def write_session(root, staged=None, committed=None):
     except OSError as exc:
         warn(f"could not save the review session: {exc}")
     return payload
+
+
+REVIEW_JOURNAL = "review-journal.jsonl"
+JOURNAL_ROTATED = "review-journal.1.jsonl"
+JOURNAL_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _journal_path(root):
+    return Path(root) / REVIEW_JOURNAL
+
+
+def journal_append(root, event, **fields):
+    """Append-only record of the *whole* manual pass, staged or committed.
+
+    A snapshot says where things stand now; this says how they got there, which is
+    what a person needs after an interruption ("what did I already decide?"). The
+    file is plain JSON lines so `tail -f` is a valid way to watch a review.
+    """
+    record = {"t": now_iso(), "event": str(event)}
+    for key, value in fields.items():
+        if value in (None, "", [], {}):
+            continue
+        record[key] = value
+    path = _journal_path(root)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if path.stat().st_size > JOURNAL_MAX_BYTES:
+                path.replace(path.with_name(JOURNAL_ROTATED))
+        except OSError:
+            pass
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        warn(f"could not append to the review journal: {exc}")
+        return None
+    return record
+
+
+def read_journal(root, limit=200):
+    """The last ``limit`` journal records, oldest first; bad lines are skipped."""
+    path = _journal_path(root)
+    if not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    records = []
+    for line in lines[-max(1, int(limit or 1)):]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def _entry_id(entry):
+    if isinstance(entry, dict):
+        return str(entry.get("id") or entry.get("key") or entry.get("path")
+                   or entry.get("name") or entry.get("title") or "")
+    return str(entry or "")
+
+
+def staged_changes(before, after):
+    """Only what a stage/unstage click actually changed, so the journal stays readable."""
+    was = {_entry_id(e): (e.get("bucket") if isinstance(e, dict) else None)
+           for e in (before or [])}
+    now = {_entry_id(e): (e.get("bucket") if isinstance(e, dict) else None)
+           for e in (after or [])}
+    changes = []
+    for key, bucket in now.items():
+        if key and was.get(key) != bucket:
+            changes.append({"id": key, "from": was.get(key), "to": bucket})
+    for key, bucket in was.items():
+        if key and key not in now:
+            changes.append({"id": key, "from": bucket, "to": None})
+    return changes
+
+
+def replay_staged(root):
+    """Rebuild the staged list from the journal alone — the snapshot is just a cache."""
+    staged = {}
+    for record in read_journal(root, limit=JOURNAL_MAX_BYTES):
+        event = record.get("event")
+        if event in ("stage", "unstage"):
+            for change in record.get("changes") or []:
+                if not isinstance(change, dict):
+                    continue
+                key = str(change.get("id") or "")
+                if not key:
+                    continue
+                if change.get("to"):
+                    staged[key] = change["to"]
+                else:
+                    staged.pop(key, None)
+        elif event == "commit" and not record.get("dry"):
+            for change in record.get("changes") or []:
+                if not isinstance(change, dict):
+                    continue
+                key = str(change.get("id") or "")
+                name = str(change.get("name") or (Path(key).name if key else ""))
+                # staged ids are whatever the client sent (usually the full path);
+                # a commit knows the path *and* the file name, so match on either.
+                for staged_key in [k for k in staged
+                                   if k == key or (name and Path(k).name == name)]:
+                    staged.pop(staged_key, None)
+    return [{"id": key, "bucket": bucket} for key, bucket in staged.items()]
 
 
 def media_review_queue(out_dir, ruleset=None):
@@ -4161,8 +4447,11 @@ def media_review_queue(out_dir, ruleset=None):
         "reject_bucket": REJECT_DIR,
         "items": items,
         "staged": session.get("staged") or [],
+        "resumed": bool(session.get("replayed")),
         "committed": len(session.get("committed") or []),
         "session": str(_session_path(root)),
+        "journal": read_journal(root, limit=50),
+        "journal_path": str(_journal_path(root)),
     }
 
 
@@ -4172,14 +4461,25 @@ def media_apply_answers(out_dir, rows, ruleset=None, on_reject="next",
     root = Path(out_dir).expanduser()
     answers = Answers.from_rows(rows)
     args = argparse.Namespace(
-        yes=False, no=False, no_prompt=True, dry_run=dry_run, limit=None,
+        yes=False, no=False, no_prompt=True, skip_unanswered=True,
+        dry_run=dry_run, limit=None,
         manifest=None, reject_bucket=reject_bucket, on_reject=on_reject,
         rules=rules_path or None)
+    before = (read_session(root) or {}).get("staged") or []
     stats = review_media(root, answers, args)
     if not dry_run:
         committed = [{"key": key, "bucket": value}
                      for key, value in (answers.truth or {}).items()]
-        write_session(root, staged=[], committed=committed)
+        answered = set()
+        for key in (answers.truth or {}):
+            answered.add(str(key))
+            answered.add(Path(str(key)).name)
+        # Only what this commit answered leaves the pane; anything staged for a
+        # later pass stays staged (a Finish can be narrower than the selection).
+        left = [entry for entry in before
+                if _entry_id(entry) not in answered
+                and Path(_entry_id(entry)).name not in answered]
+        write_session(root, staged=left, committed=committed)
     return stats
 
 
@@ -4385,6 +4685,10 @@ def build_parser():
     serve.add_argument("--media-root", action="append", default=None, metavar="DIR",
                        help="allow the media review routes (two-pane batching over a sorted "
                             "folder) only inside this directory; repeatable. Off by default.")
+    serve.add_argument("--session-dir", metavar="DIR",
+                       help="where the slot keeps resumable Mihon review state "
+                            "(review-journal.jsonl + stage-<job>.json); without it only "
+                            "the browser copy survives a restart")
     serve.add_argument("--url", help="KoboldCpp endpoint for classify/sort (default: probe)")
     serve.add_argument("--api-key", help="Bearer token for the endpoint")
     serve.add_argument("--max-upload-mb", type=int, default=256)
