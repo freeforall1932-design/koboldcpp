@@ -58,18 +58,11 @@ class TestEstimateRender(unittest.TestCase):
             est["time_estimate"]["estimated_seconds_range"])
         self.assertIn("NOT", est["time_estimate"]["basis"])
 
-    def test_tall_strip_without_slicing_cautions(self):
-        est = estimate_render(kind="image", width=800, height=12000,
-                              scale_factor=2, learned=True)
-        self.assertNotEqual(est["verdict"], "likely_ok")
-        self.assertTrue(any("strip_height" in r for r in est["reasons"]))
-        sliced = estimate_render(kind="image", width=800, height=12000,
-                                 scale_factor=2, learned=True,
-                                 strip_height=2048)
-        # Slicing bounds what one invocation holds (a band, not the
-        # whole strip): caution remains, likely_to_fail does not.
-        self.assertEqual(sliced["verdict"], "caution")
-        self.assertEqual(sliced["vram_risk"], "moderate")
+    def test_still_image_kind_is_gone(self):
+        # Still images live in manga-picture-upscale; the estimate engine
+        # is video-only, so the removed image knobs must not resurface.
+        with self.assertRaises(TypeError):
+            estimate_render(kind="image")
 
     def test_unknown_probe_stays_unknown(self):
         est = estimate_render()

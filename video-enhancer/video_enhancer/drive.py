@@ -28,7 +28,7 @@ What actually processes a job, in order of honesty about capability:
   named RIFE model (asking for both is a 400 too).
 
 Uploads may also carry ``content_type``
-(auto|anime|live-action|manga|manhwa — drives the model
+(auto|anime|live-action — drives the model
 recommendations in ``runbook.MODEL_RECOMMENDATIONS``), a named
 ``upscale_model`` (honoured only where it can actually run: RVE
 backend for video, or an operator ``{model}`` template for images —
@@ -170,15 +170,14 @@ def parse_multipart(rfile, length: int, boundary: bytes, dest_path,
                     raw_name = file_m.group(1)
                     filename = Path(raw_name).name or None
                     if filename:
-                        spool.seek(body_start)
-                        left = body_end - body_start
+                        # Copy out of the mmap slice in bounded chunks:
+                        # re-reading the spool file object would be a
+                        # second pass over the same bytes.
+                        view = memoryview(data)[body_start:body_end]
                         with open(dest_path, "wb") as out:
-                            while left > 0:
-                                chunk = spool.read(min(64 * 1024, left))
-                                if not chunk:
-                                    break
-                                out.write(chunk)
-                                left -= len(chunk)
+                            for off in range(0, len(view), 64 * 1024):
+                                out.write(view[off:off + 64 * 1024])
+                        view.release()
                 else:
                     fields[name] = data[body_start:body_end].decode(
                         "utf-8", errors="replace")
@@ -248,13 +247,11 @@ class DriveThru:
 
     def __init__(self, *, jobs_dir=None,
                  max_upload_bytes=DEFAULT_MAX_UPLOAD_BYTES,
-                 upscale_command=None, backend_py=None, models_dir=None,
-                 ffmpeg=None):
+                 backend_py=None, models_dir=None, ffmpeg=None):
         self.root = Path(jobs_dir) if jobs_dir else \
             Path(tempfile.mkdtemp(prefix="rve-jobs-"))
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_upload_bytes = int(max_upload_bytes)
-        self.upscale_command = upscale_command
         self.backend_py = backend_py
         self.models_dir = models_dir
         self._ffmpeg_arg = ffmpeg
@@ -371,7 +368,6 @@ class DriveThru:
             },
             "rve_backend": self.backend_py,
             "rve_configured": bool(self.backend_py),
-            "upscale_command_configured": bool(self.upscale_command),
             "max_upload_bytes": self.max_upload_bytes,
             "concurrent_jobs": 1,
             "jobs_dir": str(self.root),
@@ -563,12 +559,6 @@ class DriveThru:
                     "rve for the combined RVE path, or drop the "
                     "upscale_model for the FFmpeg template (lanczos scale)")
             self._validate_video_upscale_model(job)
-            f = job.fields
-            if job.fields["content_type"] in ("manga", "manhwa"):
-                job.warnings.append(
-                    f"content_type {job.fields['content_type']!r} "
-                    "describes still images; for video use 'anime' — "
-                    "continuing with the video fields as given")
 
     def _upscale_model_field(self, job: Job) -> str:
         """Validated upscale_model filename or ``"none"``."""
@@ -656,7 +646,6 @@ class DriveThru:
             f.get("upscale_model")) or f.get("scale") or 1
         try:
             job.estimate = est_mod.estimate_render(
-                kind=job.kind,
                 width=probe.get("width"), height=probe.get("height"),
                 fps=enc.parse_frame_rate(probe.get("r_frame_rate")),
                 duration_seconds=probe.get("duration_seconds"),
@@ -665,8 +654,7 @@ class DriveThru:
                 interpolation_mode=mode,
                 learned=learned,
                 encoder=str(f.get("video_encoder") or "libx264"),
-                content_type=str(f.get("content_type") or "auto"),
-                strip_height=f.get("strip_height"))
+                content_type=str(f.get("content_type") or "auto"))
         except Exception:  # an estimate must never block the job
             job.estimate = None
             return

@@ -61,7 +61,8 @@
       "comparison": "equal",
       "video_ui": [],
       "manga_ui": [],
-      "adaptation": "No UI control; both slots answer CORS preflight."
+      "adaptation": "Same allowlist helper on both sides: '*' when open, echo only allowlisted origins.",
+      "source_symbol": "cors_origin_value"
     }
   ],
   "domain_exclusions": {

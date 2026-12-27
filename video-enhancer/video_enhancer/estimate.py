@@ -62,7 +62,7 @@ def _num(value):
         return None
 
 
-def estimate_render(*, kind: str = "video", width=None, height=None,
+def estimate_render(*, width=None, height=None,
                     fps=None, duration_seconds=None,
                     scale_factor=1, interpolate_factor=1,
                     interpolation_mode: str = "none",
@@ -70,7 +70,6 @@ def estimate_render(*, kind: str = "video", width=None, height=None,
                     backend: str = "pytorch",
                     encoder: str = "libx264",
                     content_type: str = "auto",
-                    strip_height=None,
                     target_vram_gb: float = TARGET_T4_VRAM_GB,
                     target_label: str = TARGET_T4_LABEL) -> dict:
     """Estimate workload + crash risk for one job (heuristic; see module).
@@ -90,16 +89,11 @@ def estimate_render(*, kind: str = "video", width=None, height=None,
     out_w = int(w * scale) if w else None
     out_h = int(h * scale) if h else None
     out_mp = (out_w * out_h / 1e6) if (out_w and out_h) else None
-    # What one model invocation actually holds: a whole video frame, or
-    # one sliced band for a tall still (strip_height × scale rows).
+    # What one model invocation actually holds: one output video frame.
     model_mp = out_mp
-    if kind == "image" and strip_height and w:
-        model_mp = (w * scale) * (int(strip_height) * scale) / 1e6
     out_fps = (fps_f * interp_factor) if (fps_f and mode != "none") else fps_f
 
     frames_in = int(round(fps_f * dur_f)) if (fps_f and dur_f) else None
-    if kind == "image":
-        frames_in = 1
     frames_out = (frames_in * interp_factor) if frames_in else None
     total_mpix = (frames_out * out_mp) if (frames_out and out_mp) else None
 
@@ -132,11 +126,6 @@ def estimate_render(*, kind: str = "video", width=None, height=None,
                      "interpolation + upscale in one pass at ≥1080p output: "
                      "heaviest combined load; consider splitting into two "
                      "jobs if it OOMs")
-    if kind == "image" and h and h >= 4000 and not strip_height:
-        escalate("caution",
-                 f"input is {int(h)}px tall and no strip_height slicing is "
-                 "set — whole-strip upscaling is the documented manhwa "
-                 "OOM path; slice into bands")
     if total_mpix is not None and total_mpix > 250_000:
         escalate("likely_to_fail",
                  f"~{total_mpix:,.0f} output megapixels total — at "
@@ -195,10 +184,6 @@ def estimate_render(*, kind: str = "video", width=None, height=None,
         lo = frames_out * out_w * out_h * 0.05 / 8 / 1e9
         hi = frames_out * out_w * out_h * 0.25 / 8 / 1e9
         est_output_gb = [round(lo, 3), round(hi, 3)]
-    elif kind == "image" and out_w and out_h:
-        # Lossless-ish stills: roughly 1–4 bytes per output pixel.
-        est_output_gb = [round(out_w * out_h * 1 / 1e6, 3),
-                         round(out_w * out_h * 4 / 1e6, 3)]
 
     # -- time (template portion only; learned inference excluded) ----------
     time_estimate: dict = {
@@ -232,7 +217,6 @@ def estimate_render(*, kind: str = "video", width=None, height=None,
         vram_risk = "low"
 
     return {
-        "kind": kind,
         "target": target_label,
         "target_vram_gb": target_vram_gb,
         "verdict": verdict,

@@ -113,6 +113,10 @@ class TestSlot(unittest.TestCase):
         self.assertEqual(payload["slot"], "manga-picture-upscale")
         self.assertFalse(payload["models_bundled"])
         self.assertIn("Access-Control-Allow-Origin", headers)
+        # A caller's Origin is never reflected (wildcard by default).
+        _, plain, _ = request(self.base, "GET", "/api/extra/version",
+                              headers={"Origin": "https://evil.example"})
+        self.assertEqual(plain["Access-Control-Allow-Origin"], "*")
         status, _, raw = request(self.base, "GET", "/api/models", headers=self.auth)
         self.assertEqual(status, 200)
         self.assertIn("up2x-latest-conservative.pth",
@@ -246,6 +250,37 @@ class TestSlot(unittest.TestCase):
         self.assertNotIn("interpolate_models", payload)
         self.assertFalse(payload["capabilities"]["video_encoding"])
         self.assertFalse(payload["capabilities"]["video_interpolation"])
+
+
+class TestCorsAllowlist(unittest.TestCase):
+    """cors_origins turns the wildcard into a strict allowlist."""
+
+    @classmethod
+    def setUpClass(cls):
+        from manga_picture_upscale.server import MangaPictureUpscaleSlot
+        cls.slot = MangaPictureUpscaleSlot(
+            host="127.0.0.1", port=0,
+            cors_origins=("https://ok.example",)).start()
+        cls.base = cls.slot.base_url
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.slot.stop()
+
+    def test_allowed_origin_is_echoed(self):
+        status, headers, _ = request(
+            self.base, "GET", "/api/extra/version",
+            headers={"Origin": "https://ok.example"})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Access-Control-Allow-Origin"],
+                         "https://ok.example")
+
+    def test_other_origin_gets_no_allow_header(self):
+        status, headers, _ = request(
+            self.base, "GET", "/api/extra/version",
+            headers={"Origin": "https://evil.example"})
+        self.assertEqual(status, 200)
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
 
 
 if __name__ == "__main__":

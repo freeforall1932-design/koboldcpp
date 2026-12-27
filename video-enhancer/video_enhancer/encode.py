@@ -398,7 +398,14 @@ def build_rve_command(
         cmd += [
             "--interpolate_model",
             f"{models_dir}/{runbook.model_filename(interpolate)}",
-            "--interpolate_factor", str(plan.get("interpolate_factor", 2)),
+        ]
+        # Only pass a factor the plan actually names: silently defaulting to
+        # ×2 would double the frames of a plan that never asked to
+        # interpolate. The backend's own default applies when omitted.
+        factor = plan.get("interpolate_factor")
+        if factor is not None:
+            cmd += ["--interpolate_factor", str(factor)]
+        cmd += [
             "--scene_detect_method",
             str(plan.get("scene_detect_method") or "pyscenedetect"),
             "--scene_detect_threshold",
@@ -685,9 +692,11 @@ def _run(argv, timeout=120):
 
 def probe_ffmpeg(ffmpeg) -> dict:
     """Report which of the template's encoders *ffmpeg* actually has."""
-    relevant = sorted(set(PRESET_TO_FFMPEG_ENCODER.values())
-                      | set(AUDIO_PRESET_TO_FFMPEG_ENCODER.values())
-                      - {"copy"})
+    relevant = sorted(
+        (set(PRESET_TO_FFMPEG_ENCODER.values())
+         | set(AUDIO_PRESET_TO_FFMPEG_ENCODER.values())
+         | set(SUBTITLE_PRESET_TO_FFMPEG_ENCODER.values()))
+        - {"copy"})
     report = {"ffmpeg": str(ffmpeg), "available": False,
               "encoders": {name: False for name in relevant}}
     try:

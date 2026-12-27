@@ -34,14 +34,13 @@ PLAN_KEYS = {
     "scene_detect_method", "scene_detect_threshold",
     "output_container", "free_disk_gb", "output_size_gb", "is_4k",
     "two_gpu", "expected_parts", "nvenc_ok",
-    "strip_height", "overlap", "upscale_command",
     "input_width", "input_height", "model_sha256",
 }
 _KNOWN_TOP = {"schema_version", "slot", "plan"}
 _KNOWN_NESTED = {
     "slot": {"host", "port", "token", "note",
-             "jobs_dir", "max_upload_mb", "upscale_command",
-             "backend_py", "models_dir"},
+             "jobs_dir", "max_upload_mb",
+             "backend_py", "models_dir", "cors_origin"},
     "plan": PLAN_KEYS,
 }
 
@@ -99,7 +98,7 @@ def load_slot_defaults(path: Path | str) -> dict[str, Any]:
         if not isinstance(slot["token"], str):
             raise ConfigError("slot.token must be a string")
         defaults["token"] = slot["token"] or None
-    for key in ("jobs_dir", "upscale_command", "backend_py", "models_dir"):
+    for key in ("jobs_dir", "backend_py", "models_dir"):
         if key in slot:
             if not isinstance(slot[key], str) or not slot[key]:
                 raise ConfigError(f"slot.{key} must be a non-empty string")
@@ -110,6 +109,15 @@ def load_slot_defaults(path: Path | str) -> dict[str, Any]:
                 or cap <= 0:
             raise ConfigError("slot.max_upload_mb must be a positive number")
         defaults["max_upload_mb"] = float(cap)
+    if "cors_origin" in slot:
+        origins = slot["cors_origin"]
+        if isinstance(origins, str):
+            origins = [origins]
+        if not isinstance(origins, list) or not origins \
+                or not all(isinstance(o, str) and o for o in origins):
+            raise ConfigError("slot.cors_origin must be a non-empty list "
+                              "of origin strings")
+        defaults["cors_origin"] = list(origins)
     return defaults
 
 

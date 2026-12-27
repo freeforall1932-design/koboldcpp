@@ -78,6 +78,24 @@ VERSION = "0.1.0"
 SLOT_NAME = "video-enhancer"
 MAX_BODY_BYTES = 1 * 1024 * 1024  # 1 MB JSON cap → 413
 
+def cors_origin_value(origin, allowed=()):
+    """Access-Control-Allow-Origin value for one request.
+
+    With no allowlist the value is ``"*"``: the API is token-gated and no
+    response ever sets Access-Control-Allow-Credentials, so a wildcard
+    grants nothing a same-origin page could not already read. When the
+    operator passes ``--cors-origin`` only those exact origins are echoed;
+    every other origin gets no allow header, so the browser blocks the read.
+    Never reflect an arbitrary Origin back — that turns every website into
+    an allowed caller.
+    """
+    if not allowed:
+        return "*"
+    if origin and origin in allowed:
+        return origin
+    return ""
+
+
 _CORS_HEADERS = {
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers":
@@ -92,8 +110,7 @@ _PLAN_FIELDS = (
     "scene_detect_method", "scene_detect_threshold",
     "output_container", "free_disk_gb", "output_size_gb", "is_4k",
     "two_gpu", "expected_parts", "nvenc_ok",
-    "strip_height", "overlap", "upscale_command", "model_sha256",
-    "input_width", "input_height",
+    "model_sha256", "input_width", "input_height",
 )
 
 UI_HTML = """<!DOCTYPE html>
@@ -136,7 +153,7 @@ process uploads on this slot's host (see PLAN.md §10).</div>
 <main>
  <section class="card">
   <div class="hint">Plan builder = video plans (the template IS the mode now — no mode picker). This slot is video-only; for still images use the <code>manga-picture-upscale</code> package.</div>
-  <label>Content type (chooses the model family: anime ≠ live-action ≠ manga/manhwa stills)</label>
+  <label>Content type (chooses the model family: anime ≠ live-action)</label>
   <select id="content_type"></select>
   <label>Output quality (auto CRF/CQ per encoder — there is no bitrate to set)</label>
   <select id="quality"></select>
@@ -212,12 +229,11 @@ process uploads on this slot's host (see PLAN.md §10).</div>
    <option value="1" data-desc="1× — no size change. Best for: interpolation-only jobs (video). For pictures this copies as-is — pick 2×+ for the traditional path, or a learned model (its own magnification applies).">1×</option><option value="2" selected data-desc="2× — double width/height (e.g. 720p→1080p). Best for: most upscales — best quality/realism balance.">2×</option><option value="3" data-desc="3× — triple width/height (e.g. 480p→1440p). Best for: small/old sources; expect softer results and bigger files than 2×.">3×</option><option value="4" data-desc="4× — quadruple width/height (e.g. 480p→1080p+). Best for: tiny sources to large screens; slowest, largest files, most invented detail.">4×</option>
    </optgroup></select>
  <div id="driveScaleDesc" class="hint">2× — double width/height (e.g. 720p→1080p). Best for: most upscales — best quality/realism balance.</div>
- <label>Content type (anime/live-action/manga/manhwa — auto-suggests the model family below)</label><select id="driveContent" data-descout="driveContentDesc">
+ <label>Content type (anime/live-action — auto-suggests the model family below)</label><select id="driveContent" data-descout="driveContentDesc">
    <option value="auto" data-desc="auto — general defaults">auto</option>
    <option value="anime" data-desc="anime — cel animation (GMFSS/RIFE-4.22 + AnimeJaNai/ModernSpanimation)">anime</option>
    <option value="live-action" data-desc="live-action — real footage (RIFE-4.18/GIMMVFI + Nomos/BHI)">live-action</option>
-   <option value="manga" data-desc="manga — B&W pages, stills (sharp line-art models)">manga</option>
-   <option value="manhwa" data-desc="manhwa — colour webtoon strips, stills (slice with strip_height)">manhwa</option></select>
+</select>
  <div id="driveContentDesc" class="hint">auto — general defaults</div>
  <label>Learned upscale model (specific model for this content; needs a configured backend/upscaler on this slot — see backend line)</label>
  <select id="driveUpscaleModel"></select>
@@ -317,20 +333,6 @@ function checkDriveFileType(){
   hint.textContent=isImg?
     "Picture file in the video-only slot — pick a video file (use the manga-picture-upscale slot for pictures).":"";
 }
-// Manga/manhwa are still-image content types, so they are disabled
-// here (both the drive and plan-builder content picks); anime and
-// live-action stay available for art and live-action video.
-function gateContentOptions(){
-  ["driveContent","content_type"].forEach(id=>{
-    const sel=document.getElementById(id); if(!sel)return;
-    [...sel.options].forEach(o=>{
-      if(o.value==="manga"||o.value==="manhwa")o.disabled=true;
-    });
-    if(sel.value==="manga"||sel.value==="manhwa"){
-      sel.value="auto"; sel.dispatchEvent(new Event("change"));
-    }
-  });
-}
 async function api(path, body){
   const h={"Content-Type":"application/json"};
   const t=$("token").value.trim(); if(t) h["X-Video-Enhancer-Token"]=t;
@@ -393,7 +395,6 @@ $("encodeBtn").onclick=async()=>{
   // free_disk_gb_auto); prefilled once, still editable.
   const fdEl=$("free_disk_gb");
   if(fdEl&&j.free_disk_gb_auto!=null&&!fdEl.value)fdEl.value=Math.round(j.free_disk_gb_auto);
-  gateContentOptions();
   // Per-model detail cards (§21): what each model excels at, its
   // limits, and the direct download URL it loads from online.
   const __upDetail={}, __inDetail={};
@@ -518,16 +519,15 @@ $d("driveBtn").onclick=async()=>{
     const j=await r.json();
     if(!r.ok) throw new Error(j.error||r.status);
     // Content type auto-suggests the model family — but only sets a
-    // learned model when this slot can actually run one (backend for
-    // video, operator {model} command for images); otherwise the
-    // server would rightly refuse the upload.
+    // learned model when this slot can actually run one (an RVE backend);
+    // otherwise the server would rightly refuse the upload.
     $d("driveContent").onchange=ev=>{
       const rec=(j.model_recommendations||{})[ev.target.value];
       if(!rec) return;
       const set=(id,val)=>{const el=$d(id); if(el&&val&&
         [...el.options].some(o=>o.value===val)) el.value=val;};
-      if((j.rve_configured||j.upscale_command_configured)
-          &&rec.upscale_models) set("driveUpscaleModel",rec.upscale_models[0]);
+      if(j.rve_configured&&rec.upscale_models)
+        set("driveUpscaleModel",rec.upscale_models[0]);
       if(j.rve_configured&&rec.interpolate_models)
         set("interpolate_model",rec.interpolate_models[0]);
     };
@@ -543,7 +543,6 @@ $d("driveBtn").onclick=async()=>{
       +" · NVENC="+(j.nvenc_ok?"ok":"no (software fallback)")
       +" · RVE backend="+(j.rve_configured?j.rve_backend:"not configured")
       +" · ffmpeg interpolation="+(j.ffmpeg_minterpolate_available?"minterpolate available":"unavailable")
-      +" · image upscaler="+(j.upscale_command_configured?"operator command":"lanczos template")
       +" · upload cap "+Math.round(j.max_upload_bytes/1048576)+" MB · 1 job at a time";
   }catch(e){ $d("driveInfo").textContent="backend info unavailable (token?)"; }
 })();
@@ -593,8 +592,6 @@ function setVal(id,val){
 const PROFILES={
   anime:        {content:"anime",       scale:2, quality:"high",     interpMode:"ffmpeg", interpFactor:2},
   "live-action":{content:"live-action", scale:2, quality:"high",     interpMode:"ffmpeg", interpFactor:2},
-  manga:        {content:"manga",       scale:2, quality:"high",     interpMode:"none",   interpFactor:2},
-  manhwa:       {content:"manhwa",      scale:2, quality:"high",     interpMode:"none",   interpFactor:2},
   balanced:     {content:"auto",        scale:2, quality:"balanced", interpMode:"none",   interpFactor:2},
 };
 document.querySelectorAll("[data-profile]").forEach(btn=>{
@@ -778,10 +775,11 @@ class _Handler(BaseHTTPRequestHandler):
     def _send(self, code: int, body: bytes = b"", *,
               content_type: str = "application/json") -> None:
         self.send_response(code)
-        origin = self.headers.get("Origin")
-        self.send_header("Access-Control-Allow-Origin",
-                         origin or "*")
         self.send_header("Vary", "Origin")
+        acao = cors_origin_value(self.headers.get("Origin"),
+                                 getattr(self._slot, "cors_origins", ()))
+        if acao:
+            self.send_header("Access-Control-Allow-Origin", acao)
         for key, value in _CORS_HEADERS.items():
             self.send_header(key, value)
         if content_type:
@@ -844,9 +842,11 @@ class _Handler(BaseHTTPRequestHandler):
     def _send_file(self, path, download_name: str) -> None:
         size = Path(path).stat().st_size
         self.send_response(200)
-        origin = self.headers.get("Origin")
-        self.send_header("Access-Control-Allow-Origin", origin or "*")
         self.send_header("Vary", "Origin")
+        acao = cors_origin_value(self.headers.get("Origin"),
+                                 getattr(self._slot, "cors_origins", ()))
+        if acao:
+            self.send_header("Access-Control-Allow-Origin", acao)
         for key, value in _CORS_HEADERS.items():
             self.send_header(key, value)
         self.send_header("Content-Type", "application/octet-stream")
@@ -975,11 +975,10 @@ class _Handler(BaseHTTPRequestHandler):
         elif path == "/api/presets":
             payload = _presets_payload()
             # KoboldCpp-style pick-and-load gating (§19): the UI greys
-            # out learned-model picks unless this slot was started
-            # with a backend/operator upscaler that can load them.
+            # out learned-model picks unless this slot was started with
+            # an RVE backend that can load them.
             payload["learned_models_runnable"] = bool(
-                getattr(self._slot.drive, "backend_py", None)
-                or getattr(self._slot.drive, "upscale_command", None))
+                getattr(self._slot.drive, "backend_py", None))
             # Auto free scratch disk (measured on this slot's jobs
             # dir) so the plan builder never needs a hand-typed guess.
             try:
@@ -1058,16 +1057,16 @@ class VideoEnhancerSlot:
                  token: str | None = None, *,
                  jobs_dir: str | None = None,
                  max_upload_mb: float = 512,
-                 upscale_command: str | None = None,
                  backend_py: str | None = None,
-                 models_dir: str | None = None):
+                 models_dir: str | None = None,
+                 cors_origins=()):
         self.host = host
         self.port = port
         self.token = token or None
+        self.cors_origins = tuple(cors_origins or ())
         self.drive = DriveThru(
             jobs_dir=jobs_dir,
             max_upload_bytes=int(float(max_upload_mb) * 1024 * 1024),
-            upscale_command=upscale_command,
             backend_py=backend_py, models_dir=models_dir)
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -1130,13 +1129,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs-dir", default=None,
                         help="drive-thru job storage directory "
                              "(default: fresh temp dir)")
+    parser.add_argument("--cors-origin", action="append", default=None,
+                        metavar="ORIGIN",
+                        help="allow this exact browser origin (repeatable); "
+                             "default: '*' (token-gated, no credentials)")
     parser.add_argument("--max-upload-mb", type=float, default=512,
                         help="drive-thru upload cap in MB "
                              "(default: %(default)s)")
-    parser.add_argument("--upscale-command", default=None,
-                        help="operator upscaler template for image jobs "
-                             "({input}/{output} placeholders); never "
-                             "accepted from uploaders")
     parser.add_argument("--backend-py", default=None,
                         help="operator path to rve-backend.py; enables "
                              "interpolation jobs (default: $RVE_BACKEND_PY)")
@@ -1160,7 +1159,7 @@ def main(argv: list[str] | None = None) -> int:
     slot = VideoEnhancerSlot(
         host=args.host, port=args.port, token=args.token,
         jobs_dir=args.jobs_dir, max_upload_mb=args.max_upload_mb,
-        upscale_command=args.upscale_command,
+        cors_origins=args.cors_origin or (),
         backend_py=args.backend_py or os.environ.get("RVE_BACKEND_PY"),
         models_dir=args.models_dir or os.environ.get("RVE_MODELS_DIR"))
     slot.start()

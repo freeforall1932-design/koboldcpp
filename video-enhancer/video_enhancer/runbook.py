@@ -535,7 +535,7 @@ def model_detail(name) -> dict:
 #
 # The owner needs the *right* model for the *kind* of picture — anime
 # cel motion is not live-action motion, and a B&W manga page is not a
-# colour manhwa strip. MODEL_RECOMMENDATIONS groups the verified
+# model families shipped here. MODEL_RECOMMENDATIONS groups the verified
 # runbook filenames by content (RESEARCH §1/§2 use cases); it invents
 # no new models. The linter only *warns* on a clear crossover (a
 # live-action model on anime content or vice versa) — an owner may
@@ -543,7 +543,7 @@ def model_detail(name) -> dict:
 # ---------------------------------------------------------------------------
 
 #: What the picture is made of. ``auto`` = general-purpose defaults.
-CONTENT_TYPES = ("auto", "anime", "live-action", "manga", "manhwa")
+CONTENT_TYPES = ("auto", "anime", "live-action")
 
 #: Output quality tiers for the FFmpeg template. The tier picks the
 #: CRF/CQ + encoder preset automatically per encoder family (see
@@ -581,34 +581,12 @@ MODEL_RECOMMENDATIONS = {
                 "Nomos strength should match input quality "
                 "(weak=HQ, medium=mid, strong=LQ input)",
     },
-    "manga": {
-        "interpolate_models": (),
-        "upscale_models": ("2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth",
-                            "2x_ModernSpanimationV2.pth",
-                            "up2x-latest-conservative.pth"),
-        "note": "still images only (no interpolation): sharp anime "
-                "weights for line art; the conservative model changes "
-                "least invented detail when preservation matters — "
-                "upscale as its own step, never inside redraw-harness's "
-                "mask pipeline (image_upscale module docstring)",
-    },
-    "manhwa": {
-        "interpolate_models": (),
-        "upscale_models": ("2x_ModernSpanimationV2.pth",
-                            "2x_ModernSpanimationV3.pth",
-                            "up2x-latest-conservative.pth"),
-        "note": "still images only (no interpolation): colour webtoon "
-                "strips are very tall — slice with strip_height so a "
-                "10k-px episode does not OOM the upscaler",
-    },
 }
 
 _CONTENT_DESCRIPTIONS = {
     "auto": "unknown/general content — balanced default models",
     "anime": "cel animation video — animation interpolation + anime upscale models; sub-30 fps: ×2 steps, scene detection on",
     "live-action": "real footage — realistic-motion interpolation + Nomos/BHI upscale (strength matched to input quality)",
-    "manga": "B&W manga pages (stills) — sharp line-art upscale models, no interpolation",
-    "manhwa": "colour manhwa/webtoon strips (stills) — colour anime upscale models with strip slicing, no interpolation",
 }
 _QUALITY_DESCRIPTIONS = {
     "high": "high quality — auto lowest CRF/CQ + slowest preset per encoder (e.g. x264 CRF 16 slow, NVENC p6/CQ 16, AV1 CRF 18); biggest files, slowest encode; NO bitrate to set",
@@ -620,7 +598,7 @@ _QUALITY_DESCRIPTIONS = {
 def describe_content_type(content_type) -> str:
     """Human label for a content type (model guidance group)."""
     return _describe(_CONTENT_DESCRIPTIONS, content_type,
-                     "content type (auto|anime|live-action|manga|manhwa)")
+                     "content type (auto|anime|live-action)")
 
 
 def describe_quality(quality) -> str:

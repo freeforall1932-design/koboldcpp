@@ -35,6 +35,12 @@ UI_FILES = {
     "video": FOLDERS["video"] / "video_enhancer" / "server.py",
     "manga": FOLDERS["manga"] / "manga_picture_upscale" / "ui.py",
 }
+# Python-side contract: a shared feature may name a symbol that must be
+# defined in each package's server module (e.g. the CORS allowlist helper).
+SOURCE_FILES = {
+    "video": FOLDERS["video"] / "video_enhancer" / "server.py",
+    "manga": FOLDERS["manga"] / "manga_picture_upscale" / "server.py",
+}
 # The preset-payload entry point each package exposes for the UI.
 PAYLOAD_FUNCS = {"video": "_presets_payload", "manga": "presets_payload"}
 _MISSING = object()
@@ -152,6 +158,12 @@ def check() -> list[str]:
                 ui[name] = path.read_text(encoding="utf-8")
             except OSError as exc:
                 errors.append(f"{name}: cannot read UI source {path}: {exc}")
+        source = {}
+        for name, path in SOURCE_FILES.items():
+            try:
+                source[name] = path.read_text(encoding="utf-8")
+            except OSError as exc:
+                errors.append(f"{name}: cannot read server source {path}: {exc}")
 
         for feature in features:
             feature_id = feature.get("id", "<unknown>")
@@ -175,6 +187,15 @@ def check() -> list[str]:
                 for marker in markers:
                     if not _has_id(ui.get(name, ""), str(marker)):
                         errors.append(f"{feature_id}: {name} UI missing id={marker!r}")
+            symbol = feature.get("source_symbol")
+            if symbol is not None:
+                if not isinstance(symbol, str) or not symbol:
+                    errors.append(f"{feature_id}: source_symbol must be a string")
+                else:
+                    for name in ("video", "manga"):
+                        if f"def {symbol}(" not in source.get(name, ""):
+                            errors.append(f"{feature_id}: {name} server missing "
+                                          f"def {symbol}(...)")
 
         # Still-image controls must not leak back into the video UI/API,
         # and video-only controls must not appear in the still-image side.

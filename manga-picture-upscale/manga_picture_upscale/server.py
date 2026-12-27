@@ -278,15 +278,35 @@ def _run_checked(argv: list[str], env: dict, timeout: int = 1800) -> str:
     return (proc.stderr or proc.stdout or "")[-4000:]
 
 
+def cors_origin_value(origin, allowed=()):
+    """Access-Control-Allow-Origin value for one request.
+
+    With no allowlist the value is ``"*"``: the API is token-gated and no
+    response ever sets Access-Control-Allow-Credentials, so a wildcard
+    grants nothing a same-origin page could not already read. When the
+    operator passes ``--cors-origin`` only those exact origins are echoed;
+    every other origin gets no allow header, so the browser blocks the read.
+    Never reflect an arbitrary Origin back — that turns every website into
+    an allowed caller.
+    """
+    if not allowed:
+        return "*"
+    if origin and origin in allowed:
+        return origin
+    return ""
+
+
 class MangaPictureUpscaleSlot:
     """A stoppable HTTP slot with operator-only execution configuration."""
 
     def __init__(self, host="127.0.0.1", port=5012, token="", *,
                  ffmpeg=None, upscale_command=None, models_dir=None,
-                 jobs_dir=None, max_upload_bytes=DEFAULT_MAX_UPLOAD_BYTES):
+                 jobs_dir=None, max_upload_bytes=DEFAULT_MAX_UPLOAD_BYTES,
+                 cors_origins=()):
         self.host = host
         self.port = int(port)
         self.token = str(token or "")
+        self.cors_origins = tuple(cors_origins or ())
         self.ffmpeg = ffmpeg
         self.upscale_command = upscale_command
         self.models_dir = models_dir
@@ -451,13 +471,16 @@ class MangaPictureUpscaleSlot:
                 return
 
             def _cors(self):
-                self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin", "*"))
+                self.send_header("Vary", "Origin")
+                acao = cors_origin_value(self.headers.get("Origin"),
+                                         slot.cors_origins)
+                if acao:
+                    self.send_header("Access-Control-Allow-Origin", acao)
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, DELETE")
                 self.send_header("Access-Control-Allow-Headers",
                                  "Content-Type, X-Manga-Upscale-Token, Authorization")
                 self.send_header("Access-Control-Expose-Headers",
                                  "Content-Disposition, X-Manga-Upscale-Scale, X-Manga-Upscale-Model")
-                self.send_header("Vary", "Origin")
 
             def _json(self, status, payload, extra_headers=None):
                 raw = json.dumps(payload).encode("utf-8")
@@ -634,7 +657,7 @@ def _slot_config(path) -> dict:
     if not isinstance(slot_value, dict):
         raise ValueError("config slot must be an object")
     allowed = {"host", "port", "token", "max_upload_mb", "upscale_command",
-               "models_dir", "jobs_dir", "ffmpeg"}
+               "models_dir", "jobs_dir", "ffmpeg", "cors_origin"}
     unknown = set(slot_value) - allowed
     if unknown:
         raise ValueError(f"unknown slot config keys: {', '.join(sorted(unknown))}")
@@ -653,6 +676,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--models-dir", default=None)
     parser.add_argument("--jobs-dir", default=None)
     parser.add_argument("--max-upload-mb", type=int, default=None)
+    parser.add_argument("--cors-origin", action="append", default=None,
+                        metavar="ORIGIN",
+                        help="allow this exact browser origin (repeatable); "
+                             "default: '*' (token-gated, no credentials)")
     args = parser.parse_args(argv)
     try:
         config = _slot_config(args.config)
@@ -675,7 +702,8 @@ def main(argv: list[str] | None = None) -> int:
         host=host, port=port, token=token, ffmpeg=args.ffmpeg or config.get("ffmpeg"),
         upscale_command=command, models_dir=args.models_dir or config.get("models_dir"),
         jobs_dir=args.jobs_dir or config.get("jobs_dir"),
-        max_upload_bytes=int(max_mb) * 1024 * 1024)
+        max_upload_bytes=int(max_mb) * 1024 * 1024,
+        cors_origins=args.cors_origin or config.get("cors_origin") or ())
     try:
         slot.start()
     except OSError as exc:

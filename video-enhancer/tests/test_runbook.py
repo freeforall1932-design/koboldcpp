@@ -348,7 +348,7 @@ class TestHumanLabels(unittest.TestCase):
                       runbook.describe_stage_order("upscale_first"))
 
     def test_content_and_quality_vocabularies(self):
-        for ct in ("auto", "anime", "live-action", "manga", "manhwa"):
+        for ct in ("auto", "anime", "live-action"):
             self.assertIn(ct, runbook.CONTENT_TYPES)
             self.assertTrue(runbook.describe_content_type(ct)
                             .startswith(ct + " — "))
@@ -373,11 +373,13 @@ class TestHumanLabels(unittest.TestCase):
         self.assertIn("GIMMVFI_RAFT.pth", live["interpolate_models"])
         self.assertTrue(any(n.startswith("4xNomos8k")
                             for n in live["upscale_models"]))
-        # Stills have no interpolation picks.
-        self.assertEqual(runbook.recommended_models("manga")
-                         ["interpolate_models"], [])
-        self.assertEqual(runbook.recommended_models("manhwa")
-                         ["interpolate_models"], [])
+        # Still-image content types moved to manga-picture-upscale, so the
+        # video package answers with the empty "unknown type" recommendation.
+        empty = {"interpolate_models": [], "upscale_models": [], "note": ""}
+        self.assertEqual(runbook.recommended_models("manga"), empty)
+        self.assertEqual(runbook.recommended_models("manhwa"), empty)
+        self.assertNotIn("manga", runbook.CONTENT_TYPES)
+        self.assertNotIn("manhwa", runbook.CONTENT_TYPES)
         self.assertEqual(runbook.recommended_models("bogus")
                          ["upscale_models"], [])
 
@@ -422,9 +424,10 @@ class TestContentQualityLint(unittest.TestCase):
             "interpolate_model": "GMFSS_PRO.pkl"})
         self.assertNotIn("content-model-mismatch", codes(found))
 
-    def test_manga_content_in_video_mode_warns(self):
+    def test_still_image_content_type_is_rejected(self):
+        # manga/manhwa are no longer video content types at all.
         found = self.lint({"mode": "video", "content_type": "manga"})
-        self.assertIn("content-mode-mismatch", codes(found))
+        self.assertIn("content-type-unknown", codes(found))
 
 
 class TestModelDetails(unittest.TestCase):

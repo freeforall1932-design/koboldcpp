@@ -52,6 +52,22 @@ def multipart_body(fields: dict, filename: str | None, data: bytes) -> bytes:
     return b"".join(parts)
 
 
+class TestParseMultipartChunking(unittest.TestCase):
+    def test_large_file_part_is_copied_byte_exact(self):
+        # The file part is copied out of an mmap slice in 64 KiB chunks;
+        # a payload crossing that boundary must still land byte-for-byte.
+        payload = bytes(range(256)) * 800  # ~200 KiB
+        body = multipart_body({"scale": "2"}, "clip.mp4", payload)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "up.mp4"
+            fields, name = drive_mod.parse_multipart(
+                io.BytesIO(body), len(body), BOUNDARY.encode(), dest,
+                10 ** 9)
+            self.assertEqual(name, "clip.mp4")
+            self.assertEqual(fields["scale"], "2")
+            self.assertEqual(dest.read_bytes(), payload)
+
+
 def http(base, method, path, body=None, headers=None, content_type=None):
     req = urllib.request.Request(base + path, data=body, method=method)
     if content_type:
@@ -506,7 +522,6 @@ class TestDrivePickingUX(SlotFixture):
                        'data-profile="live-action"',
                        "learned_models_runnable",
                        "driveInterpFactorDesc", "Best for:",
-                       "gateContentOptions",
                        "PROFILES", "Offline own-file path"):
             self.assertIn(marker, html)
         # Video-only after the split: no still-image controls survive.
@@ -580,7 +595,7 @@ class TestDriveStageOrderValidation(SlotFixture):
 
 
 class TestDrivePickingUXConfigured(SlotFixture):
-    slot_kwargs = {"upscale_command": "upscaler -i {input} -o {output}"}
+    slot_kwargs = {"backend_py": "/opt/rve/rve-backend.py"}
 
     def test_presets_report_learned_models_runnable(self):
         status, _h, raw = http(self.base, "GET", "/api/presets")

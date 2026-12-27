@@ -67,6 +67,15 @@ class TestSlot(unittest.TestCase):
         self.assertEqual(payload["version"], server.VERSION)
         self.assertIn("Access-Control-Allow-Origin", headers)
 
+    def test_cors_never_echoes_an_unknown_origin(self):
+        # Default (no allowlist) is the wildcard; a caller's Origin is
+        # never reflected back, so no website becomes an allowed reader.
+        status, headers, _ = _request(
+            self.base, "GET", "/api/extra/version",
+            headers={"Origin": "https://evil.example"})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Access-Control-Allow-Origin"], "*")
+
     def test_presets_payload(self):
         status, _, raw = _request(self.base, "GET", "/api/presets")
         self.assertEqual(status, 200)
@@ -98,8 +107,7 @@ class TestSlot(unittest.TestCase):
         self.assertEqual(payload["template_quality"]["nvenc_preset"], "p4")
         # Content/quality vocabularies + recommendations.
         contents = {d["value"] for d in payload["content_types_labeled"]}
-        self.assertEqual(contents,
-                         {"auto", "anime", "live-action", "manga", "manhwa"})
+        self.assertEqual(contents, {"auto", "anime", "live-action"})
         anime_rec = payload["model_recommendations"]["anime"]
         self.assertIn("GMFSS_PRO.pkl", anime_rec["interpolate_models"])
         tiers = {d["value"]: d["label"]
@@ -201,6 +209,42 @@ class TestSlotAuth(unittest.TestCase):
         # The UI page itself stays open (it prompts for the token).
         status, _, _ = _request(self.base, "GET", "/")
         self.assertEqual(status, 200)
+
+
+class TestCorsAllowlist(unittest.TestCase):
+    """--cors-origin turns the wildcard into a strict allowlist."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.slot = VideoEnhancerSlot(
+            host="127.0.0.1", port=0,
+            cors_origins=("https://ok.example",)).start()
+        cls.base = cls.slot.base_url
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.slot.stop()
+
+    def test_allowed_origin_is_echoed(self):
+        status, headers, _ = _request(
+            self.base, "GET", "/api/extra/version",
+            headers={"Origin": "https://ok.example"})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Access-Control-Allow-Origin"],
+                         "https://ok.example")
+
+    def test_other_origin_gets_no_allow_header(self):
+        status, headers, _ = _request(
+            self.base, "GET", "/api/extra/version",
+            headers={"Origin": "https://evil.example"})
+        self.assertEqual(status, 200)
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
+
+    def test_preflight_also_respects_the_allowlist(self):
+        _, headers, _ = _request(
+            self.base, "OPTIONS", "/api/lint",
+            headers={"Origin": "https://evil.example"})
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
 
 
 if __name__ == "__main__":

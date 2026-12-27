@@ -82,19 +82,16 @@ def lint(plan: dict) -> list[Finding]:
 
 #: Plan modes (template addition 2026-12-25; absent = "video", so every
 #: pre-existing video plan lints exactly as before).
-MODES = ("video", "image")
-
-#: Still-image output containers for mode="image". Lives here, not in
-#: runbook.py, because the transcribed runbook facts are video-only.
-IMAGE_OUTPUT_CONTAINERS = ("png", "webp", "jpg", "jpeg", "cbz")
+MODES = ("video",)
 
 
 def _check_mode(plan: dict) -> list[Finding]:
-    """Video/image mode rules (standalone template, 2026-12-25).
+    """Mode rules for the video-only template.
 
-    A still image has no frames to interpolate, its container cannot be
-    ``mkv``, and a manhwa strip needs its banding declared up front.
-    Also warns (never errors) when a used model filename carries no
+    Only ``video`` is valid now that still images live in the
+    ``manga-picture-upscale`` package, so an ``image`` plan (and the
+    container/banding rules that went with it) is rejected here. Also
+    warns (never errors) when a used model filename carries no
     ``model_sha256`` pin — downloads are fetched at run time, so an
     unpinned name is a silent-substitution risk.
     """
@@ -103,17 +100,10 @@ def _check_mode(plan: dict) -> list[Finding]:
     if mode not in MODES:
         findings.append(Finding(
             "error", "mode-unknown",
-            f"mode {mode!r} is not one of {MODES}"))
+            f"mode {mode!r} is not one of {MODES}; still images use the "
+            "manga-picture-upscale package"))
         return findings
 
-    # Banding / declared input size, whenever the plan carries them.
-    strip = plan.get("strip_height")
-    if strip is not None:
-        if isinstance(strip, bool) or not isinstance(strip, int) or strip <= 0:
-            findings.append(Finding(
-                "error", "strip-height-invalid",
-                f"strip_height must be a positive integer (rows per "
-                f"band), got {strip!r}"))
     for field in ("input_width", "input_height"):
         value = plan.get(field)
         if value is not None and (isinstance(value, bool)
@@ -135,24 +125,6 @@ def _check_mode(plan: dict) -> list[Finding]:
                     f"{field} {filename!r} has no model_sha256 pin; the "
                     "file is fetched at run time from the releases URL "
                     "with no integrity check"))
-
-    if mode != "image":
-        return findings
-
-    interpolate = str(plan.get("interpolate_model") or "").strip()
-    if interpolate and interpolate.lower() != "none":
-        findings.append(Finding(
-            "error", "image-interpolate-model",
-            "mode is 'image' but the plan names an interpolation model; "
-            "a still image has no frames to interpolate — use "
-            "mode 'video' for RIFE/GMFSS/GIMMVFI renders"))
-    container = str(plan.get("output_container") or "").lower()
-    if container and container not in IMAGE_OUTPUT_CONTAINERS:
-        findings.append(Finding(
-            "error", "image-output-container-unknown",
-            f"output_container {container!r} is not a still-image "
-            f"container; valid values are {IMAGE_OUTPUT_CONTAINERS} "
-            "('.cbz' is packed by the images batch command, not ffmpeg)"))
     return findings
 
 
@@ -171,9 +143,8 @@ def _model_content_tags(filename: str) -> set[str]:
 def _check_content(plan: dict) -> list[Finding]:
     """content_type / quality vocabulary + cross-content model warnings.
 
-    ``content_type`` says what the picture is (anime cel footage vs
-    live-action vs manga/manhwa stills) so the right model family is
-    picked (runbook.MODEL_RECOMMENDATIONS). ``quality`` is the output
+    ``content_type`` says what the footage is (anime cel animation vs
+    live-action) so the right model family is picked (runbook.MODEL_RECOMMENDATIONS). ``quality`` is the output
     tier (high|balanced|compact; auto CRF/CQ in the FFmpeg template,
     never a bitrate). Unknown values are errors; a model from the
     *other* content family is a warning, not an error — owners may
@@ -195,25 +166,9 @@ def _check_content(plan: dict) -> list[Finding]:
             "(the tier auto-selects CRF/CQ per encoder in the FFmpeg "
             "template; there is no bitrate field)"))
 
-    mode = str(plan.get("mode") or "video").lower()
-    if content in ("manga", "manhwa") and mode == "video":
-        findings.append(Finding(
-            "warning", "content-mode-mismatch",
-            f"content_type {content!r} describes still images but mode "
-            "is 'video'; use 'anime' for animated/video content or "
-            "mode 'image' for manga/manhwa pages"))
-    if content == "anime" and mode == "image":
-        findings.append(Finding(
-            "warning", "content-mode-mismatch",
-            "content_type 'anime' with mode 'image' is fine for anime "
-            "stills, but 'manga'/'manhwa' carry the stills guidance "
-            "(sharpness vs colour strips)"))
-
-    # Cross-family model warnings (anime <-> live-action). manga/manhwa
-    # share the anime upscale family, so only live-action-only models
-    # warn there; rife4.25 sits in both video families and never warns.
-    watch = {"anime": {"live-action"}, "live-action": {"anime"},
-             "manga": {"live-action"}, "manhwa": {"live-action"}}
+    # Cross-family model warnings (anime <-> live-action); rife4.25 sits
+    # in both families and never warns.
+    watch = {"anime": {"live-action"}, "live-action": {"anime"}}
     if content in watch:
         for field in ("interpolate_model", "upscale_model"):
             name = str(plan.get(field) or "").strip()

@@ -157,6 +157,14 @@ class TestBuildRveCommand(unittest.TestCase):
             help_text="[--ffmpeg_path PATH]", ffmpeg_path="ffmpeg")
         self.assertNotIn("--ffmpeg_path", argv)
 
+    def test_missing_interpolate_factor_is_not_invented(self):
+        # A plan that names a model but no factor must not silently become
+        # x2 interpolation; the backend default applies instead.
+        argv = enc.build_rve_command(_plan(interpolate_factor=None),
+                                     "in.mp4", "out.mkv")
+        self.assertIn("--interpolate_model", argv)
+        self.assertNotIn("--interpolate_factor", argv)
+
     def test_url_model_uses_basename(self):
         argv = enc.build_rve_command(
             _plan(interpolate_model=
@@ -435,6 +443,25 @@ class TestStageOrder(unittest.TestCase):
                 "in.mp4", "out.mkv", scale_factor=2,
                 interpolate_factor=2, input_fps=24,
                 stage_order="sideways")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestProbeEncoderSet(unittest.TestCase):
+    def test_relevant_set_excludes_copy_and_covers_subtitles(self):
+        # Precedence bug guard: ``A | B - {"copy"}`` only filtered B, so a
+        # "copy" value from the video map would have been probed as a real
+        # ffmpeg encoder. The union is now parenthesised and includes the
+        # subtitle presets.
+        report = enc.probe_ffmpeg("/nonexistent/ffmpeg")
+        self.assertFalse(report["available"])
+        names = set(report["encoders"])
+        self.assertNotIn("copy", names)
+        self.assertIn("libx264", names)
+        self.assertIn("aac", names)
+        self.assertIn("srt", names)
 
 
 if __name__ == "__main__":
