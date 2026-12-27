@@ -186,10 +186,17 @@ To build for other machines, use `KCPP_PORTABLE=1 ./koboldcpp.sh dist`. The pack
 | Backend | Build command | Prerequisite |
 | --- | --- | --- |
 | CPU | `make` | C/C++ toolchain |
-| Vulkan | `make LLAMA_VULKAN=1` | Vulkan SDK |
+| Vulkan | `make LLAMA_VULKAN=1` | Vulkan loader development files (e.g. `libvulkan-dev`) |
 | NVIDIA CUDA | `make LLAMA_CUBLAS=1` | CUDA Toolkit |
 | AMD ROCm | `make LLAMA_HIPBLAS=1` | ROCm development libraries |
-| CUDA and Vulkan | `make LLAMA_CUBLAS=1 LLAMA_VULKAN=1` | Both toolkits |
+| CUDA and Vulkan | `make LLAMA_CUBLAS=1 LLAMA_VULKAN=1` | CUDA Toolkit and Vulkan loader development files |
+
+Vulkan shaders are compiled at build time. Linux x86-64 builds prefer the bundled `glslc`. On other architectures, install a recent system `glslc` (Shaderc v2026.4 or newer recommended). All Vulkan variants use the same `koboldcpp_vulkan_shaders.so`. The NoAVX2 and failsafe variants disable optional shader features such as cooperative matrices and integer dot products. Use `make LLAMA_VULKAN=1 NO_VULKAN_EXTENSIONS=1` to apply those restrictions to the regular backend as well.
+
+Two optional shader sets affect the size of Windows and Linux Vulkan builds. Add these flags to `make LLAMA_VULKAN=1` as needed. Changing either flag regenerates the shaders.
+
+- `KCPP_VULKAN_BF16_OUTPUT=1` enables BF16 output for matrix multiplication, including indexed multiplication. The default build keeps BF16 weights and inputs on supported Vulkan paths and lets the scheduler choose another backend for BF16-output matmuls.
+- `KCPP_VULKAN_ADRENO=1` includes the Qualcomm 8-bit vector workaround. This defaults to 1 on ARM and Android and 0 elsewhere. Use 0 to omit it, or set 1 explicitly when building for an Adreno device on a different host.
 
 After building, launch with `python3 koboldcpp.py --model /path/to/model.gguf`.
 
@@ -199,6 +206,8 @@ After building, launch with `python3 koboldcpp.py --model /path/to/model.gguf`.
 2. Open its integrated terminal in the repository directory.
 3. Run `make` for a CPU build, or `make LLAMA_VULKAN=1` for Vulkan. This produces the DLLs used by `koboldcpp.py`.
 4. Launch with `python koboldcpp.py --model "C:\Models\model.gguf"`.
+
+The Windows Vulkan build uses bundled headers, an import library and `glslc.exe`. No Vulkan SDK installation is required. Keep `koboldcpp_vulkan_shaders.dll` with the matching Vulkan backends, including the old-CPU variants.
 
 **CUDA builds** require Visual Studio, CMake, and the CUDA Toolkit. Open the project's CMake configuration in Visual Studio, build it, and copy `koboldcpp_cublas.dll` beside `koboldcpp.py`. The Makefile's `LLAMA_CUBLAS=1` option is for Linux. Portable CUDA executables must include matching `cublas`, `cublasLt`, and `cudart` libraries from the same CUDA Toolkit family used for the build.
 
