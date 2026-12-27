@@ -1,0 +1,65 @@
+# Changelog — one line per round
+
+Newest first. The reasoning behind each round lives in `WORKLOG.md`; this file is for skimming and
+for "when did that change?".
+
+## Round 12 — page answers the server, Colab cell, docs split
+- The server's staged list wins even when empty (a stale browser copy can no longer resurrect
+  committed items), and the page says where a restored selection came from.
+- A "Next bucket" click can now mean `_rejected` (`on_reject` select, remembered per folder).
+- New Colab cell: sorter slot on 5013 with `SorterToken`/`MediaRoot`/`SessionDir`, public link only
+  with a token; `tools/check_colab_packages.py` guards every cell's download list in CI.
+- `CHANGELOG.md` added; `WORKLOG.md` keeps the reasoning and gained an index; root `README.md`
+  finally mentions these tools.
+
+## Round 11 — exposure guard + a move that cannot leave half a file
+- `serve --host 0.0.0.0` without `--token` is refused (`--allow-anonymous` overrides, and warns).
+- Review moves are metadata-first and atomic: `os.replace`, or `.part` + `fsync` across filesystems;
+  a failed move removes the sidecar it wrote and leaves the picture pending.
+- Tests 112. (`7948292`)
+
+## Round 10 — pending items keep their likeliest bucket, and the model can be asked again
+- Queue rows carry `default` `{bucket, p, keep}`, `model` and `passes`; the page shows them.
+- `POST /api/media/recheck` re-asks the model about pending pictures, moving nothing.
+- `Use defaults` stages a whole folder under those buckets; `Finish` writes a `defer` event.
+- Fixes from `REVIEW.md`: basename answer collisions, commit/queue taxonomy mismatch,
+  `ReviewOptions` replaces the hand-built namespace, tracebacks are logged, session writes lock.
+- Tests 105. (`f99f34d`)
+
+## Round 9 — journal the whole manual pass
+- `review-journal.jsonl` records every stage / take-back / commit before it applies.
+- The staged list is rebuilt from the journal when the snapshot is lost; `--session-dir` keeps
+  Mihon staging across a slot restart.
+- `Finish` commits only what was answered; the rest stay open questions (`unasked`/`remaining`).
+- Tests 99. (`8906b3c`)
+
+## Round 8 — two-pane review for the standalone sorter, resumable on both sides
+- `GET /` serves the trade-window page for a sorted folder (`--media-root` gates it).
+- `/api/media/{queue,stage,review}` + `/api/review/stage`; `review-session.json` and `localStorage`.
+- Tests 94. (`ccddc7f`)
+
+## Round 7 — manual review as a batch operation
+- Batched answers (`keys`), `mihon_review_queue()`, `/api/review/queue`, `X-Sorter-Job` cache.
+- Tests 89. (`bbfd0eb`)
+
+## Round 6 — "no" falls through to the next bucket
+- `candidate_buckets`, `--on-reject next|ask|reject`, `--rules`, `Answers`, audit lines.
+- Tests 86. (`5a306e1`)
+
+## Round 5 — review loop, slot, one wiring brief
+- Yes/no review for both modes, `serve` slot with token/CORS, sorter+upscaler handed to nh-dw
+  together in `NHDW_WIRING.md`.
+- Tests 79. (`03fcd0f`)
+
+## Round 4 — review pass over the sorter
+- 18 defects fixed; the "hard object" question and the model verdict recorded in `MODEL.md`.
+
+## Round 3 — the sorter itself
+- `sorter.py`: Mihon backup rewriting (categories + ComicInfo.xml) and the standalone media sorter
+  (2D/3D/real-life, main focus, copies into `out/<bucket>/`, rules + confirm fallback).
+
+## Round 2 — review notes
+- `REVIEW.md` (this branch's findings), `HANDOFF.md`, `NHDW_HANDOFF.md`.
+
+## Round 1 — librarian
+- `librarian.py`: search/browse index for nh-dw, endpoint resolution, vision plumbing.

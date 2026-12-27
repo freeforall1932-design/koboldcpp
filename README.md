@@ -154,6 +154,23 @@ Image, speech, embedding and music generation require the corresponding models t
 ### KoboldCpp and KoboldAI API Documentation
 - Supported endpoints and request formats are described in the [KoboldCpp API reference](https://lite.koboldai.net/koboldcpp_api)
 
+## Companion Python tools (side slots)
+This repo also carries small, dependency-free Python tools that run beside KoboldCpp and use it as
+their model endpoint. Each is documented in its own folder and can be started from `colab.ipynb`
+(each cell downloads the package, starts the slot on its port and prints a public link).
+
+| Tool | Slot | Folder | What it does |
+| --- | --- | --- | --- |
+| Librarian | 5005 | [`library-app/`](library-app/README.md) | Search/browse a nh-dw library by thumbnail, tags and colour |
+| Sorter | 5013 | [`library-app/`](library-app/README.md) | Sort a Mihon `.tachibk` backup by category, or a photo folder by bucket, then review the unsure items in a two-pane page |
+| Manga translator | 5002 | [`manga-translator/`](manga-translator/) | Translate pages and large library jobs |
+| Redraw | 5010 | [`redraw-harness/`](redraw-harness/) | Mask repair driven by KoboldCpp's `sdapi` |
+| Video enhancer | 5011 | [`video-enhancer/`](video-enhancer/) | Interpolation/upscaling/encoding plans and runs |
+| Manga/picture upscale | 5012 | [`manga-picture-upscale/`](manga-picture-upscale/README.md) | Still images: page and manhwa-strip upscaling/encoding |
+
+None of these bundle models or weight files; they call the KoboldCpp endpoint you point them at, and
+a slot that can write to your disk (the sorter) refuses to bind a non-loopback host without a token.
+
 ## Compiling KoboldCpp From Source Code
 Use a source build if a prebuilt binary does not suit your platform or you want to develop Kobold CPP. Manual builds require Git, Python 3, a C/C++ toolchain, and the development libraries for your chosen GPU backend.
 

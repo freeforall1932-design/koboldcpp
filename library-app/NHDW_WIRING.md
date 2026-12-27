@@ -363,6 +363,18 @@ so pressing **Finish** again retries only the remainder. A `Finish` also commits
 answered: the media route reports `unasked` items, leaves them in `_ambiguous/`, and keeps any
 staged item the commit did not cover staged.
 
+## 4e. Starting the two slots in Colab
+
+`colab.ipynb` has one cell per slot. The sorter cell takes `SorterToken`, `MediaRoot` and
+`SessionDir`, downloads every `library-app/*.py` through the GitHub contents API (with a small
+fallback list for rate limits), starts the slot on **5013** and prints a public link — but only when
+`SorterToken` is set, because the slot refuses `--host 0.0.0.0` without a token. `MediaRoot` is the
+folder to paste into the page; without a KoboldCpp endpoint the slot still reviews (rules-only) and
+only **Re-ask model** is disabled.
+
+`tools/check_colab_packages.py` (run in CI) fails when a cell's download list and the package on disk
+disagree, so adding a module cannot silently break the launcher.
+
 ## 5. One user flow, both features
 
 ```text

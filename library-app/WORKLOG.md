@@ -1,3 +1,19 @@
+# Worklog — why, round by round
+
+A one-line-per-round digest lives in `CHANGELOG.md`; this file keeps the reasoning, the failed
+options and the numbers behind each round. Newest sections are at the bottom.
+
+## Index
+1. Sorter — `sorter.py` (Mihon categories + standalone picture sorting)
+2. Sorter review pass — 18 defects, the hard-object question, and a model answer
+3. Review loop, the librarian/sorter compromise, and wiring both nh-dw features at once
+4. Review follow-up: "no" now means "the next bucket", not "the bin"
+5. Manual review as a batch operation (nh-dw two-pane "trade" review)
+6. Two-pane review for the standalone sorter + crash resume in both modes
+7. Log the whole manual pass, not just the commit
+8. Pending items keep their most likely bucket, and the pane can ask again
+9. Exposure guard and a move that cannot leave half a file
+
 # WORKLOG — chronological session log
 
 Session spanned two days (sandbox was wiped between them): sync + first commits on 2026-12-03,
@@ -785,4 +801,31 @@ Two of the review findings, both about not losing or leaking data.
 Tests: 105 -> **112** (atomic move keeps the sidecar and no `.part`, unique name when the target
 exists, cross-device copy path, failed move leaves the picture pending and no metadata, public bind
 refused, `--allow-anonymous` warns, loopback detection).
+
+## Page truth, a Colab cell for the sorter, and a changelog
+
+- **Stale browser state** (#10): `restoreStaged()` preferred the server only when its list was
+  non-empty, so a `localStorage` copy from an earlier run could resurrect items that had already been
+  committed. The server's `staged` array is now authoritative whenever it is present (an empty array
+  is an answer), the browser copy is the fallback for uploads that were never staged on the slot, and
+  the status line says which of the two the selection came from.
+- **`on_reject` is reachable** (#11): a select in the destinations pane decides whether a "Next
+  bucket" click falls through to the runner-up or files into `_rejected`. It is remembered per folder
+  (`localStorage`) and sent with the commit; the CLI's `--on-reject reject` has an HTTP equivalent
+  now, with a test that the file really lands in `_rejected/`.
+- **Colab cell for the sorter** (#14): the notebook had cells for translator/librarian, redraw, video
+  and upscale but none for the slot the nh-dw wiring depends on. It downloads every `library-app/*.py`
+  through the contents API (fallback list for rate limits), takes `SorterToken`/`MediaRoot`/
+  `SessionDir`, starts on 5013 and only tunnels when a token is set — because the slot now refuses a
+  public bind without one. `--url` is taken from `/content/koboldcpp_endpoint.json` so **Re-ask
+  model** works in Colab, and the health line prints `media_review` and the model name.
+- **Download lists cannot rot** (#13): `tools/check_colab_packages.py` compares every `PKG_FILES`
+  list with the package on disk (and the sorter cell's fallback with `library-app`), and
+  `python-security.yml` runs it. Verified in both directions: a phantom file and a missing
+  `sorter.py` both fail.
+- **Docs split** (#19): `CHANGELOG.md` carries one line per round, `WORKLOG.md` keeps the reasoning
+  and gained an index, `README.md` starts with a pointer to both, and the root README has a
+  "Companion Python tools" table (slots 5005/5013/5010/5011/5012) so the tooling is findable.
+
+Tests: 112 -> **113**.
 

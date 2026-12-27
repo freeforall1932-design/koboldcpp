@@ -1,4 +1,7 @@
-# Library App — nh-dw-2.0 vision sidecar + hardened Colab backend
+# Library app — librarian + sorter
+
+> Round-by-round history: [`CHANGELOG.md`](CHANGELOG.md) (one line each) and [`WORKLOG.md`](WORKLOG.md)
+> (the reasoning). Review findings: [`REVIEW.md`](REVIEW.md).
 
 This folder is koboldcpp's half of a **cross-repo contract with
 [`freeforall1932-design/nh-dw-2.0`](https://github.com/freeforall1932-design/nh-dw-2.0)**:
@@ -157,6 +160,8 @@ python3 sorter.py review --out ~/Pictures/sorted
 python3 sorter.py review --backup sorted.tachibk --out reviewed.tachibk
 
 # the slot nh-dw-2.0 talks to (sibling of manga-picture-upscale on 5012)
+# in Colab: run the "Sorter slot — two-pane review, port 5013" cell (it downloads this
+# folder, starts the slot with --media-root/--session-dir and prints a public link)
 python3 sorter.py serve --port 5013 --token '<secret>' --url "$KCPP_URL" \
     --media-root ~/Pictures/sorted \        # enables the folder review routes
     --session-dir ~/.sorter-slot            # keeps Mihon review state across restarts

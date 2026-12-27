@@ -54,7 +54,7 @@ mid-way" case the journal was added for.
 **Fix:** `warn(traceback.format_exc())` (optionally to `--session-dir/slot-errors.log`) and return a
 short `error_id` the user can quote; keep the generic message for the client.
 
-### 4. 99 tests never run in CI
+### 4. 99 tests never run in CI — **fixed** (`test_sorter.py` + pyflakes in `python-security.yml`)
 `.github/workflows/python-security.yml` runs `library-app/tests/test_librarian.py` only.
 `test_sorter.py` — the 99 tests covering the review loop, both slots, staging, the journal and the
 protobuf rewrite — is run by hand. `manga-picture-upscale.yml` does cover its own package; the
@@ -117,7 +117,7 @@ moment someone caps the journal differently.
 
 **Fix:** `read_journal(..., limit=None)` meaning "all", and use it here.
 
-### 10. Stale `localStorage` can resurrect committed items
+### 10. Stale `localStorage` can resurrect committed items — **fixed**
 `sorter.py` — `REVIEW_HTML`, `restoreStaged()`: the server list is trusted only when non-empty
 (`if (Array.isArray(fromQueue) && fromQueue.length)`).
 
@@ -127,7 +127,7 @@ copy), an empty server list loses to the stale browser copy and the items reappe
 **Fix:** trust the server whenever the queue came from a session (`queue.session` or `journal` is
 present), and stamp the local copy with the last journal timestamp so it can be rejected as older.
 
-### 11. `on_reject` is unreachable from the page
+### 11. `on_reject` is unreachable from the page — **fixed** (select in the pane)
 `sorter.py` — `REVIEW_HTML`, `finish()` hardcodes `on_reject: "next"`; `/api/media/review` validates
 `next|ask|reject` and nothing ever sends the other two.
 
@@ -176,7 +176,7 @@ Pillow is imported optionally and undocumented (`sorter.py` ~755, `librarian.py`
 **Fix:** a `pyproject.toml` with `[project.optional-dependencies] images = ["Pillow>=10"]`, console
 scripts, and `python -m unittest discover` instead of a path hack.
 
-### 16. Colab downloads packages from a hardcoded file list
+### 16. Colab downloads packages from a hardcoded file list — **guarded** (`tools/check_colab_packages.py` in CI)
 `colab.ipynb` — cells 9, 11 and 13 carry `PKG_FILES = [...]`; cell 8 fetches `webui.py` and
 `translate.py` by name. Everything comes from `raw.githubusercontent.com` one file at a time.
 
@@ -188,7 +188,7 @@ that caused it.
 **Fix:** a CI check that compares each cell's list with `git ls-files '<pkg>/*.py'` (or fetch a
 manifest file the package owns).
 
-### 17. The sorter slot has no Colab cell, and the root README never mentions `library-app`
+### 17. The sorter slot has no Colab cell, and the root README never mentions `library-app` — **fixed**
 `colab.ipynb` — zero occurrences of `sorter.py`; ports 5010–5012 are wired, 5013 is not.
 `README.md` (repo root) — no mention of `library-app` at all.
 
@@ -208,7 +208,7 @@ leaves behind: `review-session.json`, `review-journal.jsonl`, `review-journal.1.
 **Fix:** ignore the state files, add `slot-errors.log` alongside #3, and document a tracked
 `rules/` directory (or `*.rules.json`) as the place for curated rulesets. *Applied in this commit.*
 
-### 19. Docs are bigger than the code they describe
+### 19. Docs are bigger than the code they describe — **fixed** (`CHANGELOG.md` + indexes)
 `WORKLOG.md` 55 KB, `README.md` 35 KB, `NHDW_WIRING.md` 22 KB, `WORKLIST.md` 17 KB, `sorter.py`
 205 KB. The changelog is the largest markdown file in the repo and it is edited by every task, which
 makes merges and review noisy.

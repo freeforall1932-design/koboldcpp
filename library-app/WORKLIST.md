@@ -127,6 +127,10 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
   or name the right bucket; `--on-reject next|ask|reject`, `--yes`/`--no`/`--answers`/`--dry-run`/
   `--limit`. Shortlist computed at sort time (`candidates` in the report and the slot), so "no"
   costs zero model calls.
+- [x] **Page truth + a Colab cell for the sorter**: the server's staged list wins even when empty,
+  `on_reject` (runner-up vs `_rejected`) is a real choice, `colab.ipynb` starts the sorter on 5013
+  with `--media-root`/`--session-dir` and only tunnels with a token, and
+  `tools/check_colab_packages.py` keeps every cell's download list honest in CI.
 - [x] **Exposure guard + atomic review move**: a non-loopback `--host` without `--token` is
   refused, and a reviewed picture+sidecar move can no longer leave a truncated file or orphan
   metadata.

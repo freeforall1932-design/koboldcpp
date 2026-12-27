@@ -76,3 +76,6 @@ jobs:
 
       - name: Launcher notebook JSON validation
         run: python -m json.tool colab.ipynb > /dev/null
+
+      - name: Colab download lists match the packages
+        run: python tools/check_colab_packages.py
