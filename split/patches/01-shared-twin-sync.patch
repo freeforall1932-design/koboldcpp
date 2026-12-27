@@ -1,0 +1,405 @@
+diff --git a/.github/workflows/twin-sync.yml b/.github/workflows/twin-sync.yml
+new file mode 100644
+index 0000000..c766ad1
+--- /dev/null
++++ b/.github/workflows/twin-sync.yml
+@@ -0,0 +1,42 @@
++# Shared video/manga contract checks.  This deliberately does not rewrite
++# application source: UI/logic changes still need the manual adaptation review
++# documented in each folder's TWIN.md.
++name: twin-sync
++
++on:
++  push:
++    paths:
++      - "real-video-enhancer/**"
++      - "manga-upscale/**"
++      - "tools/twin_sync.py"
++      - "tests/test_twin_sync.py"
++      - ".github/workflows/twin-sync.yml"
++  pull_request:
++    paths:
++      - "real-video-enhancer/**"
++      - "manga-upscale/**"
++      - "tools/twin_sync.py"
++      - "tests/test_twin_sync.py"
++      - ".github/workflows/twin-sync.yml"
++  workflow_dispatch:
++
++permissions:
++  contents: read
++
++concurrency:
++  group: ${{ github.workflow }}-${{ github.ref }}
++  cancel-in-progress: true
++
++jobs:
++  check:
++    runs-on: ubuntu-24.04
++    timeout-minutes: 10
++    steps:
++      - uses: actions/checkout@v5
++      - uses: actions/setup-python@v7
++        with:
++          python-version: "3.11"
++      - name: Check shared API, UI, and domain boundaries
++        run: python3 tools/twin_sync.py check
++      - name: Test synchronization safety
++        run: python3 -m unittest tests.test_twin_sync -v
+diff --git a/tests/test_twin_sync.py b/tests/test_twin_sync.py
+new file mode 100644
+index 0000000..05948cf
+--- /dev/null
++++ b/tests/test_twin_sync.py
+@@ -0,0 +1,69 @@
++"""Tests for the safe video/manga twin-contract helper."""
++from __future__ import annotations
++
++import importlib.util
++import json
++import shutil
++import tempfile
++import unittest
++from pathlib import Path
++from unittest import mock
++
++ROOT = Path(__file__).resolve().parents[1]
++SPEC = importlib.util.spec_from_file_location("twin_sync", ROOT / "tools" / "twin_sync.py")
++twin_sync = importlib.util.module_from_spec(SPEC)
++assert SPEC.loader is not None
++SPEC.loader.exec_module(twin_sync)
++
++
++class TestTwinSync(unittest.TestCase):
++    def test_repository_contract_check_is_clean(self):
++        self.assertEqual(twin_sync.check(), [])
++
++    def test_manifest_and_policy_copies_are_aligned(self):
++        video = json.loads((ROOT / "real-video-enhancer" / "twin_features.json").read_text())
++        manga = json.loads((ROOT / "manga-upscale" / "twin_features.json").read_text())
++        self.assertEqual(video["shared_features"], manga["shared_features"])
++        self.assertEqual(video["domain_exclusions"], manga["domain_exclusions"])
++        self.assertEqual(
++            (ROOT / "real-video-enhancer" / "TWIN.md").read_text(),
++            (ROOT / "manga-upscale" / "TWIN.md").read_text())
++
++    def test_sync_is_dry_by_default_and_only_writes_shared_files(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            folders = {}
++            for name, folder in (("video", "real-video-enhancer"), ("manga", "manga-upscale")):
++                destination = root / folder
++                destination.mkdir()
++                shutil.copy(ROOT / folder / "twin_features.json", destination / "twin_features.json")
++                shutil.copy(ROOT / folder / "TWIN.md", destination / "TWIN.md")
++                folders[name] = destination
++            source_manifest = folders["video"] / "twin_features.json"
++            data = json.loads(source_manifest.read_text())
++            data["shared_features"][0]["adaptation"] = "reviewed test adaptation"
++            source_manifest.write_text(json.dumps(data, indent=2) + "\n")
++            target_manifest = folders["manga"] / "twin_features.json"
++            before = target_manifest.read_bytes()
++            with mock.patch.object(twin_sync, "FOLDERS", folders):
++                self.assertEqual(twin_sync.sync("video", apply=False), 0)
++                self.assertEqual(target_manifest.read_bytes(), before)
++                self.assertEqual(twin_sync.sync("video", apply=True), 0)
++            updated = json.loads(target_manifest.read_text())
++            self.assertEqual(updated["shared_features"][0]["adaptation"],
++                             "reviewed test adaptation")
++            self.assertEqual(
++                json.loads(source_manifest.read_text())["shared_features"][0]["adaptation"],
++                "reviewed test adaptation")
++
++    def test_domain_exclusions_have_explicit_guards(self):
++        manifest = json.loads((ROOT / "manga-upscale" / "twin_features.json").read_text())
++        exclusions = manifest["domain_exclusions"]
++        self.assertIn("driveInterpMode", exclusions["manga_ui_ids"])
++        self.assertIn("video_encoder_presets", exclusions["manga_api_keys"])
++        self.assertFalse(exclusions["domain_capabilities"]["manga"]["video_encoding"])
++        self.assertTrue(exclusions["domain_capabilities"]["video"]["video_encoding"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/twin_sync.py b/tools/twin_sync.py
+new file mode 100644
+index 0000000..dc3f204
+--- /dev/null
++++ b/tools/twin_sync.py
+@@ -0,0 +1,276 @@
++#!/usr/bin/env python3
++"""Check and safely synchronize the video/manga twin contract.
++
++The tool checks real preset payloads and required UI control IDs.  It can
++synchronize only the shared policy/manifest and print a manual review list;
++it never rewrites application Python, HTML, or processing logic.
++"""
++from __future__ import annotations
++
++import argparse
++import difflib
++import json
++import subprocess
++import sys
++from pathlib import Path
++from typing import Any
++
++ROOT = Path(__file__).resolve().parents[1]
++FOLDERS = {"video": ROOT / "real-video-enhancer", "manga": ROOT / "manga-upscale"}
++MANIFEST = "twin_features.json"
++POLICY = "TWIN.md"
++UI_FILES = {
++    "video": FOLDERS["video"] / "real_video_enhancer" / "server.py",
++    "manga": FOLDERS["manga"] / "manga_upscale" / "ui.py",
++}
++_MISSING = object()
++
++
++class TwinError(RuntimeError):
++    pass
++
++
++def _read_json(path: Path) -> dict[str, Any]:
++    try:
++        value = json.loads(path.read_text(encoding="utf-8"))
++    except (OSError, json.JSONDecodeError) as exc:
++        raise TwinError(f"cannot read {path}: {exc}") from exc
++    if not isinstance(value, dict):
++        raise TwinError(f"{path} must contain a JSON object")
++    return value
++
++
++def _manifest(folder: str) -> dict[str, Any]:
++    return _read_json(FOLDERS[folder] / MANIFEST)
++
++
++def _get_path(value: Any, path: str) -> Any:
++    current = value
++    for part in path.split("."):
++        if not isinstance(current, dict) or part not in current:
++            return _MISSING
++        current = current[part]
++    return current
++
++
++def _payloads() -> dict[str, dict[str, Any]]:
++    programs = {
++        "video": "import json,sys;sys.path.insert(0,sys.argv[1]);from real_video_enhancer.server import _presets_payload;print(json.dumps(_presets_payload()))",
++        "manga": "import json,sys;sys.path.insert(0,sys.argv[1]);from manga_upscale.server import presets_payload;print(json.dumps(presets_payload()))",
++    }
++    result = {}
++    for name, program in programs.items():
++        try:
++            proc = subprocess.run(
++                [sys.executable, "-c", program, str(FOLDERS[name])],
++                cwd=ROOT, capture_output=True, text=True, timeout=45)
++        except subprocess.TimeoutExpired as exc:
++            raise TwinError(f"could not load {name} preset payload: timeout") from exc
++        if proc.returncode:
++            lines = (proc.stderr or proc.stdout).strip().splitlines()
++            raise TwinError(f"could not load {name} preset payload: "
++                            + (lines[-1] if lines else f"exit {proc.returncode}"))
++        try:
++            value = json.loads(proc.stdout)
++        except json.JSONDecodeError as exc:
++            raise TwinError(f"{name} preset payload is not JSON: {exc}") from exc
++        if not isinstance(value, dict):
++            raise TwinError(f"{name} preset payload must be an object")
++        result[name] = value
++    return result
++
++
++def _compare(rule: str, video: Any, manga: Any) -> bool:
++    if rule == "equal":
++        return video == manga
++    if rule == "manga_subset_video":
++        if not isinstance(video, (list, tuple, set)) or not isinstance(manga, (list, tuple, set)):
++            return False
++        return bool(manga) and set(manga).issubset(set(video))
++    raise TwinError(f"unknown comparison rule: {rule}")
++
++
++def _has_id(source: str, element_id: str) -> bool:
++    return f'id="{element_id}"' in source or f"id='{element_id}'" in source
++
++
++def check() -> list[str]:
++    """Return contract errors; an empty list means the twin check passed."""
++    errors: list[str] = []
++    manifests = {}
++    try:
++        for name, folder in FOLDERS.items():
++            if not (folder / POLICY).is_file():
++                errors.append(f"{name}: missing {POLICY}")
++            if not (folder / MANIFEST).is_file():
++                errors.append(f"{name}: missing {MANIFEST}")
++            else:
++                manifests[name] = _manifest(name)
++        if len(manifests) != 2:
++            return errors
++        if (FOLDERS["video"] / POLICY).read_text(encoding="utf-8") != \
++                (FOLDERS["manga"] / POLICY).read_text(encoding="utf-8"):
++            errors.append("TWIN.md differs between video and manga")
++        for key in ("shared_features", "domain_exclusions"):
++            if manifests["video"].get(key) != manifests["manga"].get(key):
++                errors.append(f"{key} differs between video and manga manifests")
++        if errors:
++            return errors
++
++        features = manifests["video"].get("shared_features")
++        exclusions = manifests["video"].get("domain_exclusions")
++        if not isinstance(features, list) or not features:
++            return ["shared_features must be a non-empty list"]
++        if not isinstance(exclusions, dict):
++            return ["domain_exclusions must be an object"]
++        ids = [item.get("id") for item in features if isinstance(item, dict)]
++        if len(ids) != len(features) or len(set(ids)) != len(ids) \
++                or any(not isinstance(item, str) or not item for item in ids):
++            return ["shared_features must have unique non-empty string ids"]
++
++        payloads = _payloads()
++        ui = {}
++        for name, path in UI_FILES.items():
++            try:
++                ui[name] = path.read_text(encoding="utf-8")
++            except OSError as exc:
++                errors.append(f"{name}: cannot read UI source {path}: {exc}")
++
++        for feature in features:
++            feature_id = feature.get("id", "<unknown>")
++            api_key = feature.get("api_key")
++            rule = feature.get("comparison")
++            if not isinstance(api_key, str) or not isinstance(rule, str):
++                errors.append(f"{feature_id}: api_key and comparison are required")
++                continue
++            video_value = _get_path(payloads["video"], api_key)
++            manga_value = _get_path(payloads["manga"], api_key)
++            if video_value is _MISSING or manga_value is _MISSING:
++                errors.append(f"{feature_id}: missing API key {api_key}")
++            elif not _compare(rule, video_value, manga_value):
++                errors.append(f"{feature_id}: {api_key} mismatch "
++                              f"(video={video_value!r}, manga={manga_value!r}, rule={rule})")
++            for name in ("video", "manga"):
++                markers = feature.get(f"{name}_ui", [])
++                if not isinstance(markers, list):
++                    errors.append(f"{feature_id}: {name}_ui must be a list")
++                    continue
++                for marker in markers:
++                    if not _has_id(ui.get(name, ""), str(marker)):
++                        errors.append(f"{feature_id}: {name} UI missing id={marker!r}")
++
++        for element_id in exclusions.get("manga_ui_ids", []):
++            if _has_id(ui.get("manga", ""), str(element_id)):
++                errors.append(f"manga UI contains forbidden video control {element_id!r}")
++        for key in exclusions.get("manga_api_keys", []):
++            if key in payloads["manga"]:
++                errors.append(f"manga API contains forbidden video key {key!r}")
++        for name, expected in exclusions.get("domain_capabilities", {}).items():
++            capabilities = payloads[name].get("capabilities", {})
++            for key, value in expected.items():
++                if capabilities.get(key) is not value:
++                    errors.append(f"{name}: capabilities.{key} must be {value!r}, "
++                                  f"got {capabilities.get(key)!r}")
++        return errors
++    except (TwinError, OSError) as exc:
++        return [str(exc)]
++
++
++def _changed_files() -> list[str]:
++    commands = [
++        ["git", "diff", "--name-only", "--", "real-video-enhancer", "manga-upscale"],
++        ["git", "diff", "--cached", "--name-only", "--", "real-video-enhancer", "manga-upscale"],
++        ["git", "ls-files", "--others", "--exclude-standard", "--",
++         "real-video-enhancer", "manga-upscale"],
++    ]
++    files = set()
++    for command in commands:
++        proc = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
++        if proc.returncode == 0:
++            files.update(line for line in proc.stdout.splitlines() if line)
++    return sorted(files)
++
++
++def review() -> int:
++    print("Twin review checklist (manual mirror/adapt/drop decisions):")
++    files = _changed_files()
++    if not files:
++        print("  No changed files reported in the companion folders.")
++    for path in files:
++        print(f"  - {path}")
++    print("\nFor every UI/logic change:")
++    print("  1. Mirror only shared features that make sense in both domains.")
++    print("  2. Adapt media types, catalogs, API fields, token headers, and job protocols.")
++    print("  3. Drop video-only features from manga and manga-only UI from video.")
++    print("  4. Update both manifests for shared changes; record exceptions.")
++    print("  5. Run: python3 tools/twin_sync.py check")
++    print("\nAutomatic sync is limited to TWIN.md and shared manifest sections;")
++    print("application source is never rewritten by this tool.")
++    return 0
++
++
++def sync(source: str, apply: bool = False) -> int:
++    """Synchronize only shared policy/manifest data; dry run by default."""
++    target = "manga" if source == "video" else "video"
++    try:
++        source_manifest = _manifest(source)
++        target_manifest = _manifest(target)
++        for key in ("schema_version", "shared_features", "domain_exclusions"):
++            if key in source_manifest:
++                target_manifest[key] = source_manifest[key]
++        target_path = FOLDERS[target] / MANIFEST
++        old_text = target_path.read_text(encoding="utf-8")
++        new_text = json.dumps(target_manifest, indent=2, ensure_ascii=False) + "\n"
++        policy_path = FOLDERS[target] / POLICY
++        old_policy = policy_path.read_text(encoding="utf-8")
++        source_policy = (FOLDERS[source] / POLICY).read_text(encoding="utf-8")
++        if not apply:
++            if old_text != new_text:
++                print("".join(difflib.unified_diff(
++                    old_text.splitlines(True), new_text.splitlines(True),
++                    fromfile=str(target_path), tofile=str(target_path) + " (synced)")))
++            if old_policy != source_policy:
++                print("".join(difflib.unified_diff(
++                    old_policy.splitlines(True), source_policy.splitlines(True),
++                    fromfile=str(policy_path), tofile=str(policy_path) + " (synced)")))
++            if old_text == new_text and old_policy == source_policy:
++                print("Shared policy/manifest already synchronized.")
++            print("Dry run only: no application source was changed.")
++            return 0
++        if old_text != new_text:
++            target_path.write_text(new_text, encoding="utf-8")
++        if old_policy != source_policy:
++            policy_path.write_text(source_policy, encoding="utf-8")
++        print(f"Synchronized shared policy/manifest: {source} -> {target}")
++        print("UI/logic changes still require manual mirror/adapt/drop review.")
++        return 0
++    except (TwinError, OSError) as exc:
++        print(f"error: {exc}", file=sys.stderr)
++        return 2
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    sub = parser.add_subparsers(dest="command", required=True)
++    sub.add_parser("check", help="check manifests, API payloads, and UI controls")
++    sub.add_parser("review", help="print a manual mirror/adapt/drop checklist")
++    sync_parser = sub.add_parser("sync", help="sync shared policy/manifest only")
++    sync_parser.add_argument("--source", choices=sorted(FOLDERS), required=True)
++    sync_parser.add_argument("--apply", action="store_true",
++                             help="write target files; default is a dry run")
++    args = parser.parse_args(argv)
++    if args.command == "check":
++        errors = check()
++        if errors:
++            for error in errors:
++                print(f"ERROR: {error}", file=sys.stderr)
++            return 1
++        print(f"twin contract: OK ({len(_manifest('video')['shared_features'])} shared features)")
++        return 0
++    if args.command == "review":
++        return review()
++    return sync(args.source, apply=args.apply)
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
