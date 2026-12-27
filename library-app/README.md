@@ -321,12 +321,25 @@ which taxonomy to resolve against (default: the built-in one of the same kind).
 - **Finish commits what you selected, not the whole folder**: unpicked items stay in `_ambiguous/`
   as open questions (the response reports them as `unasked`/`remaining`), and a staged item that a
   narrower commit did not answer stays staged.
+- **A pending item carries its own default**: every row shows the bucket the reading most likely
+  points at (`default: Photographs 0.55`, or `keep 0.72` when it is already there) and the model that
+  answered (`Qwen3-VL-8B-abliterated… ·2x` after re-asks). **Use defaults** stages every pending
+  picture under that bucket in one click, so "sort the rest the way the model sees it" is one
+  selection plus Finish — nothing is applied until then.
+- **Re-ask model** sends the selection (or everything pending) back to the model for a fresh
+  reading. It never moves a file: the sidecar's decision, shortlist and model name are refreshed,
+  the pass counter goes up, and the journal records the change of mind — so a stale first reading
+  can be argued with instead of parked forever.
+- **A bare filename is only an answer when it is unique.** Two buckets may hold `IMG_0001.jpg`;
+  answering by name then does nothing (and is reported as `unasked`) rather than deciding a file
+  nobody looked at. Full paths always work.
 
 | Route (JSON except where noted) | Purpose |
 |---|---|
 | `POST /api/media/queue` `{out, rules?}` | pending pictures + candidate chips |
 | `POST /api/media/stage` `{out, staged[]}` | persist + journal the staged selection (crash resume) |
 | `POST /api/media/review` `{out, answers[], on_reject?, dry_run?}` | apply one commit; returns remaining |
+| `POST /api/media/recheck` `{out, paths?, rules?, limit?}` | ask the model again about pending pictures (moves nothing) |
 | `POST /api/review/queue` (multipart backup) | same for a sorted Mihon backup |
 | `POST /api/review/stage` `{job, staged[]}` | persist staged Mihon answers against the job key |
 
@@ -485,7 +498,7 @@ KV cache scales with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs 
 
 ```bash
 python3 library-app/tests/test_librarian.py   # 63 tests
-python3 library-app/tests/test_sorter.py     # 99 tests
+python3 library-app/tests/test_sorter.py     # 105 tests
 ```
 
 63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
@@ -501,7 +514,7 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
 containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
 7 image-dependent tests skip cleanly without it.
 
-`test_sorter.py` (99 tests, same mock-server approach) covers the protobuf codec (wire order and
+`test_sorter.py` (105 tests, same mock-server approach) covers the protobuf codec (wire order and
 unknown fields), gzip/zip/raw backup containers, category creation + membership merge +
 `favorite` defaulting, report/cache output, `--out == --backup` refusal, dangling-order
 tolerance, the rules engine (priority, tie-break, `all`/`none`, namespaces, `re:` terms, word
@@ -537,7 +550,7 @@ the `_ambiguous/` + `Needs review` yes/no review loop (media and Mihon) includin
 - [x] **Sorter** (`sorter.py`): rule-first bucketing for Mihon backups (categories + ComicInfo.xml,
       add-only, validated rewrite) and for arbitrary picture folders (2D/3D/real, character vs
       object vs screenshot vs chart), with model fallback, suggestion confirm/auto, resume, and
-      99 offline tests.
+      105 offline tests.
 - [ ] Sorter: validate a rewritten `.tachibk` on a real phone restore (Mihon + a TachiyomiSY
       fork) — schema is confirmed in source, but a round-trip through the app is the final word.
 - [ ] Sorter: expose the media taxonomy per-bucket `tags` in the sidecar so the nh-dw-2.0 UI can

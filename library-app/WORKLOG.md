@@ -737,3 +737,33 @@ Tests: 94 -> **99** (staging is journaled before Finish, journal rebuild after a
 commit is journaled and clears only what it answered, a restarted slot resumes Mihon staging from
 `--session-dir`, a narrow Finish leaves the other item as a question).
 
+## Pending items keep their most likely bucket, and the pane can ask again
+
+**Ask.** Pictures that a manual pass leaves unanswered should stay pending *under the bucket they
+are most likely in* and be answerable by the model again, with the candidate attributed to the model
+that produced it.
+
+- Every queue row now carries `default` (`{bucket, p, keep}`): the reading with the highest
+  probability, which is the current bucket only when nothing else scores higher. The page renders it
+  as a green chip (`default: Photographs 0.55` / `keep 0.72`) and a new **Use defaults** button
+  stages every pending item under its own default in one click — still only staged.
+- Rows also carry `model` (recorded in the sidecar when the picture was sorted) and `passes`;
+  the row shows `Qwen3-VL-8B-abliterated… ·2x` and a tooltip with the full name, so "which model is
+  the candidate" is answerable per picture.
+- `POST /api/media/recheck {out, paths?, limit?}` re-asks the model (`second_opinion`) about the
+  selection or everything pending. It never moves a file: the sidecar's decision, shortlist, model
+  and `recheck.passes` are refreshed and the journal records a `recheck` event with the from/to
+  bucket. The page's **Re-ask model** button drives it, and a failed re-ask keeps the old reading.
+- A `Finish` that leaves work behind writes a `defer` event naming what is still a question and
+  where it would land, so the log explains an unfinished run instead of just ending.
+
+**Fixes from `REVIEW.md` in the same pass:** an answer can no longer be applied through a bare
+filename when two pending pictures share it (#1); the commit resolves "next bucket" with the same
+ruleset the queue displayed (#5); `ReviewOptions` replaces the hand-built `argparse.Namespace` and
+the `getattr` soup inside `review_media` (#6); unexpected slot errors are logged with a traceback and
+to `--session-dir/slot-errors.log` (#3); `write_session` merges under a lock (#7).
+
+Tests: 99 -> **105** (same-name collision, commit/queue taxonomy agreement, `default_bucket`
+preference, re-ask updates without moving, re-ask without an endpoint explains itself,
+`ReviewOptions` is the interface and `from_args` still maps the CLI).
+

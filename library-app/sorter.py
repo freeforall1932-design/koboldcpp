@@ -46,12 +46,15 @@ import re
 import shutil
 import struct
 import sys
+import threading
 import time
+import traceback
 import urllib.parse
 import urllib.request
 import zipfile
 import xml.etree.ElementTree as ET
 from collections import Counter, OrderedDict
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -2266,14 +2269,27 @@ def classify_images(base, paths, ruleset, args):
     return results
 
 
-def second_opinion(base, path, ruleset, args):
-    """Re-ask one ambiguous picture as a ranked shortlist (the 'multiple reading' pass)."""
+def model_knob(args, name, default, **overrides):
+    """One model-call setting: an explicit override wins, then ``args``, then default."""
+    if overrides.get(name) is not None:
+        return overrides[name]
+    return getattr(args, name, default) if args is not None else default
+
+
+def second_opinion(base, path, ruleset, args=None, **model_kwargs):
+    """Re-ask one ambiguous picture as a ranked shortlist (the 'multiple reading' pass).
+
+    ``args`` is optional so the slot can ask for a fresh reading without fabricating
+    an argparse namespace; pass ``max_side``/``think``/``resize``/``retries`` to tune it.
+    """
     prompt = SECOND_OPINION_PROMPT.format(menu=_bucket_menu(ruleset))
-    item = prepare_image_item(path, getattr(args, "max_side", 1024))
-    message = librarian.vision_message(prompt, [item], think=bool(args.think),
-                                       resize=bool(args.resize))
+    item = prepare_image_item(path, model_knob(args, "max_side", 1024, **model_kwargs))
+    message = librarian.vision_message(
+        prompt, [item], think=bool(model_knob(args, "think", False, **model_kwargs)),
+        resize=bool(model_knob(args, "resize", True, **model_kwargs)))
     messages = [{"role": "system", "content": SORT_PERSONA}, message]
-    text = chat(base, messages, max_tokens=900, temperature=0.1, retries=args.retries)
+    text = chat(base, messages, max_tokens=900, temperature=0.1,
+                retries=int(model_knob(args, "retries", 3, **model_kwargs)))
     parsed = librarian.extract_json(text)
     if not isinstance(parsed, dict):
         return None
@@ -2298,6 +2314,39 @@ def second_opinion(base, path, ruleset, args):
         "alternatives": [r for r in readings[1:] if (r.get("p") or 0) > 0],
         "p": readings[0].get("p") if readings else None,
     }
+
+
+def merge_second_opinion(decision, opinion, ruleset, path, probe=None):
+    """Fold a second-opinion reply into a decision, keeping the audit trail.
+
+    Used by the sort-time escalation and by the slot's "ask the model again" route,
+    so both produce the same shape of decision and the same shortlist.
+    """
+    top = (opinion.get("readings") or [{}])[0]
+    meta = dict(decision.get("meta") or {})
+    for key in ("subject", "content", "dimension"):
+        if top.get(key):
+            meta[key] = top[key]
+    if opinion.get("confidence") is not None:
+        meta["confidence"] = opinion["confidence"]
+    meta["evidence"] = opinion.get("evidence") or meta.get("evidence", "")
+    meta["alternatives"] = [
+        {"p": reading.get("p"), "subject": reading.get("subject"),
+         "content": reading.get("content")}
+        for reading in (opinion.get("readings") or [])[1:]]
+    meta["second_opinion"] = {key: opinion.get(key) for key in
+                              ("bucket", "confidence", "most_likely_present",
+                               "readings", "evidence")}
+    better = decide_media(ruleset, meta, probe, path, source="model")
+    better["source"] += "+2nd"
+    better["meta"] = meta
+    if meta.get("evidence"):
+        better["why"] = str(meta["evidence"])[:120]
+    present = opinion.get("most_likely_present")
+    if isinstance(present, (int, float)) and present < 0.5:
+        better["needs_review"] = True
+        better["why"] = (better["why"] + " | low presence probability").strip(" |")
+    return better
 
 
 def decide_media(ruleset, meta, probe, path, source="model"):
@@ -2377,9 +2426,10 @@ def cmd_media(args):
     cache = DecisionCache(args.cache or str(out_dir / "sort-cache.jsonl"))
 
     base = None
+    model_name = ""
     if mode != "offline":
         base = librarian.resolve_endpoint(args)
-        check_model(base, strict=args.require_abliterated)
+        model_name = check_model(base, strict=args.require_abliterated) or ""
         require_vision(base, needed=mode in ("auto", "thumbnail"))
 
     interactive = args.confirm or (not args.auto and sys.stdin.isatty())
@@ -2487,31 +2537,7 @@ def cmd_media(args):
             if not opinion:
                 revised.append((path, digest, decision, probe))
                 continue
-            top = (opinion.get("readings") or [{}])[0]
-            meta2 = dict(decision.get("meta") or {})
-            for key in ("subject", "content", "dimension"):
-                if top.get(key):
-                    meta2[key] = top[key]
-            if opinion.get("confidence") is not None:
-                meta2["confidence"] = opinion["confidence"]
-            meta2["evidence"] = opinion.get("evidence") or meta2.get("evidence", "")
-            meta2["alternatives"] = [
-                {"p": reading.get("p"), "subject": reading.get("subject"),
-                 "content": reading.get("content")}
-                for reading in (opinion.get("readings") or [])[1:]]
-            meta2["second_opinion"] = {k: opinion.get(k) for k in
-                                       ("bucket", "confidence", "most_likely_present",
-                                        "readings", "evidence")}
-            better = decide_media(ruleset, meta2, probe, path, source="model")
-            better["source"] += "+2nd"
-            # keep the (now re-labelled) evidence in the report/sidecar
-            better["meta"] = meta2
-            if meta2.get("evidence"):
-                better["why"] = str(meta2["evidence"])[:120]
-            present = opinion.get("most_likely_present")
-            if isinstance(present, (int, float)) and present < 0.5:
-                better["needs_review"] = True
-                better["why"] = (better["why"] + " | low presence probability").strip(" |")
+            better = merge_second_opinion(decision, opinion, ruleset, path, probe)
             revised.append((path, digest, better, probe))
             escalated += 1
         plan = revised
@@ -2567,9 +2593,12 @@ def cmd_media(args):
                     shutil.copy2(path, dest)
                 if args.sidecar:
                     sidecar = dest.with_name(dest.name + ".json")
+                    # `model` is what answered the question; a later review pass (or a
+                    # re-ask) can then say which model the candidate came from.
                     atomic_write_bytes(sidecar, json.dumps({
                         "source": str(path), "sha256": digest, "bucket": decision["bucket"],
                         "decision": decision, "probe": probe, "sorted_at": now_iso(),
+                        "model": model_name or "", "mode": mode,
                     }, indent=1, ensure_ascii=False).encode("utf-8"))
                 manifest[digest] = {"sha256": digest, "src": str(path), "dest": str(dest),
                                     "bucket": decision["bucket"], "ts": now_iso()}
@@ -2941,6 +2970,10 @@ REVIEW_HTML = """<!doctype html>
   <button id="keep" disabled>Keep</button>
   <button id="next" disabled title="fall through to the runner-up bucket">Next bucket</button>
   <button id="reject" disabled>Reject</button>
+  <button id="defaults" class="hidden" disabled
+          title="file every pending picture under the bucket it is most likely in">Use defaults</button>
+  <button id="recheck" class="hidden"
+          title="ask the model again about the selection (nothing moves)">Re-ask model</button>
   <button id="finish" class="primary" disabled>Finish</button>
 </header>
 <main>
@@ -3120,13 +3153,27 @@ function render() {
   $("pendingCount").textContent = pending.length + "/" + state.items.length;
   $("pending").innerHTML = pending.map((item) => {
     const id = keyOf(item);
+    const fallback = item.default && item.default.bucket;
+    const share = item.default && item.default.p != null
+      ? " " + Number(item.default.p).toFixed(2) : "";
+    const defchip = fallback
+      ? '<span class="chip keep" data-id="' + escapeHtml(id) + '" data-bucket="'
+        + escapeHtml(fallback) + '" title="most likely bucket — click to stage">'
+        + (fallback === item.bucket ? "keep" + escapeHtml(share)
+           : "default: " + escapeHtml(fallback) + escapeHtml(share)) + "</span>" : "";
     const chips = (item.candidates || []).slice(0, 3)
+      .filter((c) => c.bucket !== fallback)
       .map((c) => '<span class="chip next" data-id="' + escapeHtml(id) + '" data-bucket="'
         + escapeHtml(c.bucket) + '">' + escapeHtml(c.bucket) + "</span>").join(" ");
+    const model = item.model
+      ? '<span class="meta" title="answered by ' + escapeHtml(item.model) + '">'
+        + escapeHtml(String(item.model).split(".")[0].slice(0, 16))
+        + (item.passes ? " \u00b7" + item.passes + "x" : "") + "</span>" : "";
     return '<div class="row' + (state.selected.has(id) ? " sel" : "") + '" data-id="' + escapeHtml(id) + '">'
       + '<input type="checkbox" ' + (state.selected.has(id) ? "checked" : "") + ' data-check="' + escapeHtml(id) + '">'
       + '<span class="name" title="' + escapeHtml(item.evidence || item.question) + '">' + escapeHtml(labelOf(item)) + "</span>"
-      + '<span class="meta">' + escapeHtml(item.bucket) + "</span>" + chips + "</div>";
+      + '<span class="meta">' + escapeHtml(item.bucket) + "</span>" + model
+      + defchip + chips + "</div>";
   }).join("") || '<div style="padding:10px;color:#8d97a6">nothing left</div>';
 
   $("chips").innerHTML = destinations().map((name) =>
@@ -3148,6 +3195,10 @@ function render() {
   $("progressText").textContent = state.items.length
     ? state.staged.length + "/" + state.items.length + " staged" : "";
   renderHistory();
+  const mediaOnly = state.mode === "media" && !!state.out;
+  $("defaults").classList.toggle("hidden", !state.items.length);
+  $("recheck").classList.toggle("hidden", !mediaOnly);
+  $("defaults").disabled = !pending.length;
   const hasSelection = state.selected.size > 0 || state.staged.length > 0;
   ["keep", "next", "reject", "finish"].forEach((id) => { $(id).disabled = !hasSelection; });
   $("load").disabled = false;
@@ -3253,6 +3304,51 @@ $("keep").onclick = () => stage("__keep");
 $("next").onclick = () => stage("__next");
 $("reject").onclick = () => stage("__reject");
 $("finish").onclick = finish;
+$("defaults").onclick = () => {
+  const waiting = state.items.filter((item) => !state.staged.some((e) => e.id === keyOf(item)));
+  if (!waiting.length) { setStatus("nothing pending to file"); return; }
+  waiting.forEach((item) => {
+    const target = (item.default && item.default.bucket) || item.bucket;
+    state.staged.push({ id: keyOf(item), label: labelOf(item), kind: "bucket",
+                        bucket: target, target: target, before: item.bucket, why: "default" });
+  });
+  noteLocal("used the default for " + waiting.length + " item(s) (not committed)");
+  setStatus(waiting.length + " staged under their most likely bucket", "ok");
+  saveStaged();
+};
+$("recheck").onclick = async () => {
+  if (state.mode !== "media" || !state.out) {
+    setStatus("re-ask works on a sorted folder", "err");
+    return;
+  }
+  const ids = state.selected.size ? [...state.selected] : state.items.map(keyOf);
+  if (!ids.length) { setStatus("nothing pending to re-ask about"); return; }
+  $("recheck").disabled = true;
+  setStatus("asking the model again about " + ids.length + " picture(s)…");
+  try {
+    const response = await fetch("/api/media/recheck", {
+      method: "POST", headers: headers({"Content-Type": "application/json"}),
+      body: JSON.stringify({ out: state.out, rules: state.rules || undefined, paths: ids }) });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || ("HTTP " + response.status));
+    if (data.items) {
+      state.items = data.items;
+      state.queue = Object.assign({}, state.queue, data);
+      state.queue.items = data.items;
+    }
+    state.selected.clear();
+    noteLocal("re-asked the model about " + (data.asked || 0) + " picture(s) — nothing moved");
+    render();
+    setStatus("re-asked " + (data.asked || 0) + ", updated " + (data.updated || 0)
+      + ", failed " + (data.failed || 0) + (data.model ? " · " + data.model : "")
+      + (data.failed ? " — the failed ones kept their previous reading" : ""),
+      data.failed ? "err" : "ok");
+  } catch (error) {
+    setStatus(String(error.message || error), "err");
+  } finally {
+    $("recheck").disabled = false;
+  }
+};
 $("all").onclick = () => {
   state.items.filter((item) => !state.staged.some((e) => e.id === keyOf(item)))
     .forEach((item) => state.selected.add(keyOf(item)));
@@ -3415,13 +3511,42 @@ def cmd_serve(args):
         on_reject = str(payload.get("on_reject") or "next").lower()
         if on_reject not in ("next", "ask", "reject"):
             raise SlotError("on_reject must be next, ask or reject")
+        # The queue argued with this taxonomy, so the commit resolves "next bucket"
+        # with the same one — otherwise the pane lies about where a "no" lands.
+        ruleset = (load_rules(str(payload["rules"]), "media") if payload.get("rules")
+                   else ruleset_now("media"))
         stats = media_apply_answers(
-            root, rows, on_reject=on_reject,
+            root, rows, ruleset=ruleset, on_reject=on_reject,
             reject_bucket=payload.get("reject_bucket"),
             dry_run=bool(payload.get("dry_run")),
             rules_path=payload.get("rules"))
-        queue = media_review_queue(root, ruleset_now("media"))
+        queue = media_review_queue(root, ruleset)
         return {**stats, "remaining": queue["pending"], "session": queue["session"],
+                "staged": queue["staged"], "journal": queue["journal"]}
+
+    def slot_media_recheck(payload):
+        """Ask the model again about pictures that are still pending (never a move)."""
+        root = checked_root(payload.get("out"))
+        if not root.is_dir():
+            raise SlotError(f"{root} is not a folder")
+        if base is None:
+            raise SlotError("no model endpoint: start the slot with --url and keep the "
+                            "model loaded, then re-ask")
+        paths = payload.get("paths")
+        if paths is not None and not isinstance(paths, list):
+            raise SlotError("paths must be a JSON array")
+        try:
+            limit = int(payload.get("limit") or 25)
+        except (TypeError, ValueError) as exc:
+            raise SlotError("limit must be a number") from exc
+        ruleset = (load_rules(str(payload["rules"]), "media") if payload.get("rules")
+                   else ruleset_now("media"))
+        stats = media_recheck(root, base, paths=paths or None, ruleset=ruleset,
+                              model_name=model or "", limit=limit,
+                              max_side=getattr(args, "max_side", 1024),
+                              retries=getattr(args, "retries", 3))
+        queue = media_review_queue(root, ruleset)
+        return {**stats, "remaining": queue["pending"], "items": queue["items"],
                 "staged": queue["staged"], "journal": queue["journal"]}
 
     def slot_stage_mihon(payload):
@@ -3609,7 +3734,7 @@ def cmd_serve(args):
                 return
             work_dir = Path(tempfile.mkdtemp(prefix="sorter-slot-"))
             json_routes = ("/api/media/queue", "/api/media/review", "/api/media/stage",
-                           "/api/review/stage")
+                           "/api/media/recheck", "/api/review/stage")
             try:
                 if parsed.path in json_routes:
                     payload = self._json_body()
@@ -3619,6 +3744,8 @@ def cmd_serve(args):
                         self._json(200, slot_media_stage(payload))
                     elif parsed.path == "/api/media/review":
                         self._json(200, slot_media_review(payload))
+                    elif parsed.path == "/api/media/recheck":
+                        self._json(200, slot_media_recheck(payload))
                     else:
                         self._json(200, slot_stage_mihon(payload))
                     return
@@ -3661,6 +3788,15 @@ def cmd_serve(args):
             except ModelError as exc:
                 self._json(502, {"error": str(exc)})
             except Exception:
+                detail = traceback.format_exc()
+                warn("slot request failed:\n" + detail)
+                if session_dir is not None:
+                    try:
+                        with open(session_dir / "slot-errors.log", "a",
+                                  encoding="utf-8") as handle:
+                            handle.write(f"{now_iso()} {detail}\n")
+                    except OSError:
+                        pass
                 self._json(500, {"error": "internal slot error"})
             finally:
                 shutil.rmtree(work_dir, ignore_errors=True)
@@ -3762,17 +3898,28 @@ class Answers:
         return cls.from_rows(rows)
 
     @staticmethod
-    def _lookup(mapping, name):
-        for alias in (str(name), Path(str(name)).name):
-            if alias in mapping:
-                return mapping[alias]
+    def _lookup(mapping, name, allow_basename=True):
+        """Exact key first; the bare filename only when the caller allows it.
+
+        Two buckets can legitimately hold ``IMG_0001.jpg``. Falling back to the
+        basename then applies one answer to the wrong picture, which moves a file
+        nobody looked at — so ``allow_basename`` is False unless the name is unique
+        among the items being reviewed.
+        """
+        key = str(name)
+        if key in mapping:
+            return mapping[key]
+        if allow_basename:
+            base = Path(key).name
+            if base in mapping:
+                return mapping[base]
         return None
 
-    def answer(self, name):
-        return self._lookup(self.truth, name)
+    def answer(self, name, allow_basename=True):
+        return self._lookup(self.truth, name, allow_basename)
 
-    def bucket(self, name):
-        return self._lookup(self.buckets, name)
+    def bucket(self, name, allow_basename=True):
+        return self._lookup(self.buckets, name, allow_basename)
 
     def __bool__(self):
         return bool(self.truth or self.buckets)
@@ -3783,8 +3930,8 @@ def load_answers(path):
     return Answers.from_file(path)
 
 
-def _answered(name, answers, args):
-    value = answers.answer(name) if isinstance(answers, Answers) else None
+def _answered(name, answers, args, allow_basename=True):
+    value = answers.answer(name, allow_basename) if isinstance(answers, Answers) else None
     if value is not None:
         return value
     if getattr(args, "yes", False):
@@ -3794,8 +3941,8 @@ def _answered(name, answers, args):
     return None
 
 
-def _wanted_bucket(name, answers):
-    return answers.bucket(name) if isinstance(answers, Answers) else None
+def _wanted_bucket(name, answers, allow_basename=True):
+    return answers.bucket(name, allow_basename) if isinstance(answers, Answers) else None
 
 
 def _ask(question):
@@ -3849,6 +3996,35 @@ def candidate_buckets(ruleset, decision, probe=None, stem="", limit=4):
             found.append({"bucket": name, "p": 0.0, "why": "model suggestion"})
     found.sort(key=lambda item: item["p"], reverse=True)
     return found[:limit] if limit else found
+
+
+def default_bucket(decision, candidates=None, current=None):
+    """The bucket a pending picture is *most likely* in, plus that probability.
+
+    The bucket it already sits in only wins when the reading is at least as strong as
+    every alternative; otherwise the top runner-up is the better default. This is what
+    a "use the default" click files it as, and what a pending row advertises.
+    """
+    decision = decision or {}
+    current = str(current or decision.get("bucket") or "")
+    decided = str(decision.get("bucket") or current)
+    confidence = _probability(decision.get("confidence"), None)
+    if "rule" in str(decision.get("source") or ""):
+        # a rule match reports confidence 1.0, which means "matched", not "certain":
+        # the honest number is the model's own, kept in meta.
+        confidence = _probability((decision.get("meta") or {}).get("confidence"), None)
+    # The confidence belongs to the bucket the reading named, not to wherever the
+    # picture happens to sit: a fresh re-ask can decide "Scenes" while it is still
+    # parked in Objects, and the default must follow the reading.
+    best = decided or current
+    best_p = confidence if confidence is not None else 0.0
+    for cand in candidates or []:
+        p = _probability(cand.get("p"), 0.0)
+        if p > best_p + 1e-9:
+            best, best_p = str(cand.get("bucket") or ""), p
+    return {"bucket": best or current,
+            "p": round(best_p, 3) if best_p else None,
+            "keep": bool(best) and best == current}
 
 
 def _choose_bucket(candidates, ruleset, args):
@@ -3944,12 +4120,58 @@ def _review_destination(root, bucket_name, slugs):
     return Path(root) / (slug or REJECT_DIR)
 
 
-def review_media(root, answers=None, args=None):
+@dataclass(frozen=True)
+class ReviewOptions:
+    """What one review pass needs, without an ``argparse.Namespace`` in the loop.
+
+    The CLI still fills most of it from flags, but the slot builds it explicitly, so
+    a new option cannot silently default on one side and differ on the other.
+    """
+
+    no_prompt: bool = False
+    skip_unanswered: bool = False
+    yes: bool = False
+    no: bool = False
+    dry_run: bool = False
+    limit: int = 0
+    manifest: str = ""
+    reject_bucket: str = ""
+    on_reject: str = "next"
+    rules: str = ""
+    ruleset: object = None          # a preloaded RuleSet wins over `rules`
+
+    @classmethod
+    def from_args(cls, args=None):
+        def pick(name, default=None):
+            return getattr(args, name, default) if args is not None else default
+        try:
+            limit = int(pick("limit") or 0)
+        except (TypeError, ValueError):
+            limit = 0
+        options = cls(
+            no_prompt=bool(pick("no_prompt")),
+            skip_unanswered=bool(pick("skip_unanswered")),
+            yes=bool(pick("yes")),
+            no=bool(pick("no")),
+            dry_run=bool(pick("dry_run")),
+            limit=limit,
+            manifest=str(pick("manifest") or ""),
+            reject_bucket=str(pick("reject_bucket") or ""),
+            on_reject=str(pick("on_reject") or "next").lower(),
+            rules=str(pick("rules") or ""))
+        return options.with_ruleset(getattr(args, "ruleset", None))
+
+    def with_ruleset(self, ruleset):
+        return replace(self, ruleset=ruleset) if ruleset is not None else self
+
+
+def review_media(root, answers=None, args=None, options=None):
     """Walk every <bucket>/_ambiguous/ group; one question, then the next bucket or a pick."""
     root = Path(root).expanduser()
     if not root.is_dir():
         die(f"{root} is not a folder — pass the --out directory of a media run")
     answers = answers if isinstance(answers, Answers) else Answers()
+    opts = options if isinstance(options, ReviewOptions) else ReviewOptions.from_args(args)
     files = sorted(p for p in root.rglob(f"{REVIEW_DIR}/*") if p.is_file()
                    and not p.name.endswith(".json"))
     stats = {"asked": 0, "kept": 0, "rejected": 0, "moved": 0, "skipped": 0, "dry": 0}
@@ -3958,15 +4180,17 @@ def review_media(root, answers=None, args=None):
         return stats
     # The built-in media taxonomy unless a custom rules file is given, so a "no"
     # resolves to a real next bucket instead of a junk drawer.
-    ruleset = load_rules(getattr(args, "rules", None), "media")
-    reject_dir = root / (getattr(args, "reject_bucket", None) or REJECT_DIR)
+    ruleset = opts.ruleset if opts.ruleset is not None else load_rules(opts.rules or None, "media")
+    reject_dir = root / (opts.reject_bucket or REJECT_DIR)
     answers_log = root / REVIEW_MANIFEST
-    on_reject = (getattr(args, "on_reject", None) or "next").lower()
+    on_reject = (opts.on_reject or "next").lower()
     slugs = SlugRegistry()
     moves = {}
     decisions = []
-    manifest_path = getattr(args, "manifest", None) or root / MANIFEST_NAME
-    limit = getattr(args, "limit", None) or 0
+    manifest_path = Path(opts.manifest) if opts.manifest else root / MANIFEST_NAME
+    limit = opts.limit or 0
+    # A bare filename only answers a picture when no other pending picture shares it.
+    name_counts = Counter(p.name for p in files)
     for path in files:
         if limit and stats["asked"] >= limit:
             break
@@ -3985,24 +4209,25 @@ def review_media(root, answers=None, args=None):
         stem = path.stem.replace("_", " ")
         candidates = candidate_buckets(ruleset, decision, probe, stem)
         question = review_question(decision)
-        answer = _answered(str(path), answers, args)
-        if answer is None and getattr(args, "skip_unanswered", False):
+        unique_name = name_counts[path.name] == 1
+        answer = _answered(str(path), answers, opts, allow_basename=unique_name)
+        if answer is None and opts.skip_unanswered:
             # A human reviewed *some* items and pressed Finish: the rest are still
             # questions, not decisions. Leave them parked so the pane can resume.
             stats["unasked"] = stats.get("unasked", 0) + 1
             continue
-        if answer is None and getattr(args, "no_prompt", False):
+        if answer is None and opts.no_prompt:
             answer = True                      # unattended: keep, and say so
             stats["unanswered"] = stats.get("unanswered", 0) + 1
         if answer is None:
-            if not getattr(args, "dry_run", False):
+            if not opts.dry_run:
                 print(f"\n{path.relative_to(root)}")
                 evidence = (decision.get("meta") or {}).get("evidence") or decision.get("why")
                 if evidence:
                     print(f"  evidence: {str(evidence)[:160]}")
             answer = _ask(question)
 
-        target_bucket = _wanted_bucket(str(path), answers)
+        target_bucket = _wanted_bucket(str(path), answers, allow_basename=unique_name)
         if answer and target_bucket is None:
             target = bucket_dir / path.name          # yes: promote in place
         else:
@@ -4011,8 +4236,8 @@ def review_media(root, answers=None, args=None):
                 if answer is False:
                     if on_reject == "reject":
                         target_bucket = reject_dir.name
-                    elif on_reject == "ask" and not getattr(args, "no_prompt", False):
-                        target_bucket = _choose_bucket(candidates, ruleset, args)
+                    elif on_reject == "ask" and not opts.no_prompt:
+                        target_bucket = _choose_bucket(candidates, ruleset, opts)
                     if not target_bucket and on_reject != "reject":
                         target_bucket = (candidates[0]["bucket"]
                                          if candidates else reject_dir.name)
@@ -4020,7 +4245,7 @@ def review_media(root, answers=None, args=None):
                 target_bucket = reject_dir.name
             target = _review_destination(root, target_bucket, slugs) / path.name
         stats["asked"] += 1
-        if getattr(args, "dry_run", False):
+        if opts.dry_run:
             stats["dry"] += 1
             verdict = ("keep" if (answer and target_bucket is None)
                        else f"-> {target.parent.name}/")
@@ -4052,7 +4277,7 @@ def review_media(root, answers=None, args=None):
                                      "at": now_iso()},
                                     ensure_ascii=False) + "\n")
     changed = _rewrite_manifest_paths(manifest_path, moves)
-    if getattr(args, "dry_run", False):
+    if opts.dry_run:
         journal_append(root, "commit", mode="media", dry=True,
                        asked=stats["asked"], changes=decisions)
     else:
@@ -4060,7 +4285,7 @@ def review_media(root, answers=None, args=None):
                        asked=stats["asked"], kept=stats["kept"],
                        moved=stats["moved"], rejected=stats["rejected"],
                        skipped=stats["skipped"], changes=decisions)
-    if not getattr(args, "dry_run", False):
+    if not opts.dry_run:
         info("")
         rejected = (f", {stats['moved']} re-bucketed" if stats["moved"] else "")
         info(f"review: {stats['kept']} kept{rejected}, {stats['skipped']} error(s)"
@@ -4240,6 +4465,9 @@ def mihon_review_queue(backup, ruleset=None, report_path=None,
                 "question": row.get("question") or review_question(decision),
                 "confidence": row.get("confidence"),
                 "candidates": candidates,
+                "default": default_bucket(decision, candidates,
+                                          decided[0] if decided else ""),
+                "model": str(row.get("model") or ""),
             })
     return {
         "pending": len(items),
@@ -4251,6 +4479,7 @@ def mihon_review_queue(backup, ruleset=None, report_path=None,
 
 
 REVIEW_SESSION = "review-session.json"
+_SESSION_LOCK = threading.Lock()      # the snapshot is read-modify-write
 
 
 def _session_path(root):
@@ -4282,19 +4511,22 @@ def read_session(root):
 
 
 def write_session(root, staged=None, committed=None):
-    payload = read_session(root)
-    if staged is not None:
-        payload["staged"] = staged
-    if committed is not None:
-        merged = list(payload.get("committed") or []) + list(committed)
-        payload["committed"] = merged[-500:]
-    payload["updated"] = now_iso()
-    try:
-        atomic_write_bytes(_session_path(root),
-                           json.dumps(payload, indent=1, ensure_ascii=False).encode("utf-8"))
-    except OSError as exc:
-        warn(f"could not save the review session: {exc}")
-    return payload
+    """Merge into the session snapshot under a lock (two tabs can stage at once)."""
+    with _SESSION_LOCK:
+        payload = read_session(root)
+        if staged is not None:
+            payload["staged"] = staged
+        if committed is not None:
+            merged = list(payload.get("committed") or []) + list(committed)
+            payload["committed"] = merged[-500:]
+        payload["updated"] = now_iso()
+        try:
+            atomic_write_bytes(_session_path(root),
+                               json.dumps(payload, indent=1,
+                                          ensure_ascii=False).encode("utf-8"))
+        except OSError as exc:
+            warn(f"could not save the review session: {exc}")
+        return payload
 
 
 REVIEW_JOURNAL = "review-journal.jsonl"
@@ -4427,17 +4659,24 @@ def media_review_queue(out_dir, ruleset=None):
                 payload = {}
         decision = payload.get("decision") or {"bucket": path.parent.parent.name}
         probe = payload.get("probe") or {}
+        bucket = path.parent.parent.name
         candidates = candidate_buckets(ruleset, decision, probe,
                                        path.stem.replace("_", " "))
+        recheck = payload.get("recheck") or {}
         items.append({
             "path": str(path),
             "name": path.name,
-            "bucket": path.parent.parent.name,
+            "bucket": bucket,
             "question": review_question(decision),
             "evidence": str((decision.get("meta") or {}).get("evidence")
                             or decision.get("why") or "")[:200],
             "confidence": decision.get("confidence"),
             "candidates": candidates,
+            # Where it would go on "use the default", and who said so.
+            "default": default_bucket(decision, candidates, bucket),
+            "model": str(payload.get("model") or ""),
+            "passes": int(recheck.get("passes") or 0),
+            "rechecked_at": payload.get("rechecked_at"),
         })
     session = read_session(root)
     return {
@@ -4455,18 +4694,98 @@ def media_review_queue(out_dir, ruleset=None):
     }
 
 
-def media_apply_answers(out_dir, rows, ruleset=None, on_reject="next",
+def media_recheck(out_dir, base, paths=None, ruleset=None, model_name="", limit=25,
+                  **model_kwargs):
+    """Ask the model again about pictures that are still pending.
+
+    Nothing moves: the reading, the shortlist and the model name are refreshed, so the
+    next pass argues with the model's latest answer instead of a stale one. ``paths``
+    selects specific pictures (full path or a unique filename); the rest are left
+    alone, which is what keeps a re-ask from turning into a re-sort.
+    """
+    root = Path(out_dir).expanduser()
+    if not root.is_dir():
+        raise SlotError(f"{root} is not a folder")
+    ruleset = ruleset if ruleset is not None else load_rules(None, "media")
+    files = sorted(p for p in root.rglob(f"{REVIEW_DIR}/*") if p.is_file()
+                   and not p.name.endswith(".json"))
+    wanted = [str(item) for item in (paths or []) if str(item).strip()]
+    if wanted:
+        exact = set(wanted)
+        names = Counter(Path(item).name for item in wanted)
+        files = [p for p in files
+                 if str(p) in exact or (names[Path(p).name] == 1
+                                        and Path(p).name in set(names))]
+    files = files[:max(1, int(limit or 25))]
+    stats = {"asked": 0, "updated": 0, "failed": 0, "model": model_name or "",
+             "items": []}
+    changes = []
+    for path in files:
+        sidecar = _sidecar_of(path)
+        payload = {}
+        if sidecar.is_file():
+            try:
+                loaded = json.loads(sidecar.read_text(encoding="utf-8"))
+                payload = loaded if isinstance(loaded, dict) else {}
+            except (OSError, json.JSONDecodeError):
+                payload = {}
+        decision = payload.get("decision") or {"bucket": path.parent.parent.name}
+        probe = payload.get("probe") or {}
+        stats["asked"] += 1
+        try:
+            opinion = second_opinion(base, path, ruleset, None, **model_kwargs)
+        except ModelError as exc:
+            stats["failed"] += 1
+            warn(f"re-ask failed for {path.name}: {exc}")
+            continue
+        if not opinion:
+            stats["failed"] += 1
+            continue
+        fresh = merge_second_opinion(decision, opinion, ruleset, path, probe)
+        payload["decision"] = fresh
+        payload["model"] = model_name or payload.get("model") or ""
+        stats["model"] = stats["model"] or str(payload["model"] or "")
+        counter = payload.get("recheck") if isinstance(payload.get("recheck"), dict) else {}
+        counter["passes"] = int(counter.get("passes") or 0) + 1
+        counter["at"] = now_iso()
+        counter["from_bucket"] = decision.get("bucket")
+        payload["recheck"] = counter
+        payload["rechecked_at"] = now_iso()
+        try:
+            atomic_write_bytes(sidecar, json.dumps(payload, indent=1,
+                                                   ensure_ascii=False).encode("utf-8"))
+        except OSError as exc:
+            warn(f"could not save the new reading for {path.name}: {exc}")
+            stats["failed"] += 1
+            continue
+        stats["updated"] += 1
+        stats["items"].append({"path": str(path), "name": path.name,
+                               "bucket": fresh.get("bucket"),
+                               "confidence": fresh.get("confidence")})
+        changes.append({"id": str(path), "name": path.name,
+                        "from": decision.get("bucket"), "to": fresh.get("bucket")})
+    if changes:
+        journal_append(root, "recheck", mode="media", model=stats["model"],
+                       changes=changes)
+    return stats
+
+
+def media_apply_answers(out_dir, rows, options=None, ruleset=None, on_reject="next",
                         reject_bucket=None, dry_run=False, rules_path=None):
-    """Apply a staged batch: one call, the same engine the CLI uses."""
+    """Apply a staged batch: one call, the same engine the CLI uses.
+
+    ``ruleset`` is the taxonomy the *queue* argued with (`--media-rules`, or the
+    folder's own rules); passing it here is what keeps "next bucket" meaning the
+    same thing on both sides of the pane.
+    """
     root = Path(out_dir).expanduser()
     answers = Answers.from_rows(rows)
-    args = argparse.Namespace(
-        yes=False, no=False, no_prompt=True, skip_unanswered=True,
-        dry_run=dry_run, limit=None,
-        manifest=None, reject_bucket=reject_bucket, on_reject=on_reject,
-        rules=rules_path or None)
+    opts = options if isinstance(options, ReviewOptions) else ReviewOptions(
+        no_prompt=True, skip_unanswered=True, dry_run=dry_run,
+        reject_bucket=str(reject_bucket or ""), on_reject=on_reject,
+        rules=str(rules_path or ""), ruleset=ruleset)
     before = (read_session(root) or {}).get("staged") or []
-    stats = review_media(root, answers, args)
+    stats = review_media(root, answers, options=opts)
     if not dry_run:
         committed = [{"key": key, "bucket": value}
                      for key, value in (answers.truth or {}).items()]
@@ -4480,6 +4799,13 @@ def media_apply_answers(out_dir, rows, ruleset=None, on_reject="next",
                 if _entry_id(entry) not in answered
                 and Path(_entry_id(entry)).name not in answered]
         write_session(root, staged=left, committed=committed)
+        unasked = int(stats.get("unasked") or 0)
+        if unasked or left:
+            # "Still a question, filed under its most likely bucket" belongs in the
+            # log too, otherwise the work looks unfinished with no explanation.
+            journal_append(root, "defer", mode="media", count=unasked,
+                           changes=[{"id": _entry_id(entry), "to": entry.get("bucket")}
+                                    for entry in left if isinstance(entry, dict)])
     return stats
 
 

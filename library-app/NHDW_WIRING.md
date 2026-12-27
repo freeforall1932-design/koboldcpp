@@ -306,10 +306,16 @@ POST /api/media/queue     {"out": "/home/me/Pictures/sorted", "rules": "rules.js
      "items": [{"path": ".../Objects/_ambiguous/odd_a.png", "name": "odd_a.png",
                 "bucket": "Objects", "question": "Keep this in Objects?",
                 "evidence": "bezel and a seam are visible…", "confidence": 0.55,
-                "candidates": [{"bucket": "Photographs", "p": 0.5, "why": "next best reading"}]}],
-     "staged": [...], "committed": 12, "session": ".../review-session.json"}
+                "candidates": [{"bucket": "Photographs", "p": 0.5, "why": "next best reading"}],
+                "default": {"bucket": "Objects", "p": 0.55, "keep": true},
+                "model": "Qwen3-VL-8B-Instruct-abliterated-v2.Q6_K", "passes": 0}],
+     "staged": [...], "committed": 12, "session": ".../review-session.json",
+     "journal": [{"t": "...", "event": "stage", "changes": [{"id": "...", "to": "Photographs"}]}]}
 
 POST /api/media/stage     {"out": "...", "staged": [{"id": "odd_a.png", "bucket": "Photographs"}]}
+POST /api/media/recheck   {"out": "...", "paths": [".../odd_a.png"], "limit": 25}
+ -> {"asked": 1, "updated": 1, "failed": 0, "model": "Qwen3-VL-8B-abliterated…",
+     "remaining": 1, "items": [...refreshed...]}      # nothing moves, only the reading
 POST /api/media/review    {"out": "...", "answers": [{"keys": ["odd_a.png"], "bucket": "Photographs"}],
                            "on_reject": "next", "dry_run": false}
  -> {"asked": 1, "kept": 0, "moved": 1, "skipped": 0, "remaining": 0, "session": "…"}
@@ -320,7 +326,15 @@ POST /api/media/review    {"out": "...", "answers": [{"keys": ["odd_a.png"], "bu
   back, `Finish` commits once.
 - Media routes are off without `--media-root DIR` and refuse any folder outside those roots.
 - `on_reject` semantics are the slot's own (`next` = runner-up bucket, `reject` = `_rejected/`),
-  identical to the CLI flags.
+  identical to the CLI flags — and the commit resolves them with the **same** ruleset the queue
+  used (`--media-rules` or the folder's `rules.json`), so the pane cannot promise one bucket and
+  file another.
+- `default` is where "use the default" would file the picture: the reading with the highest
+  probability, which is its current bucket only when that reading is at least as strong as every
+  alternative. `model` names what answered (recorded in the sidecar at sort time), and `passes`
+  counts re-asks.
+- A bare filename answers nothing when two pending pictures share it (full paths always work);
+  the unsafe case is reported as `unasked` instead of guessing.
 
 ## 4d. Interruptions: nothing is redone from scratch
 

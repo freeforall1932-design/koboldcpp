@@ -1846,7 +1846,147 @@ class TestMediaSlot(SorterTest):
         # the staged item this commit did not answer is still staged, not forgotten
         self.assertEqual([entry["id"] for entry in result["staged"]],
                          [staged[1]["id"]])
-        self.assertEqual([e["event"] for e in result["journal"]], ["stage", "commit"])
+        self.assertEqual([e["event"] for e in result["journal"]],
+                         ["stage", "commit", "defer"])
+        # the deferral says which item is still a question and where it would land
+        deferred = result["journal"][-1]
+        self.assertEqual(deferred["count"], 1)
+        self.assertEqual([entry["id"] for entry in deferred["changes"]],
+                         [staged[1]["id"]])
+
+    def test_same_filename_in_two_buckets_is_not_answered_by_name(self):
+        out = self.dir / "out"
+        for bucket in ("Objects", "Scenery"):
+            folder = out / bucket / "_ambiguous"
+            folder.mkdir(parents=True)
+            (folder / "IMG_0001.png").write_bytes(png_bytes(20, 20))
+            (folder / "IMG_0001.png.json").write_text(json.dumps({
+                "decision": {"bucket": bucket, "confidence": 0.55},
+                "probe": {"subject": "object"}}), encoding="utf-8")
+        port = self.start(out)
+        _status, _headers, body = self.call_json(port, "/api/media/queue",
+                                                 {"out": str(out)})
+        self.assertEqual(json.loads(body)["pending"], 2)
+        # answering the bare filename must not decide both pictures
+        _status, _headers, body = self.call_json(
+            port, "/api/media/review",
+            {"out": str(out), "answers": [{"keys": ["IMG_0001.png"], "bucket": "Objects"}]})
+        result = json.loads(body)
+        self.assertEqual(result["asked"], 0)
+        self.assertEqual(result["unasked"], 2)
+        self.assertEqual(result["remaining"], 2)
+        for bucket in ("Objects", "Scenery"):
+            self.assertTrue((out / bucket / "_ambiguous" / "IMG_0001.png").is_file())
+        # the full path is unambiguous
+        _status, _headers, body = self.call_json(
+            port, "/api/media/review",
+            {"out": str(out),
+             "answers": [{"keys": [str(out / "Scenery" / "_ambiguous" / "IMG_0001.png")],
+                          "bucket": "Scenery"}]})
+        result = json.loads(body)
+        self.assertEqual(result["moved"], 1)
+        self.assertEqual(result["remaining"], 1)
+        self.assertTrue((out / "Scenery" / "IMG_0001.png").is_file())
+        self.assertTrue((out / "Objects" / "_ambiguous" / "IMG_0001.png").is_file())
+
+    def test_commit_uses_the_same_taxonomy_as_the_queue(self):
+        out = self.dir / "out"
+        folder = out / "Objects" / "_ambiguous"
+        folder.mkdir(parents=True)
+        (folder / "sketch.png").write_bytes(png_bytes(20, 20))
+        (folder / "sketch.png.json").write_text(json.dumps({
+            "decision": {"bucket": "Objects", "confidence": 0.4,
+                         "meta": {"alternatives": [{"bucket": "Sketches", "p": 0.6}]}},
+            "probe": {"subject": "object"}}), encoding="utf-8")
+        custom = write_rules(self.dir / "custom.json", [
+            {"name": "Objects", "priority": 20, "any": {"subject": ["object"]}},
+            {"name": "Sketches", "priority": 10, "any": {"subject": ["pencilled"]}},
+        ])
+        ruleset = sorter.load_rules(str(custom), "media")
+        # a "no" falls through to the runner-up — in *this* taxonomy
+        stats = sorter.media_apply_answers(
+            out, [{"answer": False, "keys": [str(folder / "sketch.png")]}],
+            ruleset=ruleset)
+        self.assertEqual(stats["moved"], 1)
+        self.assertTrue((out / "Sketches" / "sketch.png").is_file())
+        self.assertFalse((out / sorter.REJECT_DIR).exists())
+
+    def test_default_bucket_prefers_the_likelier_reading(self):
+        candidates = [{"bucket": "Scenes", "p": 0.6, "why": "runner-up reading"}]
+        unsure = sorter.default_bucket({"bucket": "Objects", "confidence": 0.4},
+                                       candidates, "Objects")
+        self.assertEqual(unsure["bucket"], "Scenes")
+        self.assertFalse(unsure["keep"])
+        sure = sorter.default_bucket({"bucket": "Objects", "confidence": 0.7},
+                                     candidates, "Objects")
+        self.assertEqual(sure["bucket"], "Objects")
+        self.assertTrue(sure["keep"])
+        self.assertEqual(sure["p"], 0.7)
+
+    def test_recheck_asks_the_model_again_and_moves_nothing(self):
+        out = self.sorted_with_guesses()
+        port = self.start(out)
+        _status, _headers, body = self.call_json(port, "/api/media/queue",
+                                                 {"out": str(out)})
+        item = json.loads(body)["items"][0]
+        MockKobold.chat_content = json.dumps({
+            "bucket": "Scenery", "confidence": 0.71, "most_likely_present": 0.8,
+            "evidence": "a horizon and a flat sky",
+            "readings": [{"p": 0.71, "subject": "scenery", "content": "landscape"},
+                         {"p": 0.29, "subject": "object", "content": "product_shot"}]})
+        status, _headers, body = self.call_json(
+            port, "/api/media/recheck", {"out": str(out), "paths": [item["path"]]})
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual(result["asked"], 1)
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(result["failed"], 0)
+        # the picture did not move; only its reading changed
+        self.assertTrue(Path(item["path"]).is_file())
+        self.assertEqual(result["remaining"], 1)
+        self.assertEqual(result["journal"][-1]["event"], "recheck")
+        reread = [row for row in result["items"] if row["name"] == item["name"]][0]
+        self.assertEqual(reread["passes"], 1)
+        # the sort recorded which model answered, and the re-ask kept that attribution
+        self.assertIn("Qwen3-VL", reread["model"])
+        self.assertEqual(reread["default"]["bucket"], "Scenery")
+        sidecar = json.loads(Path(item["path"] + ".json").read_text())
+        self.assertEqual(sidecar["recheck"]["passes"], 1)
+        self.assertIn("second_opinion", sidecar["decision"]["meta"])
+
+    def test_recheck_without_a_model_endpoint_explains_itself(self):
+        out = self.sorted_with_guesses()
+        args = sorter.build_parser().parse_args(
+            ["serve", "--host", "127.0.0.1", "--port", "0", "--token", "s3cret",
+             "--media-root", str(out)])
+        # no --url: the slot is rules-only, so a re-ask cannot be honoured
+        def run():
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                sorter.cmd_serve(args)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        for _ in range(200):
+            if getattr(args, "bound_port", None):
+                break
+            time.sleep(0.02)
+        port = getattr(args, "bound_port")
+        self.assertTrue(port)
+        status, _headers, body = self.call_json(port, "/api/media/recheck",
+                                                {"out": str(out)})
+        self.assertEqual(status, 400)
+        self.assertIn("no model endpoint", json.loads(body)["error"])
+
+    def test_review_options_are_the_engines_real_interface(self):
+        out = self.sorted_with_guesses()
+        options = sorter.ReviewOptions(dry_run=True)
+        before = sorted(p.name for p in out.rglob("*.png"))
+        stats = sorter.review_media(out, sorter.Answers(), options=options)
+        self.assertEqual(stats["dry"], 1)
+        self.assertEqual(sorted(p.name for p in out.rglob("*.png")), before)
+        # from_args still maps the CLI flags onto the same object
+        args = sorter.build_parser().parse_args(["review", "--out", str(out), "--yes"])
+        self.assertTrue(sorter.ReviewOptions.from_args(args).yes)
 
     def test_mihon_staging_survives_a_slot_restart(self):
         state = self.dir / "slot-state"

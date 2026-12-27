@@ -14,7 +14,7 @@ Line numbers are from this commit; they will drift, the function names will not.
 
 ## P0 — data integrity and exposure
 
-### 1. An answer can be applied to the wrong file (basename fallback)
+### 1. An answer can be applied to the wrong file (basename fallback) — **fixed**
 `sorter.py` — `Answers._lookup` (~3765), used by `_answered`/`_wanted_bucket`.
 
 ```python
@@ -44,7 +44,7 @@ anyone who finds the port. `manga-picture-upscale/INTEGRATION.md` already says b
 is passed (or at minimum print a loud `warn()` and repeat it in the startup banner). Same guard in
 the upscaler slot for symmetry.
 
-### 3. Every unexpected slot error is thrown away
+### 3. Every unexpected slot error is thrown away — **fixed** (traceback + `slot-errors.log`)
 `sorter.py` — `do_POST` (~3663): `except Exception: self._json(500, {"error": "internal slot error"})`.
 
 Eleven `except Exception:` blocks in `sorter.py` and seventeen in `librarian.py`, none of which log.
@@ -68,7 +68,7 @@ durability win in the repo.
 
 ## P1 — correctness and gaps
 
-### 5. The queue and the commit can resolve buckets with different rules
+### 5. The queue and the commit can resolve buckets with different rules — **fixed**
 `sorter.py` — `media_apply_answers` (~4458) takes a `ruleset` argument it never uses, and passes
 `rules=rules_path or None`. `slot_media_review` therefore commits against the built-in media
 taxonomy even when the slot was started with `--media-rules` and the queue (via
@@ -80,7 +80,7 @@ runner-up instead. Silent, and very hard to explain to a user.
 **Fix:** delete the dead `ruleset` parameter or honour it — `review_media` should accept a
 preloaded `RuleSet`, and the slot should pass the same object to both queue and commit.
 
-### 6. `argparse.Namespace` built by hand is the engine's real interface
+### 6. `argparse.Namespace` built by hand is the engine's real interface — **fixed** (`ReviewOptions`)
 `sorter.py` — `media_apply_answers` (~4463) fabricates `Namespace(yes=False, no=True, limit=None, …)`
 and `review_media` reads ~30 options through `getattr(args, "...")`. Any new option defaults
 silently in the web path, so the CLI and the page can diverge without a test failing.
@@ -89,7 +89,7 @@ silently in the web path, so the CLI and the page can diverge without a test fai
 `rules`, `limit`, `dry_run`, `manifest`) built explicitly by both `cmd_review` and the slot; drop
 `getattr` soup from the engine.
 
-### 7. Session writes are read-modify-write across threads
+### 7. Session writes are read-modify-write across threads — **fixed** (lock)
 `sorter.py` — `write_session` (~4284), `save_mihon_staged`, called from a `ThreadingHTTPServer`.
 
 Two tabs (or the page and a script) staging at the same moment can lose an update; `read_session`
