@@ -97,8 +97,27 @@ only the shared sections).
 The restructure was done with `git mv`, so git can follow it — give rename
 detection enough room and let it carry the renames through the merge:
 
+**Always run the pre-flight first.** A merge attempted in a clone without a
+usable merge base conflicts on *every* file — that is exactly what a 781-path
+report with **zero stage-1 rows** means (stage 2 = ours, stage 3 = theirs,
+nothing at stage 1 = git found no common ancestor). Truncated (shallow) or
+rewritten history produces that, and no amount of rename detection fixes it.
+
 ```bash
 git fetch upstream
+python3 tools/sync_preflight.py --ref upstream/concedo
+```
+
+- `BLOCKED` → do not merge. Shallow clone: `git fetch --unshallow`. No common
+  ancestor: re-land these commits on upstream (`git rebase --onto`) instead of
+  merging.
+- `CONFLICTS` → it prints the *only* list worth reading: files changed on both
+  sides since the merge base. A 3-way conflict is a subset of it.
+- `CLEAN` → nothing overlaps; merge normally.
+
+Then merge, letting git follow the restructure's renames:
+
+```bash
 git -c merge.renameLimit=10000 merge upstream/concedo
 ```
 
@@ -110,7 +129,8 @@ python3 tools/conflict_report.py /tmp/conflicts.txt --mine
 ```
 
 That prints the stage counts, a by-area table, and only the paths that are
-yours. On the report attached to this work (781 conflicted paths) the answer is:
+yours. On the report attached to this work (781 conflicted paths, **no stage-1
+rows**) the answer is:
 
 ```
 by area
