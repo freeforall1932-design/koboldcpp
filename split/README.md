@@ -54,8 +54,24 @@ so video and picture/manga are separate, properly-named top-level folders:
   (`upscale_models`, `upload_download`, `dry_run_build`, `token_auth`, `cors`)
   plus explicit domain exclusions, so still-image controls/keys can no longer
   creep back into the video package (and vice versa).
-- Tests after the restructure: **video-enhancer 188 passed**,
-  **manga-picture-upscale 33 passed**, `twin_sync.py check` **OK**.
+- **CORS hardened on both sides.** `cors_origin_value()` never reflects an
+  arbitrary `Origin`: `*` when open, echo only `--cors-origin` allowlisted
+  origins, otherwise no header. Wired through both slots, both mains and
+  `config` (`slot.cors_origin`), and enforced by the twin contract
+  (`source_symbol`), so the helper can't exist on one side only.
+- **Three engine bugs fixed**: `probe_ffmpeg` precedence (`A | B - {"copy"}`
+  only filtered `B`; the union is now parenthesised and covers subtitles),
+  `build_rve_command` no longer invents `interpolate_factor: 2`, and
+  `parse_multipart` copies the file part from the mmap slice instead of
+  re-reading the spool (second pass over the same bytes).
+- **The still-image engine is gone from the video package**, not just its
+  UI: `runbook.CONTENT_TYPES` is `(auto, anime, live-action)`,
+  `lint.MODES` is `('video',)`, `estimate_render` lost `kind`/`strip_height`
+  and every image branch, and `config`/`drive`/`server` lost
+  `upscale_command`/`strip_height`/`overlap`. An `image`/`manga` plan now
+  fails with a pointer to `manga-picture-upscale`.
+- Tests after the restructure: **video-enhancer 195 passed**,
+  **manga-picture-upscale 35 passed**, `twin_sync.py check` **OK**.
 
 The patches in `patches/` below are the **historical previous-PR diff** and
 still use the *old* paths (`real-video-enhancer/…`, `manga-upscale/…`); they are
