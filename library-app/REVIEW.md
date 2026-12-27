@@ -32,7 +32,7 @@ asked", the second file is moved without ever being shown. The test suite even s
 item (build the index in `review_media` from `files`), and count a collision as "not answered" with
 a warning. Add a test with two same-named files in two buckets.
 
-### 2. The slot can bind a public interface with no token, silently
+### 2. The slot can bind a public interface with no token, silently — **fixed** (refused unless `--allow-anonymous`)
 `sorter.py` — `build_parser` `--host` default `127.0.0.1`, `--token` default `""`; `cmd_serve`.
 
 The natural Colab/VM command is `--host 0.0.0.0 --port 5013`, and nothing warns when that happens
@@ -99,7 +99,7 @@ whole resume story rests on.
 **Fix:** a module-level `threading.Lock` keyed by resolved root (or one global — the critical
 section is a few hundred microseconds), plus a test that fires ten concurrent stage requests.
 
-### 8. A review move is not crash-atomic
+### 8. A review move is not crash-atomic — **fixed** (metadata first, `.part` + rename)
 `sorter.py` — `_move_with_sidecar` (~3886): `shutil.move(photo)` then `shutil.move(sidecar)`.
 
 A crash between the two leaves a picture with no sidecar (it keeps its bucket, loses its evidence),

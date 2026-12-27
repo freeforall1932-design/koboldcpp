@@ -767,3 +767,22 @@ Tests: 99 -> **105** (same-name collision, commit/queue taxonomy agreement, `def
 preference, re-ask updates without moving, re-ask without an endpoint explains itself,
 `ReviewOptions` is the interface and `from_args` still maps the CLI).
 
+## Exposure guard and a move that cannot leave half a file
+
+Two of the review findings, both about not losing or leaking data.
+
+- `sorter.py serve --host 0.0.0.0` with no `--token` used to start quietly and let anyone on the
+  network use the review routes (which move files and rewrite backups). It now refuses at startup
+  with a message naming both fixes (`--token`, or `--allow-anonymous` for a deliberate exposure);
+  `--allow-anonymous` still starts but warns on stderr. `is_loopback()` covers `127.0.0.0/8`,
+  `localhost`, `::1` and the empty host.
+- `_move_with_sidecar` is now metadata-first and atomic: the sidecar is written to the destination
+  first, then the picture moves by `os.replace`; across filesystems the copy goes to `<name>.part`,
+  is flushed with `fsync`, and only then renamed. A failed move removes the sidecar it had already
+  written, so the picture stays a pending question with no orphan metadata next to it — the old code
+  did `shutil.move` twice and could leave a truncated picture or a file with no reading.
+
+Tests: 105 -> **112** (atomic move keeps the sidecar and no `.part`, unique name when the target
+exists, cross-device copy path, failed move leaves the picture pending and no metadata, public bind
+refused, `--allow-anonymous` warns, loopback detection).
+

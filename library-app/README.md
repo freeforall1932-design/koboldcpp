@@ -160,6 +160,8 @@ python3 sorter.py review --backup sorted.tachibk --out reviewed.tachibk
 python3 sorter.py serve --port 5013 --token '<secret>' --url "$KCPP_URL" \
     --media-root ~/Pictures/sorted \        # enables the folder review routes
     --session-dir ~/.sorter-slot            # keeps Mihon review state across restarts
+# a non-loopback --host without --token is refused (this slot can move files);
+# pass --allow-anonymous only if that exposure is intended
 # then open http://127.0.0.1:5013/ — the two-pane review page
 ```
 
@@ -326,6 +328,9 @@ which taxonomy to resolve against (default: the built-in one of the same kind).
   answered (`Qwen3-VL-8B-abliterated… ·2x` after re-asks). **Use defaults** stages every pending
   picture under that bucket in one click, so "sort the rest the way the model sees it" is one
   selection plus Finish — nothing is applied until then.
+- **Review moves are atomic and metadata-first**: the sidecar lands before the picture, the
+  picture arrives by rename (or a `.part` copy plus rename across filesystems), and a failed move
+  leaves the picture pending with no orphan metadata in the destination bucket.
 - **Re-ask model** sends the selection (or everything pending) back to the model for a fresh
   reading. It never moves a file: the sidecar's decision, shortlist and model name are refreshed,
   the pass counter goes up, and the journal records the change of mind — so a stale first reading

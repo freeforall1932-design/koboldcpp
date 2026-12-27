@@ -37,6 +37,7 @@ MODEL.md): refusals on ecchi/explicit covers would break a bulk run, so
 import argparse
 import contextlib
 import difflib
+import errno
 import gzip
 import hashlib
 import io
@@ -3394,10 +3395,29 @@ render();
 """
 
 
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "")
+
+
+def is_loopback(host):
+    host = str(host or "").strip().lower()
+    return host in LOOPBACK_HOSTS or host.startswith("127.")
+
+
 def cmd_serve(args):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import hmac
     import tempfile
+
+    # A slot can move files and rewrite backups: on a public interface it must be
+    # authenticated. Refusing loudly beats discovering it from a log line later.
+    if not is_loopback(args.host) and not args.token \
+            and not getattr(args, "allow_anonymous", False):
+        die(f"refusing to serve {args.host} without --token: this slot can move files "
+            "and rewrite backups. Set --token '<secret>' (recommended), or pass "
+            "--allow-anonymous if that exposure is really intended.")
+    if not is_loopback(args.host) and not args.token:
+        warn(f"serving {args.host} with no token — anyone who can reach this port can "
+             "use the review routes")
 
     ruleset_holder = {"mihon": None, "media": None}
 
@@ -4059,14 +4079,70 @@ def _sidecar_of(path):
     return path.with_name(path.name + ".json")
 
 
+def _move_file(source, target):
+    """Move one file so the destination is never a truncated copy.
+
+    Same device: one rename. Across devices ``shutil.move`` would copy straight into the
+    final name, so a power cut leaves a partial picture that looks finished — instead the
+    copy goes to ``<name>.part``, is flushed, then renamed into place.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(str(source), str(target))
+        return
+    except OSError as exc:
+        if getattr(exc, "errno", None) not in (errno.EXDEV, errno.EPERM):
+            raise
+    temp = target.with_name(target.name + ".part")
+    try:
+        shutil.copy2(str(source), str(temp))
+        with open(temp, "rb") as handle:
+            os.fsync(handle.fileno())
+        os.replace(str(temp), str(target))
+    except OSError:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
+    source.unlink()
+
+
 def _move_with_sidecar(source, target):
+    """Move a picture and its metadata: metadata first, picture atomically.
+
+    The sidecar lands before the picture, so a picture is never alone in a bucket
+    without its reading (the whole point of keeping Mihon/media metadata readable). Any
+    interruption leaves either the picture still pending in ``_ambiguous/`` or a
+    finished pair in the destination — never a truncated file or an orphan.
+    """
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
         target = unique_destination(target.parent, target.name)
     sidecar = _sidecar_of(source)
-    shutil.move(str(source), str(target))
+    target_sidecar = _sidecar_of(target)
+    blob = None
     if sidecar.is_file():
-        shutil.move(str(sidecar), str(_sidecar_of(target)))
+        try:
+            blob = sidecar.read_bytes()
+        except OSError as exc:
+            warn(f"cannot read {sidecar.name}: {exc}")
+    if blob is not None:
+        atomic_write_bytes(target_sidecar, blob)
+    try:
+        _move_file(source, target)
+    except OSError:
+        if blob is not None:
+            try:
+                target_sidecar.unlink()
+            except OSError:
+                pass
+        raise
+    if sidecar.is_file():
+        try:
+            sidecar.unlink()
+        except OSError as exc:
+            warn(f"moved {source.name} but could not remove {sidecar.name}: {exc}")
     return target
 
 
@@ -5005,6 +5081,9 @@ def build_parser():
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=5013)
     serve.add_argument("--token", default="", help="require this token on every /api/ call")
+    serve.add_argument("--allow-anonymous", action="store_true",
+                       help="permit binding a non-loopback --host with no --token "
+                            "(off by default: the slot can move files)")
     serve.add_argument("--rules", help="Mihon rules JSON the slot sorts with (reloaded on change)")
     serve.add_argument("--media-rules",
                        help="rules JSON for /api/classify (default: built-in media taxonomy)")

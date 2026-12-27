@@ -127,6 +127,9 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
   or name the right bucket; `--on-reject next|ask|reject`, `--yes`/`--no`/`--answers`/`--dry-run`/
   `--limit`. Shortlist computed at sort time (`candidates` in the report and the slot), so "no"
   costs zero model calls.
+- [x] **Exposure guard + atomic review move**: a non-loopback `--host` without `--token` is
+  refused, and a reviewed picture+sidecar move can no longer leave a truncated file or orphan
+  metadata.
 - [x] **Pending items keep a default + the model can be asked again**: each row carries the
   likeliest bucket (`default`), the model that answered, and a re-ask route that refreshes the
   reading without moving anything; `Use defaults` stages a whole folder under those buckets.

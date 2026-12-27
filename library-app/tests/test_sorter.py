@@ -10,6 +10,7 @@ folder flow and resume behaviour are exercised against fixtures in temp dirs.
 Run:  python3 library-app/tests/test_sorter.py
 """
 import contextlib
+import errno
 import gzip
 import io
 import json
@@ -2054,6 +2055,125 @@ class TestMediaSlot(SorterTest):
         body, ctype = self.multipart(files=[("file", "sorted.tachibk", _payload)])
         _status, _headers, raw = self.call(port, "/api/review/queue", body, ctype=ctype)
         self.assertEqual(json.loads(raw)["staged"], staged)
+
+
+# --------------------------------------------------------------------------- #
+# moving a reviewed picture: atomic, metadata first
+# --------------------------------------------------------------------------- #
+
+class TestReviewMove(SorterTest):
+    def make_pair(self):
+        folder = self.dir / "Objects" / "_ambiguous"
+        folder.mkdir(parents=True)
+        photo = folder / "p.png"
+        photo.write_bytes(png_bytes(24, 24))
+        sidecar = folder / "p.png.json"
+        sidecar.write_text(json.dumps({"decision": {"bucket": "Objects"}}))
+        return photo, sidecar
+
+    def test_move_keeps_the_sidecar_and_leaves_no_temp_files(self):
+        photo, sidecar = self.make_pair()
+        target = self.dir / "Scenes" / "p.png"
+        dest = sorter._move_with_sidecar(photo, target)
+        self.assertEqual(dest, target)
+        self.assertTrue(dest.is_file())
+        self.assertFalse(photo.exists())
+        self.assertFalse(sidecar.exists())
+        moved = json.loads((self.dir / "Scenes" / "p.png.json").read_text())
+        self.assertEqual(moved["decision"]["bucket"], "Objects")
+        self.assertEqual(list(self.dir.rglob("*.part")), [])
+
+    def test_existing_target_gets_a_unique_name(self):
+        photo, _sidecar = self.make_pair()
+        first = self.dir / "Scenes" / "p.png"
+        first.parent.mkdir(parents=True)
+        first.write_bytes(b"someone else")
+        dest = sorter._move_with_sidecar(photo, first)
+        self.assertNotEqual(dest, first)
+        self.assertEqual(first.read_bytes(), b"someone else")
+        self.assertTrue(dest.is_file())
+
+    def test_cross_device_move_copies_through_a_temp_name(self):
+        photo, _sidecar = self.make_pair()
+        expected = photo.read_bytes()
+        real_replace = os.replace
+        seen = {"cross": 0}
+
+        def flaky(src, dst):
+            if str(src).endswith(".png"):        # the picture, not a sidecar write
+                seen["cross"] += 1
+                raise OSError(errno.EXDEV, "cross-device link")
+            return real_replace(src, dst)
+
+        with unittest.mock.patch.object(sorter.os, "replace", side_effect=flaky):
+            dest = sorter._move_with_sidecar(photo, self.dir / "Scenes" / "p.png")
+        self.assertEqual(seen["cross"], 1)
+        self.assertEqual(dest.read_bytes(), expected)
+        self.assertFalse(photo.exists())
+        self.assertEqual(list(self.dir.rglob("*.part")), [])
+
+    def test_a_failed_move_leaves_the_picture_pending_and_no_metadata(self):
+        photo, sidecar = self.make_pair()
+        target = self.dir / "Scenes" / "p.png"
+        real_replace = os.replace
+
+        def flaky(src, dst):
+            if str(src).endswith(".png"):
+                raise OSError(errno.EXDEV, "cross-device link")
+            return real_replace(src, dst)
+
+        with unittest.mock.patch.object(sorter.os, "replace", side_effect=flaky), \
+                unittest.mock.patch.object(sorter.shutil, "copy2",
+                                           side_effect=OSError(errno.ENOSPC, "no space")):
+            with self.assertRaises(OSError):
+                sorter._move_with_sidecar(photo, target)
+        self.assertTrue(photo.is_file())          # still a pending question
+        self.assertTrue(sidecar.is_file())
+        self.assertFalse((target.parent / "p.png.json").exists())   # no orphan metadata
+
+
+# --------------------------------------------------------------------------- #
+# binding a slot: a public interface needs a token
+# --------------------------------------------------------------------------- #
+
+class TestSlotExposure(SorterTest):
+    def test_public_bind_without_a_token_is_refused(self):
+        args = sorter.build_parser().parse_args(
+            ["serve", "--host", "0.0.0.0", "--port", "0"])
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            sorter.cmd_serve(args)
+        message = stderr.getvalue()
+        self.assertIn("--token", message)
+        self.assertIn("--allow-anonymous", message)
+
+    def test_allow_anonymous_starts_but_says_what_it_means(self):
+        args = sorter.build_parser().parse_args(
+            ["serve", "--host", "0.0.0.0", "--port", "0", "--allow-anonymous"])
+        stderr = io.StringIO()
+
+        def run():
+            sorter.cmd_serve(args)
+
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            for _ in range(200):
+                if getattr(args, "bound_port", None):
+                    break
+                time.sleep(0.02)
+        self.assertTrue(getattr(args, "bound_port", None))
+        self.assertIn("no token", stderr.getvalue())
+
+    def test_loopback_and_a_token_need_no_flag(self):
+        for host in ("127.0.0.1", "localhost", "::1", "127.0.0.5"):
+            self.assertTrue(sorter.is_loopback(host), host)
+        for host in ("0.0.0.0", "::", "192.168.1.5", "example.com"):
+            self.assertFalse(sorter.is_loopback(host), host)
+        args = sorter.build_parser().parse_args(
+            ["serve", "--host", "0.0.0.0", "--port", "0", "--token", "s3cret"])
+        self.assertEqual(args.token, "s3cret")
+        self.assertFalse(args.allow_anonymous)
 
 
 # --------------------------------------------------------------------------- #

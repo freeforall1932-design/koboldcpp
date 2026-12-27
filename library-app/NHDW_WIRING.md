@@ -325,6 +325,9 @@ POST /api/media/review    {"out": "...", "answers": [{"keys": ["odd_a.png"], "bu
   folder = type the sorted folder path. Click to stage, click in the destination pane to take it
   back, `Finish` commits once.
 - Media routes are off without `--media-root DIR` and refuse any folder outside those roots.
+- A non-loopback `--host` with an empty `--token` is refused at startup (`--allow-anonymous`
+  overrides, and warns): the slot can move files and rewrite backups, so an exposed port must be
+  authenticated. The review page never contains the token.
 - `on_reject` semantics are the slot's own (`next` = runner-up bucket, `reject` = `_rejected/`),
   identical to the CLI flags — and the commit resolves them with the **same** ruleset the queue
   used (`--media-rules` or the folder's `rules.json`), so the pane cannot promise one bucket and
