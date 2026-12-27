@@ -145,6 +145,10 @@ KoboldCpp serves many APIs alongside multiple bundled web UIs. Simply connect yo
 
 **Additional APIs supported:** KoboldAI, OpenAI, Anthropic, Ollama, AUTOMATIC1111, ComfyUI, XTTS
 
+For cross-origin browser clients, pass `--cors-origin <origin>` once per trusted origin
+(repeat the option as needed). Same-origin browser access is allowed by default; arbitrary
+Origins are not reflected unless an operator explicitly configures an allowlist.
+
 Image, speech, embedding and music generation require the corresponding models to be loaded. Replace the host and port when connecting to a remote server or using a custom `--port`. For other apps, select a compatible API type and point the app at your running KoboldCpp server.
 
 ### KoboldCpp and KoboldAI API Documentation

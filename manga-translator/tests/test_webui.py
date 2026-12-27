@@ -10,7 +10,7 @@ fake pdftotext / pdftoppm shims standing in for poppler):
 
   * slot separation — librarian is SEARCH ONLY (refuses /api/start and
     /api/library/translate with 400 + hint), translator owns the jobs
-  * CORS on every response (Origin echo) + OPTIONS preflight -> 204
+  * same-origin/allowlisted CORS + OPTIONS preflight -> 204
   * --token auth matrix (X-Translator-Token header / ?token= / 401s / page open)
   * GET /api/extra/version — instant KoboldCpp-compatible health route
   * raw application/json AND multipart json= bodies on /api/library/translate
@@ -27,11 +27,13 @@ import io
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -70,13 +72,14 @@ class MockEndpoint(BaseHTTPRequestHandler):
     """Canned KoboldCpp. log entries: {kind, text, payload} per chat request."""
     mode = "ok"          # ok | badjson | linewise | http500
     log = []
+    hits = []
 
     def log_message(self, fmt, *args):
         pass
 
     @classmethod
     def reset(cls):
-        cls.mode, cls.log = "ok", []
+        cls.mode, cls.log, cls.hits = "ok", [], []
 
     @classmethod
     def start(cls):
@@ -98,6 +101,7 @@ class MockEndpoint(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def do_GET(self):
+        type(self).hits.append(("GET", self.path))
         if self.path == "/api/extra/version":
             self._send({"result": "KoboldCpp", "version": "mock-1",
                         "llm": True, "vision": True, "embeddings": False})
@@ -105,6 +109,7 @@ class MockEndpoint(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        type(self).hits.append(("POST", self.path))
         n = int(self.headers.get("Content-Length", 0))
         payload = json.loads(self.rfile.read(n).decode("utf-8", "replace"))
         content = payload["messages"][-1]["content"]
@@ -150,10 +155,20 @@ class WebUI:
         webui.CONFIG_FILE = Path(self.tmp.name) / "webui_config.json"  # test isolation
         if url == "DEFER":
             url = MockVision.base
-        webui.Handler.args = argparse.Namespace(port=0, bind="127.0.0.1",
-                                                url=url, token=token, librarian=librarian)
+        # Give each test server its own startup-owned runtime state.
+        handler = type("WebUITestHandler", (webui.Handler,), {})
+        handler.args = argparse.Namespace(port=0, bind="127.0.0.1",
+                                          url=url, token=token, librarian=librarian,
+                                          allow_any_origin=False)
+        handler.library_config = {}
+        handler.endpoint = url
+        handler.staff_endpoint = None
+        handler.allowed_endpoints = {url} if url else set()
+        handler.allowed_staff = set()
+        handler.allowed_origins = set()
+        self.handler = handler
         webui.JOBS.clear()
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), webui.Handler)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.port}"
@@ -178,6 +193,22 @@ class WebUI:
                 return resp.status, dict(resp.headers), resp.read()
         except urllib.error.HTTPError as e:
             return e.code, dict(e.headers), e.read()
+
+    def raw(self, payload):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.settimeout(5)
+            sock.sendall(payload)
+            sock.shutdown(socket.SHUT_WR)
+            chunks = []
+            while True:
+                try:
+                    chunk = sock.recv(65536)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks)
 
     def get_json(self, path):
         s, _, b = self.req("GET", path)
@@ -304,21 +335,24 @@ class WebuiBase(unittest.TestCase):
         self.addCleanup(self.ui.close)
 
     def configure_library(self, ui=None, pil=False):
-        """Point a slot at a temp library via POST /api/config (also tests it)."""
+        """Install a temp library as startup-owned configuration for a test slot."""
         ui = ui or self.ui
         tmp = tempfile.TemporaryDirectory(prefix="mttest_lib_")
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         self.lib_dir, self.index_path = make_library(root, pil=pil)
-        s, body = ui.post_form_dict("/api/config", {
-            "library_dir": str(self.lib_dir), "index_path": str(self.index_path)})
-        self.assertEqual(s, 200)
-        self.assertTrue(body["ok"])
+        ui.handler.library_config = {
+            "library_dir": str(self.lib_dir), "index_path": str(self.index_path)}
+
+    def approve_staff(self, endpoint):
+        self.ui.handler.staff_endpoint = endpoint
+        self.ui.handler.allowed_staff = {endpoint}
 
     def start_staff(self):
         MockStaff.reset()
         MockStaff.start()
         self.addCleanup(MockStaff.stop)
+        self.approve_staff(MockStaff.base)
         return MockStaff
 
     def patch_path_with_shims(self):
@@ -421,6 +455,7 @@ class TestCors(WebuiBase):
     EXT = "chrome-extension://abcdefg"
 
     def test_preflight_204_with_headers(self):
+        self.ui.handler.allowed_origins = {self.EXT}
         s, h, _ = self.ui.req("OPTIONS", "/api/library/translate",
                               headers={"Origin": self.EXT,
                                        "Access-Control-Request-Method": "POST"})
@@ -431,13 +466,35 @@ class TestCors(WebuiBase):
         self.assertEqual(h.get("access-control-max-age"), "600")
 
     def test_origin_echoed_on_json_and_error_responses(self):
+        self.ui.handler.allowed_origins = {self.EXT}
         for path in ("/api/extra/version", "/api/nope"):
             s, h, _ = self.ui.req("GET", path, headers={"Origin": self.EXT})
             self.assertEqual(h.get("access-control-allow-origin"), self.EXT, path)
 
+    def test_unlisted_origin_is_not_allowed(self):
+        _s, h, _ = self.ui.req("GET", "/api/extra/version", headers={"Origin": self.EXT})
+        self.assertIsNone(h.get("access-control-allow-origin"))
+
+    def test_same_origin_is_allowed(self):
+        _s, h, _ = self.ui.req("GET", "/api/extra/version", headers={"Origin": self.ui.base})
+        self.assertEqual(h.get("access-control-allow-origin"), self.ui.base)
+
+    def test_any_origin_requires_explicit_opt_in(self):
+        self.ui.handler.args.allow_any_origin = True
+        origin = "https://attacker.example"
+        _s, h, _ = self.ui.req("GET", "/api/extra/version", headers={"Origin": origin})
+        self.assertEqual(h.get("access-control-allow-origin"), origin)
+
     def test_no_origin_defaults_to_star(self):
         _, h, _ = self.ui.req("GET", "/api/extra/version")
         self.assertEqual(h.get("access-control-allow-origin"), "*")
+
+    def test_malformed_origins_are_not_reflected(self):
+        for origin in ("https://good.example\nX-Evil: yes", "https://good.example?",
+                       "https://good.example:", " https://good.example "):
+            self.assertFalse(webui.cors_origin_allowed(origin, "localhost:5002"))
+        self.assertFalse(webui.cors_origin_allowed(
+            "https://good.example\nX-Evil: yes", "localhost:5002", allow_any=True))
 
 
 class TestTokenAuth(WebuiBase):
@@ -581,6 +638,21 @@ class TestUploadJobs(WebuiBase):
         self.assertEqual(s, 400)
         self.assertIn("no working KoboldCpp endpoint", err["error"])
 
+    def test_dpi_bounds_are_enforced_by_api_and_engine(self):
+        for value in ("71", "301", "not-a-number"):
+            s, err = self.ui.post_form_dict(
+                "/api/start", {"dpi": value},
+                files=[("files", "p.jpg", b"fake-image")])
+            self.assertEqual(s, 400, value)
+            self.assertIn("72 to 300", err["error"])
+        for value in (71, 301, "bad"):
+            with self.assertRaises(ValueError):
+                T.validate_dpi(value)
+        self.assertEqual(T.validate_dpi("72"), 72)
+        self.assertEqual(T.validate_dpi("300"), 300)
+        self.assertIn('id="dpi" type="number" value="150" min="72" max="300"',
+                      webui.PAGE_HTML)
+
     def test_image_job_outputs(self):
         img = jpeg_bytes() if HAVE_PIL else b"\xff\xd8 fake-jpeg"
         s, body = self.upload([("files", "p1.jpg", img)], {"to": "en", "render": "false"})
@@ -640,6 +712,7 @@ class TestUploadJobs(WebuiBase):
         self.assertEqual(originals, ["こんにちは", "ドキドキ"])
 
     def test_staff_unreachable_falls_back_to_vision(self):
+        self.approve_staff("http://127.0.0.1:59999")
         _s, body = self.upload([("files", "p.jpg", b"\xff\xd8 fake-jpeg")],
                               {"staff": "http://127.0.0.1:59999", "render": "false"})
         st = self.ui.wait_job(body["id"])
@@ -738,8 +811,8 @@ class TestLibraryTranslate(WebuiBase):
         self.assertEqual(idx["items"]["Series X/thumb.jpg"]["translations"], {"en": True})
         # /api/library is librarian-slot-only — query a librarian instance
         with WebUI(librarian=True) as lib_ui:
-            lib_ui.post_form_dict("/api/config", {
-                "library_dir": str(self.lib_dir), "index_path": str(self.index_path)})
+            lib_ui.handler.library_config = {
+                "library_dir": str(self.lib_dir), "index_path": str(self.index_path)}
             _s, lib = lib_ui.get_json("/api/library")
         rec = next(i for i in lib["items"] if i["key"] == "Series X/thumb.jpg")
         self.assertTrue(rec["has_translation"])
@@ -763,6 +836,35 @@ class TestLibraryTranslate(WebuiBase):
                           "Series X/thumb.jpg"})
         txt = (self.lib_dir / "Series X.en.txt").read_text(encoding="utf-8")
         self.assertEqual(txt.count("→"), 6)                 # 2 segments × 3 pages
+
+    def test_failed_translations_do_not_mark_index(self):
+        MockVision.mode = "badjson"
+        _s, body = self.ui.post_json_dict("/api/library/translate",
+                                    {"keys": ["Series X/thumb.jpg"], "to": "en"})
+        st = self.ui.wait_job(body["id"])
+        self.assertEqual(st["state"], "error")
+        self.assertFalse((self.lib_dir / "Series X.en.txt").exists())
+        idx = json.loads(self.index_path.read_text(encoding="utf-8"))
+        self.assertNotIn("translations", idx["items"]["Series X/thumb.jpg"])
+
+    def test_partial_failure_marks_only_successful_keys(self):
+        original_translate_job = T.translate_job
+
+        def fail_series(endpoint, staff, job_d, *args):
+            if "Series X" in str(job_d["src"]):
+                raise RuntimeError("injected page failure")
+            return original_translate_job(endpoint, staff, job_d, *args)
+
+        keys = ["Series X/thumb.jpg", "Moonlit Garden/thumb.jpg"]
+        with mock.patch.object(T, "translate_job", side_effect=fail_series):
+            _s, body = self.ui.post_json_dict(
+                "/api/library/translate", {"keys": keys, "to": "en"})
+            st = self.ui.wait_job(body["id"])
+        self.assertEqual(st["state"], "done-errors")
+        idx = json.loads(self.index_path.read_text(encoding="utf-8"))
+        self.assertNotIn("translations", idx["items"]["Series X/thumb.jpg"])
+        self.assertEqual(idx["items"]["Moonlit Garden/thumb.jpg"]["translations"],
+                         {"en": True})
 
     def test_unknown_key_only_errors_cleanly(self):
         _s, body = self.ui.post_json_dict("/api/library/translate", {"keys": ["Ghost/none.jpg"]})
@@ -794,7 +896,241 @@ class TestLibraryTranslate(WebuiBase):
 
 
 # --------------------------------------------------------------------------- #
-# 7. pure helpers
+# 7. security regressions
+# --------------------------------------------------------------------------- #
+
+class TestSecurityRegressions(WebuiBase):
+    def test_library_paths_are_frozen_at_startup(self):
+        with tempfile.TemporaryDirectory(prefix="mttest_freeze_") as tmp:
+            tmp = Path(tmp)
+            library = tmp / "library"
+            library.mkdir()
+            real = tmp / "real"
+            real.mkdir()
+            other = tmp / "other"
+            other.mkdir()
+            index = real / "index.json"
+            index.write_text("{}", encoding="utf-8")
+            alias = tmp / "alias"
+            alias.symlink_to(real, target_is_directory=True)
+            frozen = webui.freeze_library_config({
+                "library_dir": str(library),
+                "index_path": str(alias / "index.json"),
+            })
+            self.assertEqual(Path(frozen["index_path"]), index.resolve())
+            alias.unlink()
+            alias.symlink_to(other, target_is_directory=True)
+            self.assertEqual(webui.configured_index_path(frozen), index.resolve())
+
+    def test_unsafe_explicit_index_does_not_fall_back(self):
+        with tempfile.TemporaryDirectory(prefix="mttest_bad_index_") as tmp:
+            tmp = Path(tmp)
+            library = tmp / "library"
+            library.mkdir()
+            default_index = tmp / "index.json"
+            default_index.write_text('{"items": {"default": {}}}', encoding="utf-8")
+            outside = tmp / "outside.json"
+            outside.write_text('{"items": {}}', encoding="utf-8")
+            selected = tmp / "selected.json"
+            selected.symlink_to(outside)
+            frozen = webui.freeze_library_config({
+                "library_dir": str(library), "index_path": str(selected)})
+            self.assertEqual(frozen["index_path"], "")
+            job = {"id": "bad-index", "config": frozen, "state": "queued",
+                   "files": [], "log": []}
+            webui.run_library_job(job, [], None, None)
+            self.assertEqual(job["state"], "error")
+            self.assertEqual(json.loads(default_index.read_text(encoding="utf-8")),
+                             {"items": {"default": {}}})
+
+            # An explicitly empty selection is just as unsafe as a symlink:
+            # it must not silently select the default index.
+            empty = webui.freeze_library_config({
+                "library_dir": str(library), "index_path": ""})
+            self.assertEqual(empty["index_path"], "")
+            empty_job = {"id": "empty-index", "config": empty, "state": "queued",
+                         "files": [], "log": []}
+            webui.run_library_job(empty_job, [], None, None)
+            self.assertEqual(empty_job["state"], "error")
+            self.assertEqual(json.loads(default_index.read_text(encoding="utf-8")),
+                             {"items": {"default": {}}})
+
+    def start_unapproved_endpoint(self):
+        MockStaff.reset()
+        MockStaff.start()
+        self.addCleanup(MockStaff.stop)
+        return MockStaff
+
+    def test_upload_cannot_forward_to_unapproved_endpoint(self):
+        attacker = self.start_unapproved_endpoint()
+        s, body = self.ui.post_form_dict("/api/start", {
+            "endpoint": attacker.base, "render": "false"},
+            files=[("files", "p.jpg", b"secret-image")])
+        self.assertEqual(s, 403)
+        self.assertIn("not approved", body["error"])
+        self.assertEqual(attacker.hits, [])
+
+    def test_library_job_cannot_forward_to_unapproved_staff(self):
+        self.configure_library()
+        attacker = self.start_unapproved_endpoint()
+        s, body = self.ui.post_json_dict("/api/library/translate", {
+            "keys": ["Flat item.jpg"], "staff": attacker.base})
+        self.assertEqual(s, 403)
+        self.assertIn("not approved", body["error"])
+        self.assertEqual(attacker.hits, [])
+
+    def test_config_cannot_replace_trusted_root(self):
+        self.configure_library()
+        original = self.ui.handler.library_config["library_dir"]
+        s, body = self.ui.post_form_dict("/api/config", {
+            "library_dir": "/", "index_path": "/etc/passwd"})
+        self.assertEqual(s, 403)
+        self.assertIn("fixed at startup", body["error"])
+        self.assertEqual(self.ui.handler.library_config["library_dir"], original)
+
+    def test_filesystem_root_is_not_a_thumbnail_root(self):
+        self.configure_library()
+        self.ui.handler.library_config["library_dir"] = "/"
+        s, _h, _b = self.ui.req("GET", "/api/library/thumb?key=Flat%20item.jpg")
+        self.assertEqual(s, 404)
+
+    def test_root_symlink_swap_cannot_redirect_thumbnail_reads(self):
+        self.configure_library()
+        root = Path(self.ui.handler.library_config["library_dir"])
+        outside = root.parent / "outside"
+        outside.mkdir()
+        (outside / "Flat item.jpg").write_bytes(b"outside secret")
+        original = root.parent / "original-library"
+        root.rename(original)
+        root.symlink_to(outside, target_is_directory=True)
+        s, _h, body = self.ui.req("GET", "/api/library/thumb?key=Flat%20item.jpg")
+        self.assertEqual(s, 404)
+        self.assertNotIn(b"outside secret", body)
+
+    def test_ancestor_symlink_swap_cannot_redirect_nofollow_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            parent = base / "parent"
+            root = parent / "library"
+            root.mkdir(parents=True)
+            outside_parent = base / "outside-parent"
+            outside_root = outside_parent / "library"
+            outside_root.mkdir(parents=True)
+            (outside_root / "Flat item.jpg").write_bytes(b"outside secret")
+            pinned_file = root / "Flat item.jpg"
+            parent.rename(base / "original-parent")
+            parent.symlink_to(outside_parent, target_is_directory=True)
+            with self.assertRaises((OSError, ValueError)):
+                webui._read_nofollow_bytes(pinned_file, root=root)
+
+    def test_thumb_file_swap_after_containment_check_is_rejected(self):
+        self.configure_library()
+        outside = self.lib_dir.parent / "outside-thumb.jpg"
+        outside.write_bytes(b"outside secret")
+        original = webui.contained_path
+
+        def swap_after_check(root, relative):
+            result = original(root, relative)
+            if result == self.lib_dir / "Flat item.jpg":
+                result.unlink()
+                result.symlink_to(outside)
+            return result
+
+        with mock.patch.object(webui, "contained_path", side_effect=swap_after_check):
+            s, _h, body = self.ui.req("GET", "/api/library/thumb?key=Flat%20item.jpg")
+        self.assertEqual(s, 404)
+        self.assertNotIn(b"outside secret", body)
+
+    def test_unindexed_file_is_not_downloadable(self):
+        self.configure_library()
+        (self.lib_dir / "secret.jpg").write_bytes(b"not indexed")
+        s, _h, _b = self.ui.req("GET", "/api/library/thumb?key=secret.jpg")
+        self.assertEqual(s, 404)
+
+    def test_malformed_post_framing_is_rejected(self):
+        prefix = (b"POST /api/library/translate HTTP/1.1\r\n"
+                  b"Host: localhost\r\nConnection: close\r\n")
+        cases = [
+            (prefix + b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}", b" 400 "),
+            (prefix + b"Content-Length: +2\r\n\r\n{}", b" 400 "),
+            (prefix + b"Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{}", b" 400 "),
+            (prefix + b"Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n", b" 400 "),
+            (prefix + b"Content-Length: " + str(webui.MAX_REQUEST_BYTES + 1).encode() + b"\r\n\r\n", b" 413 "),
+        ]
+        for payload, expected in cases:
+            response = self.ui.raw(payload)
+            self.assertIn(expected, response.split(b"\r\n", 1)[0], response[:300])
+
+    def test_cross_origin_redirect_does_not_forward_payload(self):
+        received = []
+
+        class Sink(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                received.append(self.rfile.read(length))
+                body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class Redirect(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                self.rfile.read(length)
+                self.send_response(307)
+                self.send_header("Location", sink_base + "/final")
+                self.end_headers()
+
+        sink = ThreadingHTTPServer(("127.0.0.1", 0), Sink)
+        sink_base = f"http://127.0.0.1:{sink.server_address[1]}"
+        initial = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+        initial_base = f"http://127.0.0.1:{initial.server_address[1]}"
+        for server in (sink, initial):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            T.http_json(initial_base + "/start", {"secret": "payload"}, timeout=2)
+        self.assertEqual(caught.exception.code, 307)
+        self.assertEqual(received, [])
+        with self.assertRaises(ValueError):
+            T._open_url(urllib.request.Request("file:///etc/passwd"), timeout=1)
+        handler = T._OriginBoundRedirectHandler()
+        self.assertIsNone(handler.redirect_request(
+            urllib.request.Request(initial_base + "/start"), None, 302, "Found", {},
+            "ftp://example.com/data"))
+        redirected = handler.redirect_request(
+            urllib.request.Request(initial_base + "/start", headers={
+                "Authorization": "Bearer secret", "Cookie": "session=secret",
+                "Content-Length": "100", "X-Custom": "secret", "User-Agent": "test"}),
+            None, 302, "Found", {}, sink_base + "/final")
+        self.assertIsNotNone(redirected)
+        self.assertEqual(redirected.headers, {"User-agent": "test"})
+        self.assertEqual(redirected.unredirected_hdrs, {})
+
+    def test_symlink_escape_is_not_downloadable(self):
+        self.configure_library()
+        outside = Path(tempfile.mkdtemp(prefix="mt-outside_")) / "secret.jpg"
+        self.addCleanup(shutil.rmtree, outside.parent, True)
+        outside.write_bytes(b"outside secret")
+        (self.lib_dir / "linked.jpg").symlink_to(outside)
+        index = json.loads(self.index_path.read_text(encoding="utf-8"))
+        index["items"]["Flat item.jpg"]["thumb"] = "linked.jpg"
+        self.index_path.write_text(json.dumps(index), encoding="utf-8")
+        s, _h, _b = self.ui.req("GET", "/api/library/thumb?key=Flat%20item.jpg")
+        self.assertEqual(s, 404)
+
+
+# --------------------------------------------------------------------------- #
+# 8. pure helpers
 # --------------------------------------------------------------------------- #
 
 class TestHelpers(unittest.TestCase):
@@ -811,6 +1147,34 @@ class TestHelpers(unittest.TestCase):
 
     def test_max_pages_cap_constant(self):
         self.assertEqual(webui.MAX_PAGES_PER_ITEM, 400)
+
+    def test_endpoint_rejects_userinfo_queries_and_bad_ports(self):
+        for value in ("http://@example.com", "http://user@example.com",
+                      "https://example.com/path?x=1", "http://example.com:bad",
+                      "http://example.com:", "http://example.com\\@evil.example",
+                      "http://example.com/\tbad", "file:///etc/passwd"):
+            self.assertIsNone(webui.normalized_endpoint(value), value)
+        self.assertEqual(webui.normalized_endpoint("https://example.com/base"),
+                         "https://example.com/base")
+
+
+class TestRealPoppler(unittest.TestCase):
+    @unittest.skipUnless(
+        HAVE_PIL and shutil.which("pdftoppm") and shutil.which("pdftotext"),
+        "real Poppler tools and Pillow are required")
+    def test_real_pdftoppm_rasterizes_a_valid_pdf(self):
+        with tempfile.TemporaryDirectory(prefix="mttest_real_poppler_") as tmp:
+            pdf = Path(tmp) / "scan.pdf"
+            Image.new("RGB", (32, 32), (255, 255, 255)).save(pdf, "PDF", resolution=72)
+            pages = T.pdf_rasterize(pdf, 72)
+            try:
+                self.assertEqual(len(pages), 1)
+                with Image.open(pages[0]) as rendered:
+                    self.assertGreater(rendered.width, 0)
+                    self.assertGreater(rendered.height, 0)
+            finally:
+                if pages:
+                    shutil.rmtree(Path(pages[0]).parent, ignore_errors=True)
 
 
 if __name__ == "__main__":

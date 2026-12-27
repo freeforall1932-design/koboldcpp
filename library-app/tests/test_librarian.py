@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.request
 from argparse import Namespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -60,6 +61,7 @@ class MockKobold(BaseHTTPRequestHandler):
     stream_sse = True
     requests = []        # [{"payload", "headers"}] for every chat POST
     embed_requests = []  # [{"payload", "headers"}] for every /v1/embeddings POST
+    version_requests = []  # headers observed on public capability probes
     log = []             # [{"kind": "chat"|"embed", "payload"}] in arrival order
 
     def log_message(self, *args):  # keep test output clean
@@ -67,6 +69,7 @@ class MockKobold(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/api/extra/version":
+            type(self).version_requests.append({"headers": dict(self.headers)})
             body = json.dumps(type(self).version_payload).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -271,8 +274,10 @@ class LibrarianTest(unittest.TestCase):
         MockKobold.stream_sse = True
         MockKobold.requests = []
         MockKobold.embed_requests = []
+        MockKobold.version_requests = []
         MockKobold.log = []
         librarian.API_KEY = None
+        librarian.API_ORIGIN = None
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.old_cwd = os.getcwd()
@@ -308,6 +313,29 @@ class TestEndpoint(LibrarianTest):
         librarian.resolve_endpoint(args)
         self.assertEqual(librarian.API_KEY, "cli-secret")
 
+    def test_version_probe_is_unauthenticated_but_api_calls_use_key(self):
+        Path("koboldcpp_endpoint.json").write_text(json.dumps(
+            {"url": self.base, "api_key": "file-secret"}))
+        args = Namespace(url=None, url_top=None, api_key=None, api_key_top=None)
+        librarian.resolve_endpoint(args)
+        self.assertEqual(librarian.API_KEY, "file-secret")
+        self.assertNotIn("Authorization",
+                         MockKobold.version_requests[-1]["headers"])
+
+        librarian.http_json(self.base + "/api/extra/version")
+        self.assertEqual(MockKobold.version_requests[-1]["headers"].get("Authorization"),
+                         "Bearer file-secret")
+
+        # A failed resolution must not leave the old or new key active for a
+        # caller that catches the fatal probe error.
+        librarian.API_KEY = "stale-secret"
+        librarian.API_ORIGIN = "http://stale.example"
+        with mock.patch.object(librarian, "http_json", side_effect=OSError("down")), \
+                self.assertRaises(SystemExit):
+            librarian.resolve_endpoint(args)
+        self.assertIsNone(librarian.API_KEY)
+        self.assertIsNone(librarian.API_ORIGIN)
+
     def test_no_endpoint_dies(self):
         args = Namespace(url=None, url_top=None, api_key=None, api_key_top=None)
         with mock.patch.dict(os.environ, {}, clear=True), \
@@ -316,12 +344,81 @@ class TestEndpoint(LibrarianTest):
 
     def test_request_headers_auth_and_localtunnel(self):
         librarian.API_KEY = "tok"
+        librarian.API_ORIGIN = "http://x.example"
         h = librarian.request_headers("http://x.example/v1")
         self.assertEqual(h["Authorization"], "Bearer tok")
+        self.assertNotIn("Authorization", librarian.request_headers("http://other.example/v1"))
         h2 = librarian.request_headers("https://abc.loca.lt/api")
         self.assertEqual(h2["bypass-tunnel-reminder"], "true")
+        self.assertNotIn("Authorization", h2)
         self.assertNotIn("bypass-tunnel-reminder", h)
         librarian.API_KEY = None
+
+    def test_endpoint_file_key_is_not_used_for_a_different_selected_host(self):
+        Path("koboldcpp_endpoint.json").write_text(json.dumps(
+            {"url": self.base, "api_key": "file-secret"}))
+        args = Namespace(url="http://selected.example", url_top=None,
+                         api_key=None, api_key_top=None)
+        with mock.patch.object(librarian, "http_json", return_value={}):
+            librarian.resolve_endpoint(args)
+        self.assertIsNone(librarian.API_KEY)
+
+    def test_cross_origin_redirect_drops_authorization(self):
+        received = []
+        initial_headers = []
+
+        class Sink(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                received.append(dict(self.headers))
+                body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        sink = ThreadingHTTPServer(("127.0.0.1", 0), Sink)
+        sink_base = f"http://127.0.0.1:{sink.server_address[1]}"
+
+        class Redirect(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                initial_headers.append(self.headers.get("Authorization"))
+                self.send_response(302)
+                self.send_header("Location", sink_base + "/final")
+                self.end_headers()
+
+        initial = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+        initial_base = f"http://127.0.0.1:{initial.server_address[1]}"
+        for server in (sink, initial):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        librarian.API_KEY = "redirect-secret"
+        librarian.API_ORIGIN = initial_base
+        self.assertEqual(librarian.http_json(initial_base + "/start"), {})
+        self.assertEqual(initial_headers, ["Bearer redirect-secret"])
+        self.assertEqual(len(received), 1)
+        self.assertNotIn("Authorization", received[0])
+        with self.assertRaises(ValueError):
+            librarian._open_url(urllib.request.Request("file:///etc/passwd"), timeout=1)
+        handler = librarian._OriginBoundRedirectHandler()
+        self.assertIsNone(handler.redirect_request(
+            urllib.request.Request(initial_base + "/start"), None, 302, "Found", {},
+            "ftp://example.com/data"))
+        redirected = handler.redirect_request(
+            urllib.request.Request(initial_base + "/start", headers={
+                "Authorization": "Bearer secret", "Cookie": "session=secret",
+                "Content-Length": "100", "X-Custom": "secret", "User-Agent": "test"}),
+            None, 302, "Found", {}, sink_base + "/final")
+        self.assertIsNotNone(redirected)
+        self.assertEqual(redirected.headers, {"User-agent": "test"})
+        self.assertEqual(redirected.unredirected_hdrs, {})
 
     def test_url_suffix_tolerance(self):
         args = Namespace(url=self.base + "/api", url_top=None,
@@ -410,6 +507,20 @@ class TestCatalog(unittest.TestCase):
             self.assertEqual(len(got67), 2, shape)
             self.assertEqual(got67[0][1], pages[0])
 
+    def test_pack_slice_rejects_symlink_swap_after_validation(self):
+        root = self.dir / "data"
+        pack_dir = root / "samples" / "nhentai"
+        pack_dir.mkdir(parents=True)
+        outside = self.dir / "outside.pack"
+        make_pack(pack_dir / "1__1-5.pack", [b"inside"] * 5)
+        make_pack(outside, [b"outside"] * 5)
+        pack, rng = librarian.find_pack(root, "nhentai", "1", want_ranges=["1-5"])
+        self.assertIsNotNone(pack)
+        pack.unlink()
+        pack.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            librarian.pack_slice(pack, rng, {1}, root=root)
+
     def test_resolve_cover_thumb_and_pack_page1(self):
         root, thumbs = make_nhdw_root(self.dir, [(1001, 999, "T", [1])])
         cov = librarian.resolve_cover(root, "nhentai", 999, "jpg", "1001")
@@ -427,8 +538,200 @@ class TestCatalog(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+# legacy catalog path containment
+# --------------------------------------------------------------------------- #
+
+class TestLegacyPathContainment(unittest.TestCase):
+    def test_absolute_traversal_and_symlink_entries_are_skipped(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "library"
+            root.mkdir()
+            (root / "ok.jpg").write_bytes(b"ok")
+            outside = Path(d) / "outside.jpg"
+            outside.write_bytes(b"outside")
+            (root / "linked.jpg").symlink_to(outside)
+            index = {"items": {
+                "ok": {"key": "ok.jpg"},
+                "traversal": {"key": "../outside.jpg"},
+                "absolute": {"key": str(outside)},
+                "symlink": {"key": "linked.jpg"},
+            }}
+            cands = librarian.candidates_from_legacy(index, root)
+            self.assertEqual([c["key"] for c in cands], ["ok.jpg"])
+            self.assertEqual(cands[0]["image"], str((root / "ok.jpg").resolve()))
+
+    def test_symlinked_pack_and_thumbnail_cannot_escape_root(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "library"
+            outside = Path(d) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            make_pack(outside / "1001__1-5.pack", [b"outside"])
+            pack_dir = root / "samples" / "nhentai"
+            pack_dir.mkdir(parents=True)
+            (pack_dir / "1001__1-5.pack").symlink_to(outside / "1001__1-5.pack")
+            self.assertEqual(librarian.find_pack(root, "nhentai", "1001"), (None, None))
+
+            media_id = "999"
+            url = f"https://t.nhentai.net/galleries/{media_id}/thumb.jpg"
+            key = hashlib.sha256(url.encode()).hexdigest()
+            thumbs = root / "thumbs"
+            thumbs.mkdir()
+            (thumbs / key).symlink_to(outside / "secret.jpg")
+            (outside / "secret.jpg").write_bytes(b"outside")
+            self.assertIsNone(librarian.resolve_cover(root, "nhentai", media_id, "jpg", "1001"))
+
+    def test_root_symlink_swap_cannot_relocate_pack_lookup(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            root = base / "data"
+            outside = base / "outside"
+            (root / "samples" / "nhentai").mkdir(parents=True)
+            (outside / "samples" / "nhentai").mkdir(parents=True)
+            (root / "samples" / "nhentai" / "1__1-5.pack").write_bytes(b"inside")
+            (outside / "samples" / "nhentai" / "1__1-5.pack").write_bytes(b"outside")
+            root.rename(base / "original")
+            root.symlink_to(outside, target_is_directory=True)
+            self.assertEqual(librarian.find_pack(root, "nhentai", "1"), (None, None))
+
+    def test_image_read_rejects_symlink_swap_after_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "library"
+            root.mkdir()
+            image = root / "ok.jpg"
+            image.write_bytes(b"inside")
+            outside = Path(d) / "outside.jpg"
+            outside.write_bytes(b"outside")
+            validated = librarian._contained_path(root, Path("ok.jpg"))
+            self.assertEqual(validated, image)
+            image.unlink()
+            image.symlink_to(outside)
+            with self.assertRaises(ValueError):
+                librarian.vision_message("inspect", [str(validated)], root=root)
+
+    def test_symlinked_catalog_is_not_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data"
+            library = root / "library"
+            library.mkdir(parents=True)
+            outside = Path(d) / "outside.jsonl"
+            outside.write_text(json.dumps({"_meta": {"schema": 1, "site": "nhentai"}}) + "\n")
+            (library / "nhentai.jsonl").symlink_to(outside)
+            self.assertEqual(librarian.detect_nhdw(root), (None, []))
+
+    def test_legacy_index_cannot_relocate_library_root(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "library"
+            outside = Path(d) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            (root / "secret.jpg").write_bytes(b"inside")
+            (outside / "secret.jpg").write_bytes(b"outside")
+            index_path = root / "index.json"
+            index_path.write_text(json.dumps({
+                "library_dir": str(outside),
+                "items": {"secret": {"key": "secret.jpg"}},
+            }))
+            args = Namespace(library_dir=str(root), mode="legacy", index=str(index_path), site=None)
+            with mock.patch.object(librarian, "load_config", return_value={}):
+                _mode, selected_root, candidates, _vecs = librarian._load_candidates(args, {})
+            self.assertEqual(Path(selected_root), root.resolve())
+            self.assertEqual([Path(c["image"]) for c in candidates], [(root / "secret.jpg").resolve()])
+
+
+# --------------------------------------------------------------------------- #
 # sidecar stage-then-promote + crash resume
 # --------------------------------------------------------------------------- #
+
+class TestOutputContainment(unittest.TestCase):
+    def test_symlinked_sidecar_tmp_is_rejected_without_touching_target(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "visual-tags" / "nhentai.jsonl"
+            path.parent.mkdir()
+            outside = Path(d) / "outside.jsonl"
+            outside.write_text("outside secret\n", encoding="utf-8")
+            Path(str(path) + ".tmp").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                librarian.load_sidecar(path)
+            with self.assertRaises(ValueError):
+                librarian.save_sidecar(path, {})
+            self.assertEqual(outside.read_text(encoding="utf-8"), "outside secret\n")
+
+    def test_vector_cache_cannot_escape_selected_root(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data"
+            root.mkdir()
+            outside = Path(d) / "outside.vecs.jsonl"
+            outside.write_text("outside secret\n", encoding="utf-8")
+            cache = root / "nhentai.vecs.jsonl"
+            cache.symlink_to(outside)
+            with self.assertRaises(ValueError):
+                librarian.load_vecs(cache, root=root)
+            with self.assertRaises(ValueError):
+                librarian.save_vecs(cache, {}, {}, root=root)
+            self.assertEqual(outside.read_text(encoding="utf-8"), "outside secret\n")
+
+    @unittest.skipUnless(os.name == "posix" and librarian._nofollow_supported(),
+                         "directory-fd no-follow support required")
+    def test_root_swap_after_validation_cannot_redirect_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            root = base / "data"
+            outside = base / "outside"
+            root.mkdir()
+            outside.mkdir()
+            cache = root / "nhentai.vecs.jsonl"
+            cache.write_text('{"key":"inside","vec":[1]}\n', encoding="utf-8")
+            (outside / cache.name).write_text(
+                '{"key":"outside","vec":[2]}\n', encoding="utf-8")
+            original = librarian._output_destination
+
+            def validate_then_swap(path, root=None):
+                result = original(path, root=root)
+                # Simulate an attacker winning the check/use window after the
+                # containment check but before the actual file open.
+                root.rename(base / "data-original")
+                root.symlink_to(outside, target_is_directory=True)
+                return result
+
+            with mock.patch.object(librarian, "_output_destination",
+                                   side_effect=validate_then_swap):
+                with self.assertRaises(ValueError):
+                    librarian.load_vecs(cache, root=root)
+
+    @unittest.skipUnless(os.name == "posix" and librarian._nofollow_supported(),
+                         "directory-fd no-follow support required")
+    def test_root_swap_during_write_cannot_create_outside_cache(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            root = base / "data"
+            outside = base / "outside"
+            root.mkdir()
+            outside.mkdir()
+            cache = root / "nhentai.vecs.jsonl"
+            original = librarian._open_contained_directory
+
+            def swap_then_open(root_path, relative, create=False):
+                root.rename(base / "data-original")
+                root.symlink_to(outside, target_is_directory=True)
+                return original(root_path, relative, create=create)
+
+            with mock.patch.object(librarian, "_open_contained_directory",
+                                   side_effect=swap_then_open):
+                with self.assertRaises(ValueError):
+                    librarian.save_vecs(cache, {}, {"key": [1]}, root=root)
+            self.assertFalse((outside / cache.name).exists())
+
+    def test_index_temp_symlink_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            index = Path(d) / "index.json"
+            outside = Path(d) / "outside.json"
+            outside.write_text("outside secret", encoding="utf-8")
+            Path(str(index) + ".tmp").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                librarian.save_index(index, {"items": {}})
+            self.assertEqual(outside.read_text(encoding="utf-8"), "outside secret")
+
 
 class TestSidecar(unittest.TestCase):
     def setUp(self):
@@ -460,6 +763,29 @@ class TestSidecar(unittest.TestCase):
         self.assertFalse(Path(str(self.path) + ".tmp").exists())
         final = librarian.load_sidecar(self.path)
         self.assertEqual(set(final), {"nhentai:1", "nhentai:2"})
+
+    def test_sidecar_rejects_unsafe_site_and_destination(self):
+        root = Path(self.tmp.name) / "library"
+        with self.assertRaises(ValueError):
+            librarian.sidecar_path(root, "../outside")
+        with self.assertRaises(ValueError):
+            librarian.sidecar_path(root, "safe/../../outside")
+        outside = Path(self.tmp.name) / "outside.jsonl"
+        with self.assertRaises(ValueError):
+            librarian.save_sidecar(outside, {})
+        self.assertFalse(outside.exists())
+
+    def test_symlinked_sidecar_directory_is_rejected(self):
+        root = Path(self.tmp.name) / "library"
+        outside = Path(self.tmp.name) / "outside"
+        root.mkdir()
+        outside.mkdir()
+        (root / "visual-tags").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            librarian.sidecar_path(root, "nhentai")
+        with self.assertRaises(ValueError):
+            librarian.save_sidecar(root / "visual-tags" / "nhentai.jsonl", {}, root=root)
+        self.assertFalse((outside / "nhentai.jsonl").exists())
 
     def test_rgb_wins_over_model_layout(self):
         rec = librarian.build_visual_record(

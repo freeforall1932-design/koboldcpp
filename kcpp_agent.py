@@ -70,13 +70,14 @@ MAX_PROJECT_INSTRUCTION_CHARS = 12000
 DEFAULT_BASE_URL = os.getenv("OPENAI_BASE_URL", "http://127.0.0.1:5001/v1")
 DEFAULT_API_KEY = os.getenv("OPENAI_API_KEY", "local")
 DEFAULT_MODEL = os.getenv("OPENAI_MODEL", "")
-# Accept self-signed endpoint certificates for now; web_fetch verifies unless
-# the user explicitly launches KoboldCpp with --nocertify.
-API_SSL_CONTEXT = ssl._create_unverified_context()
 # Match KoboldCpp's verified urllib setup for bundled non-Windows builds, where
-# OpenSSL may otherwise have no default CA directory.
+# OpenSSL may otherwise have no default CA directory.  Set this before creating
+# either context so API/MCP and web requests use the same trust configuration.
 if not os.environ.get("SSL_CERT_DIR") and os.name != "nt":
     os.environ["SSL_CERT_DIR"] = "/etc/ssl/certs"
+# Verify API and MCP endpoint certificates by default. Self-signed endpoints
+# require the explicit --nocertify opt-in below.
+API_SSL_CONTEXT = ssl.create_default_context()
 WEB_SSL_CONTEXT = ssl.create_default_context()
 COLOR_STDOUT = False
 COLOR_STDERR = False
@@ -188,8 +189,8 @@ class CancellableHTTPHandler(urllib.request.HTTPHandler):
 
 
 class CancellableHTTPSHandler(urllib.request.HTTPSHandler):
-    def __init__(self, cancellation: RequestCancellation) -> None:
-        super().__init__(context=API_SSL_CONTEXT)
+    def __init__(self, cancellation: RequestCancellation, context: ssl.SSLContext | None = None) -> None:
+        super().__init__(context=context or API_SSL_CONTEXT)
         self.cancellation = cancellation
 
     def https_open(self, request: urllib.request.Request) -> Any:
@@ -1219,8 +1220,11 @@ class TextExtractor(HTMLParser):
 
 def validate_web_url(value: str) -> str:
     value = value.strip()
+    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value):
+        raise ValueError("url must not contain whitespace or control characters")
     parsed = urllib.parse.urlsplit(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or "\\" in parsed.netloc or parsed.netloc.endswith(":")):
         raise ValueError("url must be an http:// or https:// URL with a host")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("credentials in URLs are not allowed")
@@ -1261,6 +1265,78 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     ) -> urllib.request.Request | None:
         validate_web_url(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _api_url_origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        if (scheme not in ("http", "https") or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or "\\" in parsed.netloc or parsed.netloc.endswith(":")):
+            return None
+        if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in str(url)):
+            return None
+        return scheme, parsed.hostname.lower().rstrip("."), parsed.port or (
+            443 if scheme == "https" else 80)
+    except (TypeError, ValueError):
+        return None
+
+
+class _OriginBoundAPIRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never carry API credentials or an authenticated body to another origin."""
+
+    # Only public, non-framing headers may survive a cross-origin redirect.
+    _forwarded_headers = {"user-agent", "accept", "accept-encoding"}
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        original_origin = _api_url_origin(req.full_url)
+        redirect_origin = _api_url_origin(newurl)
+        if original_origin is None or redirect_origin is None:
+            return None
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            return None
+        if original_origin == redirect_origin:
+            return redirected
+        # A 301/302/303 POST normally becomes a GET in urllib.  If a redirect
+        # preserves a body (for example 307/308), reject it instead of leaking
+        # prompts or other payload data to the new origin.
+        if redirected.data is not None:
+            return None
+        for attr in ("headers", "unredirected_hdrs"):
+            values = getattr(redirected, attr)
+            setattr(redirected, attr, {
+                key: value for key, value in values.items()
+                if key.lower() in self._forwarded_headers
+            })
+        return redirected
+
+
+def _open_api_request(
+    request: urllib.request.Request,
+    timeout: int,
+    cancellation: RequestCancellation | None = None,
+) -> Any:
+    if _api_url_origin(request.full_url) is None:
+        raise ValueError("API request URL must be HTTP(S) without embedded credentials")
+    handlers: list[Any] = [_OriginBoundAPIRedirectHandler()]
+    if cancellation is None:
+        handlers.append(urllib.request.HTTPSHandler(context=API_SSL_CONTEXT))
+    else:
+        handlers.extend((
+            CancellableHTTPHandler(cancellation),
+            CancellableHTTPSHandler(cancellation, context=API_SSL_CONTEXT),
+        ))
+    return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
 
 
 def tool_web_fetch(args: dict[str, Any]) -> str:
@@ -1539,18 +1615,7 @@ def chat_completion(
     )
 
     try:
-        opener = (
-            urllib.request.build_opener(
-                CancellableHTTPHandler(cancellation), CancellableHTTPSHandler(cancellation)
-            ) if cancellation is not None else None
-        )
-        opened = (
-            opener.open(request, timeout=request_timeout)
-            if opener is not None else urllib.request.urlopen(
-                request, timeout=request_timeout, context=API_SSL_CONTEXT
-            )
-        )
-        with opened as response:
+        with _open_api_request(request, request_timeout, cancellation) as response:
             if cancellation is not None:
                 cancellation.register_response(response)
             raw_body = response.read()
@@ -1809,10 +1874,17 @@ def tool_view_image(
 def normalize_base_url(value: str) -> str:
     value = value.strip().rstrip("/")
     parsed = urllib.parse.urlsplit(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("endpoint must be an http:// or https:// URL with a host")
-    if parsed.query or parsed.fragment:
-        raise ValueError("endpoint must not contain a query string or fragment")
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or "\\" in parsed.netloc or parsed.netloc.endswith(":")):
+        raise ValueError("endpoint must be an http:// or https:// URL with a host and no credentials")
+    if (parsed.query or parsed.fragment
+            or any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value)):
+        raise ValueError("endpoint must not contain a query string, fragment, whitespace, or control characters")
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid endpoint port: {exc}") from exc
     return value
 
 
@@ -1856,8 +1928,11 @@ def mcp_url(base_url: str) -> str:
 def normalize_mcp_url(value: str) -> str:
     """Validate an exact Streamable HTTP MCP endpoint URL."""
     value = value.strip()
+    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value):
+        raise ValueError("MCP endpoint must not contain whitespace or control characters")
     parsed = urllib.parse.urlsplit(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or "\\" in parsed.netloc or parsed.netloc.endswith(":")):
         raise ValueError("MCP endpoint must be an http:// or https:// URL with a host")
     try:
         hostname = parsed.hostname
@@ -1947,9 +2022,7 @@ class MCPStreamableHTTPClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(
-                request, timeout=self.timeout, context=API_SSL_CONTEXT
-            ) as response:
+            with _open_api_request(request, self.timeout) as response:
                 received_session_id = response.headers.get("Mcp-Session-Id")
                 if received_session_id:
                     self.session_id = received_session_id
@@ -2046,9 +2119,7 @@ class MCPStreamableHTTPClient:
             self.url, headers=self._headers(), method="DELETE"
         )
         try:
-            with urllib.request.urlopen(
-                request, timeout=min(self.timeout, 5), context=API_SSL_CONTEXT
-            ):
+            with _open_api_request(request, min(self.timeout, 5)):
                 pass
         except Exception:
             pass
@@ -2124,7 +2195,7 @@ def probe_endpoint(base_url: str, api_key: str, timeout: int) -> tuple[bool, str
         method="GET",
     )
     try:
-        with urllib.request.urlopen(request, timeout=min(timeout, 5), context=API_SSL_CONTEXT) as response:
+        with _open_api_request(request, min(timeout, 5)) as response:
             detail = f"HTTP {response.status}"
             try:
                 payload = json.load(response)
@@ -3671,7 +3742,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--nocertify",
         action="store_true",
-        help="Disable TLS certificate verification for web_fetch (insecure).",
+        help="Disable TLS certificate verification for API and web_fetch connections (insecure).",
     )
     parser.add_argument(
         "--confirmation",
@@ -3741,7 +3812,7 @@ def temperature_value(value: str) -> float:
 
 
 def main() -> None:
-    global MAX_TOOL_RESULT_CHARS, WEB_SSL_CONTEXT
+    global MAX_TOOL_RESULT_CHARS, WEB_SSL_CONTEXT, API_SSL_CONTEXT
 
     # Prevent locale-specific encoding failures for prompts, paths, and model text.
     for stream in (sys.stdout, sys.stderr):
@@ -3759,6 +3830,7 @@ def main() -> None:
         if args.nocertify
         else ssl.create_default_context()
     )
+    API_SSL_CONTEXT = WEB_SSL_CONTEXT
     configure_colors(disabled=args.no_color)
     try:
         if args.workdir is not None:

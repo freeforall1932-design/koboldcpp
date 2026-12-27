@@ -51,7 +51,11 @@ Sidecar record — contract fields first, additive metadata after:
 
 Writes are **stage-then-promote**: the full file goes to `<site>.jsonl.tmp` (with fsync) and is
 atomically `os.replace`d; a leftover `.tmp` from a crashed run is merged back on resume, so an
-interrupted index can never corrupt the promoted file.
+interrupted index can never corrupt the promoted file. Vector caches, legacy indexes, and
+sidecars use the same non-symlink temporary-file protection. Library-derived paths are checked
+against the selected root; an explicit operator-selected legacy index/vector path may remain
+outside that root, but a symlink at the destination or temporary file is rejected. Endpoint
+credentials are bound to the selected origin and are not forwarded by cross-origin redirects.
 
 ### Rules of the road
 
@@ -69,7 +73,8 @@ interrupted index can never corrupt the promoted file.
   `*.loca.lt` URLs additionally get `bypass-tunnel-reminder: true`.
 - **Auth**: Colab `ApiPassword` → `api_key` field of `/content/koboldcpp_endpoint.json` →
   `Authorization: Bearer …` on chat calls (`--api-key` / `$KCPP_API_KEY` override; the version
-  probe stays unauthenticated).
+  probe stays unauthenticated). A file-supplied key is used only for the same origin as the
+  selected endpoint; cross-origin redirects drop credentials and preserved request bodies.
 - **Batched find**: up to 4 candidate covers per VLM scoring request, resized ≤448 px JPEG when
   Pillow is installed (parity with the extension's OffscreenCanvas batches).
 
@@ -175,7 +180,7 @@ KV cache scales with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs 
 python3 library-app/tests/test_librarian.py
 ```
 
-46 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
+63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
 `/api/extra/version` + SSE `/v1/chat/completions` + `/v1/embeddings` (deterministic
 bag-of-words vectors), plus fixtures for INDEX_SCHEMA=1 catalogs, the `.full.jsonl`
 companion, 128-byte `.pack` headers, thumb sha256 lookup, sidecar stage-then-promote /
@@ -183,8 +188,10 @@ crash resume, the RGB color-layout helper, `--exclude-tags`, batching, endpoint/
 resolution, the ≤448 px resize guarantee (oversize pack pages must arrive bounded), the
 `--rerank` stage (text-only selection + bounded window chunking), rich-field
 `--author/--genre/--status` filters, the `embed` cache (write/resume/batching/L2 norms),
-vector-recall ordering (embed-before-vision, catalog order never wins over cosine), and the
-`--image` describe→embed→scan funnel. 7 of them need Pillow and skip cleanly without it.
+vector-recall ordering (embed-before-vision, catalog order never wins over cosine), the
+`--image` describe→embed→scan funnel, origin-bound endpoint credentials, catalog/pack/thumbnail
+containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
+7 image-dependent tests skip cleanly without it.
 
 ## Roadmap
 
@@ -197,7 +204,7 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
       (snowflake via `CoLoadEmbeddings`), `find --recall N` ranks by cosine, `--image`
       runs describe→embed→recall. Real-Colab validation still rides on the interop run.
 - [x] Feasibility MVP: `.full.jsonl` rich catalog (nh-dw PR #60) + `--author/--genre/
-      --status` + hybrid funnel (offline filters → recall → rerank → vision), 46 tests.
+      --status` + hybrid funnel (offline filters → recall → rerank → vision), 63 tests.
 - [ ] Phase 2 (post-MVP, assessment §9): Qwen3-VL-Embedding-2B int8 as a separate process
       — validate recall on ~200 labelled pairs before swapping the snowflake text tower.
 - [ ] First real-Colab interop run: index a real nh-dw-2.0 data root, confirm `library.html`
