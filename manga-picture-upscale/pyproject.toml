@@ -1,0 +1,19 @@
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "manga-picture-upscale"
+version = "0.1.0"
+description = "Standalone manga/manhwa still-image upscaling CLI and nh-dw integration slot"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+manga-picture-upscale = "manga_picture_upscale.cli:main"
+manga-picture-upscale-slot = "manga_picture_upscale.server:main"
+
+[tool.setuptools]
+packages = ["manga_picture_upscale"]

@@ -1,0 +1,12 @@
+
+{
+  "name": "manhwa-strip-2x",
+  "description": "Colour manhwa episode strip: 2x upscale in 2048-row bands. The model name documents intent only; configure an external learned upscaler command to use it, or omit upscale_command for the FFmpeg lanczos path.",
+  "mode": "image",
+  "content_type": "manhwa",
+  "upscale_model": "up2x-latest-conservative.pth",
+  "scale": 2,
+  "output_container": "png",
+  "strip_height": 2048,
+  "overlap": 64
+}

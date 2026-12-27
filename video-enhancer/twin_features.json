@@ -1,0 +1,138 @@
+{
+  "schema_version": 2,
+  "contract": "video-enhancer <-> manga-picture-upscale (post-split)",
+  "shared_features": [
+    {
+      "id": "upscale_models",
+      "api_key": "upscale_models",
+      "comparison": "manga_subset_video",
+      "video_ui": [
+        "driveUpscaleModel"
+      ],
+      "manga_ui": [
+        "driveUpscaleModel"
+      ],
+      "adaptation": "Same catalog names; the still-image slot exposes a curated subset."
+    },
+    {
+      "id": "upload_download",
+      "api_key": "capabilities.upload_download",
+      "comparison": "equal",
+      "video_ui": [
+        "driveFile",
+        "driveBtn",
+        "driveDl"
+      ],
+      "manga_ui": [
+        "driveFile",
+        "driveBtn",
+        "driveDl"
+      ],
+      "adaptation": "Multipart POST in, GET result out; media type differs, protocol does not."
+    },
+    {
+      "id": "dry_run_build",
+      "api_key": "capabilities.dry_run_build",
+      "comparison": "equal",
+      "video_ui": [
+        "buildBtn",
+        "lintBtn"
+      ],
+      "manga_ui": [
+        "buildBtn"
+      ],
+      "adaptation": "Both can build a plan without running it; only the video UI has a lint button."
+    },
+    {
+      "id": "token_auth",
+      "api_key": "capabilities.token_auth",
+      "comparison": "equal",
+      "video_ui": [
+        "token"
+      ],
+      "manga_ui": [
+        "token"
+      ],
+      "adaptation": "Same optional slot token; header name is package-specific."
+    },
+    {
+      "id": "cors",
+      "api_key": "capabilities.cors",
+      "comparison": "equal",
+      "video_ui": [],
+      "manga_ui": [],
+      "adaptation": "Same allowlist helper on both sides: '*' when open, echo only allowlisted origins.",
+      "source_symbol": "cors_origin_value"
+    }
+  ],
+  "domain_exclusions": {
+    "video_ui_ids": [
+      "driveFormat",
+      "driveImageQuality",
+      "driveStripHeight",
+      "driveOverlap",
+      "inputHeight",
+      "reloadBtn"
+    ],
+    "video_api_keys": [
+      "image_output_formats",
+      "image_quality_range",
+      "scale_values"
+    ],
+    "manga_ui_ids": [
+      "driveInterpMode",
+      "driveInterpFactor",
+      "driveStageOrder",
+      "video_encoder",
+      "audio_encoder",
+      "subtitle_encoder",
+      "interpolate_model",
+      "interpolate_factor",
+      "driveQuality",
+      "modelProbeBtn",
+      "driveModelSource",
+      "backend",
+      "byoModel",
+      "encodeBtn",
+      "quality",
+      "output_container",
+      "scene_detect_method",
+      "scene_detect_threshold"
+    ],
+    "manga_api_keys": [
+      "interpolate_models",
+      "interpolate_modes_labeled",
+      "video_encoder_presets",
+      "audio_encoder_presets",
+      "subtitle_encoder_presets",
+      "quality_tiers_labeled",
+      "stage_orders_labeled",
+      "model_probe",
+      "scene_detect_methods",
+      "backends",
+      "modes"
+    ],
+    "domain_capabilities": {
+      "video": {
+        "video_encoding": true,
+        "video_interpolation": true,
+        "still_image_upscale": false,
+        "strip_slicing": false,
+        "strip_overlap": false,
+        "batch_cbz": false
+      },
+      "manga": {
+        "video_encoding": false,
+        "video_interpolation": false,
+        "still_image_upscale": true,
+        "strip_slicing": true,
+        "strip_overlap": true,
+        "batch_cbz": true
+      }
+    },
+    "notes": [
+      "The split is a hard boundary: still-image keys/UI live only in manga-picture-upscale.",
+      "Adding a capability to one side means updating domain_capabilities here and in both manifests."
+    ]
+  }
+}

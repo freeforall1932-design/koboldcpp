@@ -1,0 +1,2573 @@
+diff --git a/kcpp_agent.py b/kcpp_agent.py
+index 856e255..89473fd 100644
+--- a/kcpp_agent.py
++++ b/kcpp_agent.py
+@@ -70,13 +70,14 @@ MAX_PROJECT_INSTRUCTION_CHARS = 12000
+ DEFAULT_BASE_URL = os.getenv("OPENAI_BASE_URL", "http://127.0.0.1:5001/v1")
+ DEFAULT_API_KEY = os.getenv("OPENAI_API_KEY", "local")
+ DEFAULT_MODEL = os.getenv("OPENAI_MODEL", "")
+-# Accept self-signed endpoint certificates for now; web_fetch verifies unless
+-# the user explicitly launches KoboldCpp with --nocertify.
+-API_SSL_CONTEXT = ssl._create_unverified_context()
+ # Match KoboldCpp's verified urllib setup for bundled non-Windows builds, where
+-# OpenSSL may otherwise have no default CA directory.
++# OpenSSL may otherwise have no default CA directory.  Set this before creating
++# either context so API/MCP and web requests use the same trust configuration.
+ if not os.environ.get("SSL_CERT_DIR") and os.name != "nt":
+     os.environ["SSL_CERT_DIR"] = "/etc/ssl/certs"
++# Verify API and MCP endpoint certificates by default. Self-signed endpoints
++# require the explicit --nocertify opt-in below.
++API_SSL_CONTEXT = ssl.create_default_context()
+ WEB_SSL_CONTEXT = ssl.create_default_context()
+ COLOR_STDOUT = False
+ COLOR_STDERR = False
+@@ -188,8 +189,8 @@ class CancellableHTTPHandler(urllib.request.HTTPHandler):
+ 
+ 
+ class CancellableHTTPSHandler(urllib.request.HTTPSHandler):
+-    def __init__(self, cancellation: RequestCancellation) -> None:
+-        super().__init__(context=API_SSL_CONTEXT)
++    def __init__(self, cancellation: RequestCancellation, context: ssl.SSLContext | None = None) -> None:
++        super().__init__(context=context or API_SSL_CONTEXT)
+         self.cancellation = cancellation
+ 
+     def https_open(self, request: urllib.request.Request) -> Any:
+@@ -1219,8 +1220,11 @@ class TextExtractor(HTMLParser):
+ 
+ def validate_web_url(value: str) -> str:
+     value = value.strip()
++    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value):
++        raise ValueError("url must not contain whitespace or control characters")
+     parsed = urllib.parse.urlsplit(value)
+-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
++    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
++            or "\\" in parsed.netloc or parsed.netloc.endswith(":")):
+         raise ValueError("url must be an http:// or https:// URL with a host")
+     if parsed.username is not None or parsed.password is not None:
+         raise ValueError("credentials in URLs are not allowed")
+@@ -1263,6 +1267,78 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+         return super().redirect_request(req, fp, code, msg, headers, newurl)
+ 
+ 
++def _api_url_origin(url: str) -> tuple[str, str, int] | None:
++    try:
++        parsed = urllib.parse.urlsplit(url)
++        scheme = parsed.scheme.lower()
++        if (scheme not in ("http", "https") or not parsed.hostname
++                or parsed.username is not None or parsed.password is not None
++                or "\\" in parsed.netloc or parsed.netloc.endswith(":")):
++            return None
++        if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in str(url)):
++            return None
++        return scheme, parsed.hostname.lower().rstrip("."), parsed.port or (
++            443 if scheme == "https" else 80)
++    except (TypeError, ValueError):
++        return None
++
++
++class _OriginBoundAPIRedirectHandler(urllib.request.HTTPRedirectHandler):
++    """Never carry API credentials or an authenticated body to another origin."""
++
++    # Only public, non-framing headers may survive a cross-origin redirect.
++    _forwarded_headers = {"user-agent", "accept", "accept-encoding"}
++
++    def redirect_request(
++        self,
++        req: urllib.request.Request,
++        fp: Any,
++        code: int,
++        msg: str,
++        headers: Any,
++        newurl: str,
++    ) -> urllib.request.Request | None:
++        original_origin = _api_url_origin(req.full_url)
++        redirect_origin = _api_url_origin(newurl)
++        if original_origin is None or redirect_origin is None:
++            return None
++        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
++        if redirected is None:
++            return None
++        if original_origin == redirect_origin:
++            return redirected
++        # A 301/302/303 POST normally becomes a GET in urllib.  If a redirect
++        # preserves a body (for example 307/308), reject it instead of leaking
++        # prompts or other payload data to the new origin.
++        if redirected.data is not None:
++            return None
++        for attr in ("headers", "unredirected_hdrs"):
++            values = getattr(redirected, attr)
++            setattr(redirected, attr, {
++                key: value for key, value in values.items()
++                if key.lower() in self._forwarded_headers
++            })
++        return redirected
++
++
++def _open_api_request(
++    request: urllib.request.Request,
++    timeout: int,
++    cancellation: RequestCancellation | None = None,
++) -> Any:
++    if _api_url_origin(request.full_url) is None:
++        raise ValueError("API request URL must be HTTP(S) without embedded credentials")
++    handlers: list[Any] = [_OriginBoundAPIRedirectHandler()]
++    if cancellation is None:
++        handlers.append(urllib.request.HTTPSHandler(context=API_SSL_CONTEXT))
++    else:
++        handlers.extend((
++            CancellableHTTPHandler(cancellation),
++            CancellableHTTPSHandler(cancellation, context=API_SSL_CONTEXT),
++        ))
++    return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
++
++
+ def tool_web_fetch(args: dict[str, Any]) -> str:
+     url = validate_web_url(str(args["url"]))
+     timeout = int(args.get("timeout", 20))
+@@ -1539,18 +1615,7 @@ def chat_completion(
+     )
+ 
+     try:
+-        opener = (
+-            urllib.request.build_opener(
+-                CancellableHTTPHandler(cancellation), CancellableHTTPSHandler(cancellation)
+-            ) if cancellation is not None else None
+-        )
+-        opened = (
+-            opener.open(request, timeout=request_timeout)
+-            if opener is not None else urllib.request.urlopen(
+-                request, timeout=request_timeout, context=API_SSL_CONTEXT
+-            )
+-        )
+-        with opened as response:
++        with _open_api_request(request, request_timeout, cancellation) as response:
+             if cancellation is not None:
+                 cancellation.register_response(response)
+             raw_body = response.read()
+@@ -1809,10 +1874,17 @@ def tool_view_image(
+ def normalize_base_url(value: str) -> str:
+     value = value.strip().rstrip("/")
+     parsed = urllib.parse.urlsplit(value)
+-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+-        raise ValueError("endpoint must be an http:// or https:// URL with a host")
+-    if parsed.query or parsed.fragment:
+-        raise ValueError("endpoint must not contain a query string or fragment")
++    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
++            or parsed.username is not None or parsed.password is not None
++            or "\\" in parsed.netloc or parsed.netloc.endswith(":")):
++        raise ValueError("endpoint must be an http:// or https:// URL with a host and no credentials")
++    if (parsed.query or parsed.fragment
++            or any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value)):
++        raise ValueError("endpoint must not contain a query string, fragment, whitespace, or control characters")
++    try:
++        parsed.port
++    except ValueError as exc:
++        raise ValueError(f"invalid endpoint port: {exc}") from exc
+     return value
+ 
+ 
+@@ -1856,8 +1928,11 @@ def mcp_url(base_url: str) -> str:
+ def normalize_mcp_url(value: str) -> str:
+     """Validate an exact Streamable HTTP MCP endpoint URL."""
+     value = value.strip()
++    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value):
++        raise ValueError("MCP endpoint must not contain whitespace or control characters")
+     parsed = urllib.parse.urlsplit(value)
+-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
++    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
++            or "\\" in parsed.netloc or parsed.netloc.endswith(":")):
+         raise ValueError("MCP endpoint must be an http:// or https:// URL with a host")
+     try:
+         hostname = parsed.hostname
+@@ -1947,9 +2022,7 @@ class MCPStreamableHTTPClient:
+             method="POST",
+         )
+         try:
+-            with urllib.request.urlopen(
+-                request, timeout=self.timeout, context=API_SSL_CONTEXT
+-            ) as response:
++            with _open_api_request(request, self.timeout) as response:
+                 received_session_id = response.headers.get("Mcp-Session-Id")
+                 if received_session_id:
+                     self.session_id = received_session_id
+@@ -2046,9 +2119,7 @@ class MCPStreamableHTTPClient:
+             self.url, headers=self._headers(), method="DELETE"
+         )
+         try:
+-            with urllib.request.urlopen(
+-                request, timeout=min(self.timeout, 5), context=API_SSL_CONTEXT
+-            ):
++            with _open_api_request(request, min(self.timeout, 5)):
+                 pass
+         except Exception:
+             pass
+@@ -2124,7 +2195,7 @@ def probe_endpoint(base_url: str, api_key: str, timeout: int) -> tuple[bool, str
+         method="GET",
+     )
+     try:
+-        with urllib.request.urlopen(request, timeout=min(timeout, 5), context=API_SSL_CONTEXT) as response:
++        with _open_api_request(request, min(timeout, 5)) as response:
+             detail = f"HTTP {response.status}"
+             try:
+                 payload = json.load(response)
+@@ -3671,7 +3742,7 @@ def parse_args() -> argparse.Namespace:
+     parser.add_argument(
+         "--nocertify",
+         action="store_true",
+-        help="Disable TLS certificate verification for web_fetch (insecure).",
++        help="Disable TLS certificate verification for API and web_fetch connections (insecure).",
+     )
+     parser.add_argument(
+         "--confirmation",
+@@ -3741,7 +3812,7 @@ def temperature_value(value: str) -> float:
+ 
+ 
+ def main() -> None:
+-    global MAX_TOOL_RESULT_CHARS, WEB_SSL_CONTEXT
++    global MAX_TOOL_RESULT_CHARS, WEB_SSL_CONTEXT, API_SSL_CONTEXT
+ 
+     # Prevent locale-specific encoding failures for prompts, paths, and model text.
+     for stream in (sys.stdout, sys.stderr):
+@@ -3759,6 +3830,7 @@ def main() -> None:
+         if args.nocertify
+         else ssl.create_default_context()
+     )
++    API_SSL_CONTEXT = WEB_SSL_CONTEXT
+     configure_colors(disabled=args.no_color)
+     try:
+         if args.workdir is not None:
+diff --git a/koboldcpp.py b/koboldcpp.py
+index fffabb7..6bb3e49 100644
+--- a/koboldcpp.py
++++ b/koboldcpp.py
+@@ -89,7 +89,7 @@ class RequestBodyTooLargeError(ValueError):
+ def decode_request_body(body, content_encoding, max_size):
+     """Decode HTTP Content-Encoding values while bounding expanded payload size."""
+     encodings = [encoding.strip().lower() for encoding in (content_encoding or "").split(",") if encoding.strip()]
+-    decoded = body
++    decoded = body if body is not None else b""
+     for encoding in reversed(encodings):
+         if encoding == "identity":
+             continue
+@@ -116,6 +116,77 @@ def decode_request_body(body, content_encoding, max_size):
+             raise RequestBodyEncodingError(f"Invalid {encoding} request body")
+     return decoded
+ 
++def read_chunked_body(rfile, max_size):
++    """Read a bounded HTTP chunked body without unbounded line/read operations."""
++    body = bytearray()
++    for chunk_number in range(1, 513):
++        line = rfile.readline(8193)
++        if len(line) > 8192 or not line.endswith(b"\r\n"):
++            raise RequestBodyEncodingError("Invalid or oversized chunk header")
++        # RFC 9112 chunk-size is hexadecimal digits only.  Do not let int()
++        # accept signs, whitespace, or other Python-specific numeric syntax.
++        size_text = line[:-2].split(b";", 1)[0]
++        if not re.fullmatch(rb"[0-9A-Fa-f]+", size_text):
++            raise RequestBodyEncodingError("Invalid chunk length")
++        try:
++            chunk_length = int(size_text, 16)
++        except (TypeError, ValueError) as e:
++            raise RequestBodyEncodingError("Invalid chunk length") from e
++        if len(body) + chunk_length > max_size:
++            raise RequestBodyTooLargeError("Chunked request body exceeds the payload limit")
++        if chunk_length == 0:
++            # Consume a bounded trailer section, if present.  The terminating
++            # empty line is exactly CRLF, not an arbitrary whitespace line.
++            for _ in range(32):
++                trailer = rfile.readline(8193)
++                if len(trailer) > 8192 or not trailer.endswith(b"\r\n"):
++                    raise RequestBodyEncodingError("Invalid chunk trailer")
++                if trailer == b"\r\n":
++                    return bytes(body)
++            raise RequestBodyEncodingError("Too many chunk trailers")
++        chunk = rfile.read(chunk_length)
++        if len(chunk) != chunk_length or rfile.read(2) != b"\r\n":
++            raise RequestBodyEncodingError("Incomplete chunked request body")
++        body.extend(chunk)
++    raise RequestBodyEncodingError("Too many chunks in request body")
++
++
++def read_request_body(rfile, headers, max_size, chunked_max_size=None):
++    """Read one HTTP request body with strict framing and a hard size limit.
++
++    Returns None when neither Content-Length nor Transfer-Encoding is present.
++    Chunked bodies are decoded here so callers never forward ambiguous framing.
++    ``chunked_max_size`` optionally retains a separate legacy chunked ceiling
++    without reducing the limit for ordinary Content-Length bodies.
++    """
++    content_lengths = headers.get_all("Content-Length", [])
++    transfer_encodings = headers.get_all("Transfer-Encoding", [])
++    if len(content_lengths) > 1 or len(transfer_encodings) > 1:
++        raise RequestBodyEncodingError("Duplicate Content-Length or Transfer-Encoding header")
++    if content_lengths and transfer_encodings:
++        raise RequestBodyEncodingError("Content-Length and Transfer-Encoding cannot be combined")
++    if transfer_encodings:
++        if transfer_encodings[0].strip().lower() == "chunked":
++            chunk_limit = max_size if chunked_max_size is None else min(max_size, chunked_max_size)
++            return read_chunked_body(rfile, chunk_limit)
++        raise RequestBodyEncodingError("Unsupported Transfer-Encoding")
++    if not content_lengths:
++        return None
++    length_text = content_lengths[0].strip()
++    if not re.fullmatch(r"[0-9]+", length_text):
++        raise RequestBodyEncodingError("Invalid Content-Length")
++    try:
++        content_length = int(length_text)
++    except (TypeError, ValueError) as exc:
++        raise RequestBodyEncodingError("Invalid Content-Length") from exc
++    if content_length > max_size:
++        raise RequestBodyTooLargeError("Request body exceeds the payload limit")
++    body = rfile.read(content_length)
++    if len(body) != content_length:
++        raise RequestBodyEncodingError("Incomplete request body")
++    return body
++
++
+ def parse_reqtimeout(value):
+     try:
+         timeout = int(value)
+@@ -848,7 +919,7 @@ class MCPHTTPClient:
+         data = json.dumps(message).encode("utf-8")
+         req = urllib.request.Request(self.url, data=data, headers=self.headers, method="POST")
+         try:
+-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
++            with open_url_request(req, timeout=self.timeout) as response:
+                 sid = response.headers.get("MCP-Session-Id","92604d65-d82c-468a-96e9-cf4463ba68fc")
+                 if sid:
+                     self.headers["MCP-Session-Id"] = sid
+@@ -872,7 +943,7 @@ class MCPHTTPClient:
+         data = json.dumps(message).encode("utf-8")
+         req = urllib.request.Request(self.url,data=data,headers=self.headers,method="POST")
+         try:
+-            with urllib.request.urlopen(req, timeout=self.timeout):
++            with open_url_request(req, timeout=self.timeout):
+                 pass
+         except urllib.error.HTTPError as e: # Notifications may still return 204/empty; HTTPError means failure
+             error_body = e.read().decode("utf-8", errors="replace")
+@@ -3947,8 +4018,12 @@ def detokenize_ids(tokids,addspecial):
+ def _websearch_url(url):
+     """Validate a public HTTP(S) target and preserve existing URL escapes."""
+     import ipaddress
+-    parts = urllib.parse.urlsplit(url.strip())
+-    if parts.scheme not in {"http", "https"} or not parts.hostname:
++    url = url.strip()
++    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in url):
++        raise ValueError("URL must not contain whitespace or control characters")
++    parts = urllib.parse.urlsplit(url)
++    if (parts.scheme not in {"http", "https"} or not parts.hostname
++            or "\\" in parts.netloc or parts.netloc.endswith(":")):
+         raise ValueError("expected an HTTP(S) URL")
+     if parts.username is not None or parts.password is not None:
+         raise ValueError("credentials in URLs are not allowed")
+@@ -3971,7 +4046,8 @@ def _websearch_fetch(url, random_agent=False):
+         max_redirections = 5
+ 
+         def redirect_request(self, req, fp, code, msg, headers, newurl):
+-            return super().redirect_request(req, fp, code, msg, headers, _websearch_url(newurl))
++            target = _websearch_url(urllib.parse.urljoin(req.full_url, newurl))
++            return super().redirect_request(req, fp, code, msg, headers, target)
+ 
+     try:
+         url = _websearch_url(url)
+@@ -3988,7 +4064,10 @@ def _websearch_fetch(url, random_agent=False):
+             ])
+         user_agents = [user_agent,
+             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36"]
+-        opener = urllib.request.build_opener(PublicRedirectHandler())
++        opener = urllib.request.build_opener(
++            PublicRedirectHandler(),
++            urllib.request.HTTPSHandler(context=_request_ssl_context()),
++        )
+         for attempt, current_agent in enumerate(user_agents):
+             request = urllib.request.Request(url, headers={
+                 "User-Agent": current_agent,
+@@ -6160,14 +6239,132 @@ def admin_idle_timeout_expired(activity, timeout, now):
+         and not activity.get("active_requests", 0)
+         and (now - last_active).total_seconds() > timeout)
+ 
+-def header_password_matches(headers, target_password, target_alt_password=None):
+-    if not target_password:
++def _http_origin(url):
++    """Return a normalized HTTP origin, or None for an invalid URL."""
++    try:
++        parts = urllib.parse.urlsplit(url)
++        scheme = parts.scheme.lower()
++        if (scheme not in {'http', 'https'} or not parts.hostname
++                or parts.username is not None or parts.password is not None
++                or '\\' in parts.netloc or parts.netloc.endswith(':')):
++            return None
++        if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in str(url)):
++            return None
++        return scheme, parts.hostname.lower().rstrip('.'), parts.port or (
++            443 if scheme == 'https' else 80)
++    except (TypeError, ValueError):
++        return None
++
++
++class OriginBoundRequestRedirect(urllib.request.HTTPRedirectHandler):
++    """Do not forward credentials or authenticated bodies across origins."""
++
++    # Cross-origin redirects are public GET/HEAD requests only.  Do not carry
++    # over framing, cookies, or arbitrary application headers either.
++    forwarded_headers = {'user-agent', 'accept', 'accept-encoding'}
++
++    def redirect_request(self, req, fp, code, msg, headers, newurl):
++        original_origin = _http_origin(req.full_url)
++        redirect_origin = _http_origin(newurl)
++        if original_origin is None or redirect_origin is None:
++            return None
++        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
++        if redirected is None:
++            return None
++        if original_origin == redirect_origin:
++            return redirected
++        if redirected.data is not None:
++            return None
++        for attr in ('headers', 'unredirected_hdrs'):
++            values = getattr(redirected, attr)
++            setattr(redirected, attr, {
++                key: value for key, value in values.items()
++                if key.lower() in self.forwarded_headers
++            })
++        return redirected
++
++
++def _request_ssl_context(ssl_context=None):
++    """Return a verified context unless insecure mode was explicitly selected."""
++    if ssl_context is not None:
++        return ssl_context
++    insecure = bool(nocertify or getattr(globals().get("args"), "nocertify", False))
++    return ssl._create_unverified_context() if insecure else ssl.create_default_context()
++
++
++def open_url_request(request, timeout=600, ssl_context=None):
++    """Open an HTTP(S) request with origin-bound credential forwarding."""
++    if _http_origin(getattr(request, "full_url", request)) is None:
++        raise ValueError("request URL must be an HTTP(S) URL without embedded credentials")
++    return urllib.request.build_opener(
++        OriginBoundRequestRedirect(),
++        urllib.request.HTTPSHandler(context=_request_ssl_context(ssl_context)),
++    ).open(request, timeout=timeout)
++
++
++def cors_origin_allowed(origin, host, allowed_origins=(), request_scheme=None):
++    """Allow same-origin browser calls or an explicit operator allowlist."""
++    if (not isinstance(origin, str) or not origin
++            or any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in origin)):
++        return False
++    if isinstance(allowed_origins, str):
++        allowed_origins = [allowed_origins]
++    try:
++        origin_parts = urllib.parse.urlsplit(origin)
++        origin_scheme = origin_parts.scheme.lower()
++        if (not origin_parts.scheme or not origin_parts.hostname
++                or origin_parts.username is not None or origin_parts.password is not None
++                or origin_parts.path not in ("", "/") or origin_parts.query or origin_parts.fragment
++                or "\\" in origin_parts.netloc or origin_parts.netloc.endswith(":")
++                or "?" in origin or "#" in origin):
++            return False
++        normalized = {str(item).rstrip("/") for item in (allowed_origins or ())}
++        if origin.rstrip("/") in normalized:
++            return True
++        if origin_scheme not in ("http", "https"):
++            return False
++        if request_scheme is not None and origin_scheme != str(request_scheme).lower():
++            return False
++        host = str(host or "")
++        if (any(char in host for char in ("/", "\\", "?", "#", "@"))
++                or any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in host)):
++            return False
++        host_parts = urllib.parse.urlsplit("//" + host)
++        if (not host_parts.hostname or host_parts.username is not None
++                or host_parts.password is not None or host_parts.path or host_parts.query
++                or host_parts.fragment or host_parts.netloc.endswith(":")):
++            return False
++        origin_port = origin_parts.port or (443 if origin_scheme == "https" else 80)
++        request_scheme = str(request_scheme or origin_scheme).lower()
++        if request_scheme not in ("http", "https"):
++            return False
++        # An omitted Host port means the request scheme's default port, not
++        # whatever port the attacker put in Origin.
++        host_port = host_parts.port or (443 if request_scheme == "https" else 80)
++        return (origin_parts.hostname.lower().rstrip(".") == host_parts.hostname.lower().rstrip(".")
++                and origin_port == host_port)
++    except (TypeError, ValueError):
++        return False
++
++
++def header_password_matches(headers, target_password, target_alt_password=None, require_auth=False):
++    """Check a Bearer credential using the API/admin password policy.
++
++    Ordinary generation routes are public when the primary API password is
++    empty; an admin-only password does not independently enable API auth.
++    Privileged routes pass require_auth=True and therefore never treat an
++    empty credential as proof of authentication.  A configured alternate
++    credential remains valid for both kinds of route.
++    """
++    if not require_auth and not target_password:
+         return True
+     auth_header = headers.get('Authorization', '')
+-    if not auth_header.startswith('Bearer '):
+-        return False
+-    token = auth_header[len('Bearer '):].strip()
+-    return token == target_password or bool(target_alt_password and token == target_alt_password)
++    token = auth_header[len('Bearer '):].strip() if auth_header.startswith('Bearer ') else ''
++    if target_password and token == target_password:
++        return True
++    if target_alt_password and token == target_alt_password:
++        return True
++    return False
+ 
+ ###########################################################
+ ###   A simple reverse proxy used in Kcpp Router mode   ###
+@@ -6211,14 +6408,43 @@ class KcppProxyHandler(http.server.BaseHTTPRequestHandler):
+ 
+     def _handle(self):
+         upstream_port = self.server.upstream_port
+-        length = self.headers.get("Content-Length") #  read request body
+-        body = None
+-        if length:
+-            body = self.rfile.read(int(length))
+-        headers = {} # forward headers
++        max_pl = int(args.maxrequestsize) if args.maxrequestsize else 32
++        max_payload_size = 1024*1024*max_pl
++        try:
++            body = read_request_body(
++                self.rfile, self.headers, max_payload_size,
++                chunked_max_size=48 * 1024 * 1024)
++        except RequestBodyTooLargeError:
++            self.close_connection = True
++            self.send_error(413, "Request body too large")
++            return
++        except RequestBodyEncodingError as e:
++            self.close_connection = True
++            self.send_error(400, str(e))
++            return
++        try:
++            # The upstream still receives the original encoded bytes.  Validate
++            # the expanded representation here so a small compressed body cannot
++            # bypass the configured request-size limit there.
++            decode_request_body(
++                body, self.headers.get('content-encoding', ''), max_payload_size)
++        except RequestBodyTooLargeError:
++            self.close_connection = True
++            self.send_error(413, "Decompressed request body too large")
++            return
++        except RequestBodyEncodingError as e:
++            self.close_connection = True
++            status = 415 if str(e).startswith("Unsupported Content-Encoding:") else 400
++            self.send_error(status, str(e))
++            return
++        headers = {} # forward headers with unambiguous framing
+         for k, v in self.headers.items():
+-            if k.lower() not in self.HOP_BY_HOP:
++            if k.lower() not in self.HOP_BY_HOP and k.lower() != "content-length":
+                 headers[k] = v
++        if body is not None:
++            # Chunked input has been decoded to bytes; never forward the old
++            # Transfer-Encoding or a stale Content-Length upstream.
++            headers["Content-Length"] = str(len(body))
+         headers["Connection"] = "close"
+ 
+         global global_memory
+@@ -6235,7 +6461,8 @@ class KcppProxyHandler(http.server.BaseHTTPRequestHandler):
+         autoswapEnabled = global_memory["autoswapmode"] is not None and global_memory["autoswapmode"]
+         model_switch_pass = False
+         # The worker checks each route's access rules. Only authenticated requests may trigger a model reload here.
+-        can_reload = header_password_matches(self.headers, (args.password or "").strip(), args.adminpassword)
++        can_reload = header_password_matches(
++            self.headers, (args.password or "").strip(), args.adminpassword, require_auth=True)
+ 
+         with proxy_reload_lock:
+             if can_reload and is_post and (is_completions_path or is_chat_completions_path or (not autoswapEnabled and is_wake_request)):
+@@ -6267,8 +6494,8 @@ class KcppProxyHandler(http.server.BaseHTTPRequestHandler):
+                             'Content-Type': 'application/json',
+                             'Content-Length': str(len(reqbody)),
+                         }
+-                        if args.adminpassword:
+-                            reqheaders["Authorization"] = f"Bearer {args.adminpassword}"
++                        if args.adminpassword or args.password:
++                            reqheaders["Authorization"] = f"Bearer {args.adminpassword or args.password}"
+                         conn = http.client.HTTPConnection('localhost', upstream_port, timeout=args.reqtimeout)
+                         conn.request("POST", "/api/admin/reload_config", body=reqbody, headers=reqheaders)
+                         resp = conn.getresponse()
+@@ -6321,8 +6548,8 @@ class KcppProxyHandler(http.server.BaseHTTPRequestHandler):
+                         'Content-Type': 'application/json',
+                         'Content-Length': str(len(reqbody)),
+                     }
+-                    if args.adminpassword:
+-                        reqheaders["Authorization"] = f"Bearer {args.adminpassword}"
++                    if args.adminpassword or args.password:
++                        reqheaders["Authorization"] = f"Bearer {args.adminpassword or args.password}"
+                     conn = http.client.HTTPConnection('localhost', upstream_port, timeout=args.reqtimeout)
+                     conn.request("POST", "/api/admin/reload_config", body=reqbody, headers=reqheaders)
+                     resp = conn.getresponse()
+@@ -7656,9 +7883,12 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
+                 return False
+         return True
+ 
+-    def secure_endpoint(self): #returns false if auth fails. caller should exit
+-        #handle password stuff
+-        auth_ok = header_password_matches(self.headers, password, args.adminpassword)
++    def secure_endpoint(self, require_auth=False): #returns false if auth fails. caller should exit
++        # Ordinary generation/API routes retain the configured public mode when
++        # no API password is set.  State-changing administrative routes opt in
++        # to require_auth so an empty password can never authorize them.
++        auth_ok = header_password_matches(
++            self.headers, password, args.adminpassword, require_auth=require_auth)
+         if auth_ok is False:
+             self.send_response(401)
+             self.end_headers(content_type='application/json')
+@@ -7936,7 +8166,8 @@ Change Mode<br>
+             response_body = (json.dumps({"name":"KoboldAI Lite","short_name":"KoboldAI Lite","description":"Progressive Web App for KoboldAI Lite","start_url":"./","scope":".","display":"standalone","background_color":"#303030","theme_color":"#337ab7","orientation":"portrait-primary","icons":[{"src":"data:image/png;base64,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","type":"image/png","sizes":"150x150"}]}).encode())
+ 
+         elif clean_path.endswith(('/api/v1/model', '/api/latest/model')):
+-            auth_ok = header_password_matches(self.headers, password, args.adminpassword)
++            auth_ok = header_password_matches(
++                self.headers, password, args.adminpassword)
+             modelNameToReturn = friendlymodelname
+             if autoswapmode and textName is not None:
+                 modelNameToReturn = textName
+@@ -7966,7 +8197,7 @@ Change Mode<br>
+ 
+         elif clean_path.endswith(('/api/admin/list_options')):  # used by admin to get info about a kcpp instance
+             opts = []
+-            if args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
++            if args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword, password, require_auth=True):
+                 opts = get_current_admindir_list()
+             response_body = (json.dumps(opts).encode())
+ 
+@@ -8327,59 +8558,37 @@ Change Mode<br>
+         global thinkformats
+         global modelbusy, batched_request_runner_count, requestsinqueue, currentusergenkey, totalgens, pendingabortkey, lastuploadedcomfyimg, lastgeneratedcomfyimg, lastgeneratedcachedpayload, lastgeneratedcachedpayloadkey, currgenimgkey, sdcpp_current_job, sdcpp_last_job, multiplayer_turn_major, multiplayer_turn_minor, multiplayer_story_data_compressed, multiplayer_dataformat, multiplayer_lastactive, net_save_slots, has_vision_support, savestate_limit, mcp_lock, savedata_obj
+         global autoswapmode, textName, sttName, ttsName, embedName, musicName, imageName, mmprojName
+-        contlenstr = self.headers['content-length']
+-        content_length = 0
+-        body = None
+         max_pl = int(args.maxrequestsize) if args.maxrequestsize else 32
+         max_payload_size = 1024*1024*max_pl
+-        if contlenstr:
+-            content_length = int(contlenstr)
+-            if content_length > max_payload_size: #payload size limit
+-                self.send_response(500)
+-                self.end_headers(content_type='application/json')
+-                self.wfile.write(json.dumps({"detail": {
+-                "msg": f"Payload is too big. Max payload size is {max_pl}MB.",
+-                "type": "bad_input",
+-                }}).encode())
+-                return
+-            body = self.rfile.read(content_length)
+-        elif self.headers.get('transfer-encoding', '').lower()=="chunked":
+-            content_length = 0
+-            chunklimit = 0  # do not process more than 512 chunks, prevents bad actors
+-            body = b''
+-            try:
+-                while True:
+-                    chunklimit += 1
+-                    line = self.rfile.readline().strip()
+-                    if line:
+-                        chunk_length = max(0,int(line, 16))
+-                        content_length += chunk_length
+-                    if not line or chunklimit > 512 or content_length > (1024*1024*48): #48mb payload limit
+-                        self.send_response(500)
+-                        self.end_headers(content_type='application/json')
+-                        self.wfile.write(json.dumps({"detail": {
+-                        "msg": "Payload is too big. Max payload size is 48MB.",
+-                        "type": "bad_input",
+-                        }}).encode())
+-                        return
+-                    if chunk_length != 0:
+-                        chunk = self.rfile.read(chunk_length)
+-                        body += chunk
+-                    self.rfile.readline()
+-                    if chunk_length == 0:
+-                        break
+-            except Exception:
+-                self.send_response(500)
+-                self.end_headers(content_type='application/json')
+-                self.wfile.write(json.dumps({"detail": {
+-                "msg": "Failed to parse chunked request.",
+-                "type": "bad_input",
+-                }}).encode())
+-                return
++
++        def body_error(code, message):
++            # Do not leave an unread or malformed body on a persistent socket.
++            self.close_connection = True
++            payload = json.dumps({"detail": {
++                "msg": message, "type": "bad_input",
++            }}).encode()
++            self.send_response(code)
++            self.send_header('content-length', str(len(payload)))
++            self.end_headers(content_type='application/json')
++            self.wfile.write(payload)
++
++        try:
++            # Retain the existing 48 MB chunked ceiling while also honoring
++            # the configured request-size limit for either framing mode.
++            body = read_request_body(
++                self.rfile, self.headers, max_payload_size,
++                chunked_max_size=48 * 1024 * 1024)
++        except RequestBodyTooLargeError:
++            body_error(413, f"Payload is too big. Max payload size is {max_pl}MB.")
++            return
++        except RequestBodyEncodingError as e:
++            body_error(400, str(e))
++            return
+ 
+         try:
+             body = decode_request_body(body, self.headers.get('content-encoding', ''), max_payload_size)
+         except RequestBodyTooLargeError:
++            self.close_connection = True
+             self.send_response(413)
+             self.end_headers(content_type='application/json')
+             self.wfile.write(json.dumps({"detail": {
+@@ -8390,6 +8599,7 @@ Change Mode<br>
+         except RequestBodyEncodingError as e:
+             utfprint("Request Body Encoding Error: " + str(e))
+             response_code = 415 if str(e).startswith("Unsupported Content-Encoding:") else 400
++            self.close_connection = True
+             self.send_response(response_code)
+             self.end_headers(content_type='application/json')
+             self.wfile.write(json.dumps({"detail": {
+@@ -8402,10 +8612,15 @@ Change Mode<br>
+         clean_path = self.path.split("?")[0] #for cases where we do not want query params
+         response_body = None
+         response_code = 200
+-        if clean_path.startswith('/sdcpp/v1/') and not self.secure_endpoint():
++        cancel_match = re.fullmatch(r'/sdcpp/v1/jobs/([^/]+)/cancel', clean_path)
++        privileged_sdcpp = (bool(cancel_match) or clean_path in (
++            '/sdcpp/v1/models/refresh', '/sdcpp/v1/models/load', '/sdcpp/v1/models/unload'))
++        if privileged_sdcpp:
++            if not self.secure_endpoint(require_auth=True):
++                return
++        elif clean_path.startswith('/sdcpp/v1/') and not self.secure_endpoint():
+             return
+ 
+-        cancel_match = re.fullmatch(r'/sdcpp/v1/jobs/([^/]+)/cancel', clean_path)
+         if cancel_match:
+             cancelled = sdcpp_cancel_job(cancel_match.group(1))
+             if cancelled is None:
+@@ -8724,7 +8939,7 @@ Change Mode<br>
+ 
+         elif clean_path.startswith(("/api/admin/reload_config")):
+             resp = {"success": False}
+-            if global_memory and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
++            if global_memory and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword, password, require_auth=True):
+                 targetfile = ""
+                 baseconfig = ""
+                 try:
+@@ -8920,7 +9135,7 @@ Change Mode<br>
+             response_body = None
+             use_jinja = args.jinja
+             if clean_path.endswith('/api/admin/check_state'):
+-                if global_memory and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
++                if global_memory and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword, password, require_auth=True):
+                     accepted_request = True
+                     cur_states = []
+                     for sl in range(savestate_limit): #0,1,2,3
+@@ -8933,7 +9148,7 @@ Change Mode<br>
+                 else:
+                     response_body = (json.dumps({"success": False, "old_states":[], "new_state_size":0, "new_tokens":0}).encode())
+             elif clean_path.endswith('/api/admin/load_state'):
+-                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
++                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword, password, require_auth=True):
+                     accepted_request = True
+                     targetslot = 0
+                     try:
+@@ -8949,7 +9164,7 @@ Change Mode<br>
+                 else:
+                     response_body = (json.dumps({"success": False, "new_tokens":0}).encode())
+             elif clean_path.endswith('/api/admin/save_state'):
+-                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
++                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword, password, require_auth=True):
+                     accepted_request = True
+                     targetslot = 0
+                     try:
+@@ -8965,7 +9180,7 @@ Change Mode<br>
+                 else:
+                     response_body = (json.dumps({"success": False, "new_state_size":0, "new_tokens":0}).encode())
+             elif clean_path.endswith('/api/admin/clear_state'):
+-                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
++                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword, password, require_auth=True):
+                     accepted_request = True
+                     result = handle.clear_state_kv()
+                     response_body = (json.dumps({"success": result}).encode())
+@@ -9802,15 +10017,18 @@ Change Mode<br>
+ 
+     def end_headers(self, content_type=None):
+         origin = getattr(self, 'headers', {}).get('Origin')
++        allowed_origins = getattr(args, 'cors_origin', None) or []
+         if origin:
+-            self.send_header('access-control-allow-origin', origin)
+-            self.send_header('access-control-allow-credentials', 'true')
+             self.send_header('vary', 'Origin')
++            request_scheme = "https" if isinstance(getattr(self, 'connection', None), ssl.SSLSocket) else "http"
++            if cors_origin_allowed(origin, self.headers.get('Host', ''), allowed_origins, request_scheme):
++                self.send_header('access-control-allow-origin', origin)
++                self.send_header('access-control-allow-credentials', 'true')
++                self.send_header('access-control-allow-private-network', 'true')
+         else:
+             self.send_header('access-control-allow-origin', '*')
+         self.send_header('access-control-allow-methods', '*')
+-        self.send_header('access-control-allow-headers', '*, Accept, Content-Type, Content-Length, Content-Encoding, Cache-Control, Accept-Encoding, X-CSRF-Token, Client-Agent, X-Fields, Content-Type, Authorization, X-Requested-With, X-HTTP-Method-Override, apikey, genkey')
+-        self.send_header('access-control-allow-private-network', 'true')
++        self.send_header('access-control-allow-headers', 'Accept, Content-Type, Content-Length, Content-Encoding, Cache-Control, Accept-Encoding, X-CSRF-Token, Client-Agent, X-Fields, Authorization, X-Requested-With, X-HTTP-Method-Override, apikey, genkey')
+         self.send_header("cache-control", "no-store")
+         if content_type is not None:
+             self.send_header('content-type', content_type)
+@@ -9858,10 +10076,24 @@ def RunServerMultiThreaded(addr, port, server_handler, on_ready=None):
+             self.start()
+ 
+         def run(self):
++            global exitcounter
++            try:
++                self._run_server()
++            except (KeyboardInterrupt, SystemExit):
++                pass
++            except Exception as exc:
++                print(f"HTTP worker failed: {exc}")
++            finally:
++                # A worker that exits for any reason must wake the main loop;
++                # otherwise a constructor/serve_forever failure can hang it.
++                exitcounter = 999
++
++        def _run_server(self):
+             global exitcounter
+             handler = server_handler(addr, port)
+             with http.server.HTTPServer((addr, port), handler, False) as self.httpd:
+                 try:
++                    worker_socket = self.httpd.socket
+                     if ipv4_sock and ipv6_sock:
+                         self.httpd.socket = ipv4_sock if self.i < (num_server_threads/2) else ipv6_sock
+                     elif ipv6_sock:
+@@ -9871,17 +10103,21 @@ def RunServerMultiThreaded(addr, port, server_handler, on_ready=None):
+                     else:
+                         print("ERROR: Both IPv4 and IPv6 cannot bind. Server features will not work.")
+                         return
++                    # HTTPServer allocated an unused socket before bind_and_activate=False.
++                    # Do not leak it when replacing it with the shared listener.
++                    worker_socket.close()
+ 
+                     self.httpd.server_bind = self.server_close = lambda self: None
+                     self.httpd.serve_forever()
+                 except (KeyboardInterrupt,SystemExit):
++                    # A request worker must never terminate the whole process.
++                    # The main server loop observes exitcounter and stops peers.
+                     exitcounter = 999
+-                    self.httpd.server_close()
+-                    sys.exit(0)
++                    return
++                except Exception as exc:
++                    print(f"HTTP worker stopped: {exc}")
+                 finally:
+-                    exitcounter = 999
+                     self.httpd.server_close()
+-                    os._exit(0)
+         def stop(self):
+             global exitcounter
+             exitcounter = 999
+@@ -9893,19 +10129,29 @@ def RunServerMultiThreaded(addr, port, server_handler, on_ready=None):
+     threadArr = []
+     for i in range(num_server_threads):
+         threadArr.append(Thread(i))
++    exit_code = 0
+     try:
+         if on_ready:
+             on_ready()
+-        while 1:
+-            time.sleep(10)
++        while exitcounter < 100:
++            time.sleep(1)
+     except (KeyboardInterrupt,SystemExit) as exc:
+         exitcounter = 999
++        exit_code = exc.code if isinstance(exc, SystemExit) else 0
++    except Exception:
++        # Readiness callbacks and other unexpected failures must not strand
++        # daemon workers with a listening socket.
++        exitcounter = 999
++        raise
++    finally:
+         for i in range(num_server_threads):
+             try:
+                 threadArr[i].stop()
+             except Exception:
+                 continue
+-        sys.exit(exc.code if isinstance(exc, SystemExit) else 0)
++    # This is the main server thread's deliberate shutdown path.  Worker
++    # threads only signal exitcounter and never call os._exit().
++    sys.exit(exit_code)
+ 
+ # Based on https://github.com/mathgeniuszach/xdialog/blob/main/xdialog/zenity_dialogs.py - MIT license | - Expanded version by Henk717
+ def zenity(filetypes=None, initialdir="", initialfile="", multiple=False, **kwargs) -> Tuple[int, object]:
+@@ -12480,7 +12726,7 @@ def make_url_request(url, data, method='POST', headers={}, timeout=600, error_in
+         else:
+             request = urllib.request.Request(url, headers=headers, method=method)
+         response_data = ""
+-        with urllib.request.urlopen(request,timeout=timeout) as response:
++        with open_url_request(request, timeout=timeout) as response:
+             if error_info is not None:
+                 error_info["status"] = response.status
+             content_type = response.headers.get('Content-Type', '')
+@@ -13195,7 +13441,8 @@ def run_horde_worker(args, api_key, worker_name, worker_id, parallel_batching_th
+         try:
+             messages_url = payload.pop("messages_url", None)
+             if messages_url:
+-                with urllib.request.urlopen(messages_url, timeout=10) as response:
++                request = urllib.request.Request(messages_url)
++                with open_url_request(request, timeout=10) as response:
+                     source = gzip.GzipFile(fileobj=response) if response.headers.get('Content-Encoding', '').lower() == 'gzip' else response
+                     body = source.read(36 * 1024 * 1024 + 1)
+                 if len(body) > 36 * 1024 * 1024:
+@@ -13243,7 +13490,7 @@ def run_horde_worker(args, api_key, worker_name, worker_id, parallel_batching_th
+                     try:
+                         request = urllib.request.Request(genurl, data=json.dumps(payload).encode('utf-8'), headers=horde_headers(True))
+                         request.add_header('Content-Type', 'application/json')
+-                        with urllib.request.urlopen(request, timeout=args.reqtimeout) as response:
++                        with open_url_request(request, timeout=args.reqtimeout) as response:
+                             if 'text/event-stream' not in response.headers.get('Content-Type', ''):
+                                 generation = json.loads(response.read())
+                                 return
+@@ -13686,7 +13933,7 @@ def reload_from_new_args(newargs):
+     try:
+         args.istemplate = False
+         newargs = convert_invalid_args(newargs)
+-        protected_args = ["remotetunnel","showgui","port","host","port_param","admin","adminpassword","password","adminunloadtimeout","routermode","admindir","ssl","nocertify","benchmark","prompt","config","baseconfig","downloaddir","rpcmode","rpchost","rpcport","rpcdevice","rpccache","allow_config_onready"]
++        protected_args = ["cors_origin","remotetunnel","showgui","port","host","port_param","admin","adminpassword","password","adminunloadtimeout","routermode","admindir","ssl","nocertify","benchmark","prompt","config","baseconfig","downloaddir","rpcmode","rpchost","rpcport","rpcdevice","rpccache","allow_config_onready"]
+         for key, value in newargs.items(): #do not overwrite certain values
+             if key == "onready" and getattr(args, "allow_config_onready", False):
+                 setattr(args, key, value)
+@@ -13878,22 +14125,21 @@ def resolve_huggingface_xet_url(input_url):
+     def resolve_with_context(ssl_context=None):
+         req = urllib.request.Request(input_url, headers={'User-Agent': 'Mozilla/5.0'}, method="HEAD")
+         try:
+-            with urllib.request.urlopen(req, timeout=10, context=ssl_context) as response:
++            with open_url_request(req, timeout=10, ssl_context=ssl_context) as response:
+                 return response.geturl()
+         except Exception:
+             req = urllib.request.Request(input_url, headers={'User-Agent': 'Mozilla/5.0'})
+-            with urllib.request.urlopen(req, timeout=10, context=ssl_context) as response:
++            with open_url_request(req, timeout=10, ssl_context=ssl_context) as response:
+                 return response.geturl()
+ 
++    # Certificate verification is the default.  The only unverified context is
++    # the explicit --nocertify mode; never downgrade after an arbitrary error.
++    context = _request_ssl_context()
+     try:
+-        resolved_url = resolve_with_context()
+-    except Exception as first_error:
+-        try:
+-            import ssl
+-            resolved_url = resolve_with_context(ssl._create_unverified_context())
+-        except Exception as e:
+-            print(f"Could not pre-resolve Hugging Face URL, using original URL: {first_error}; {e}")
+-            return input_url
++        resolved_url = resolve_with_context(context)
++    except Exception as e:
++        print(f"Could not pre-resolve Hugging Face URL, using original URL: {e}")
++        return input_url
+     # resolved_host = urllib.parse.urlparse(resolved_url).netloc.lower()
+     if ("xet-bridge" in resolved_url) and resolved_url != input_url:
+         utfprint(f"Resolved Hugging Face xet URL to {resolved_url}", 0)
+@@ -16077,6 +16323,8 @@ if __name__ == '__main__':
+     advparser.add_argument("--quiet", help="Enable quiet mode, which hides generation inputs and outputs in the terminal. Quiet mode is automatically enabled when running a horde worker.", action='store_true')
+     advparser.add_argument("--ratelimit", metavar=('[seconds]'), help="If enabled, rate limit generative request by IP address. Each IP can only send a new request once per X seconds.", type=int, default=0)
+     advparser.add_argument("--reasoningeffort", help="A quick way to set the default reasoning effort. API values override this.", type=str, choices=['default','none','low','medium','high','xhigh'], default="default")
++    advparser.add_argument("--cors-origin", action="append", default=[], metavar="ORIGIN",
++                           help="Allow credentialed cross-origin browser access from ORIGIN (repeatable; same-origin is always allowed)")
+     advparser.add_argument("--remotetunnel", help="Uses Cloudflare to create a remote tunnel, allowing you to access koboldcpp remotely over the internet even behind a firewall.", action='store_true')
+     advparser.add_argument("--ropeconfig", help="If set, uses customized RoPE scaling from configured frequency scale and frequency base (e.g. --ropeconfig 0.25 10000). Otherwise, uses NTK-Aware scaling set automatically based on context size. For linear rope, simply set the freq-scale and ignore the freq-base",metavar=('[rope-freq-scale]', '[rope-freq-base]'), default=[0.0, 10000.0], type=float, nargs='+')
+     advparser.add_argument("--savedatafile", metavar=('[savefile]'), help="If enabled, creates or opens a persistent database file on the server, that allows users to save and load their data remotely. A new file is created if it does not exist.", default="")
+diff --git a/library-app/README.md b/library-app/README.md
+index e4091b0..d688ded 100644
+--- a/library-app/README.md
++++ b/library-app/README.md
+@@ -51,7 +51,11 @@ Sidecar record — contract fields first, additive metadata after:
+ 
+ Writes are **stage-then-promote**: the full file goes to `<site>.jsonl.tmp` (with fsync) and is
+ atomically `os.replace`d; a leftover `.tmp` from a crashed run is merged back on resume, so an
+-interrupted index can never corrupt the promoted file.
++interrupted index can never corrupt the promoted file. Vector caches, legacy indexes, and
++sidecars use the same non-symlink temporary-file protection. Library-derived paths are checked
++against the selected root; an explicit operator-selected legacy index/vector path may remain
++outside that root, but a symlink at the destination or temporary file is rejected. Endpoint
++credentials are bound to the selected origin and are not forwarded by cross-origin redirects.
+ 
+ ### Rules of the road
+ 
+@@ -69,7 +73,8 @@ interrupted index can never corrupt the promoted file.
+   `*.loca.lt` URLs additionally get `bypass-tunnel-reminder: true`.
+ - **Auth**: Colab `ApiPassword` → `api_key` field of `/content/koboldcpp_endpoint.json` →
+   `Authorization: Bearer …` on chat calls (`--api-key` / `$KCPP_API_KEY` override; the version
+-  probe stays unauthenticated).
++  probe stays unauthenticated). A file-supplied key is used only for the same origin as the
++  selected endpoint; cross-origin redirects drop credentials and preserved request bodies.
+ - **Batched find**: up to 4 candidate covers per VLM scoring request, resized ≤448 px JPEG when
+   Pillow is installed (parity with the extension's OffscreenCanvas batches).
+ 
+@@ -175,7 +180,7 @@ KV cache scales with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs
+ python3 library-app/tests/test_librarian.py
+ ```
+ 
+-46 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
++63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
+ `/api/extra/version` + SSE `/v1/chat/completions` + `/v1/embeddings` (deterministic
+ bag-of-words vectors), plus fixtures for INDEX_SCHEMA=1 catalogs, the `.full.jsonl`
+ companion, 128-byte `.pack` headers, thumb sha256 lookup, sidecar stage-then-promote /
+@@ -183,8 +188,10 @@ crash resume, the RGB color-layout helper, `--exclude-tags`, batching, endpoint/
+ resolution, the ≤448 px resize guarantee (oversize pack pages must arrive bounded), the
+ `--rerank` stage (text-only selection + bounded window chunking), rich-field
+ `--author/--genre/--status` filters, the `embed` cache (write/resume/batching/L2 norms),
+-vector-recall ordering (embed-before-vision, catalog order never wins over cosine), and the
+-`--image` describe→embed→scan funnel. 7 of them need Pillow and skip cleanly without it.
++vector-recall ordering (embed-before-vision, catalog order never wins over cosine), the
++`--image` describe→embed→scan funnel, origin-bound endpoint credentials, catalog/pack/thumbnail
++containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
++7 image-dependent tests skip cleanly without it.
+ 
+ ## Roadmap
+ 
+@@ -197,7 +204,7 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
+       (snowflake via `CoLoadEmbeddings`), `find --recall N` ranks by cosine, `--image`
+       runs describe→embed→recall. Real-Colab validation still rides on the interop run.
+ - [x] Feasibility MVP: `.full.jsonl` rich catalog (nh-dw PR #60) + `--author/--genre/
+-      --status` + hybrid funnel (offline filters → recall → rerank → vision), 46 tests.
++      --status` + hybrid funnel (offline filters → recall → rerank → vision), 63 tests.
+ - [ ] Phase 2 (post-MVP, assessment §9): Qwen3-VL-Embedding-2B int8 as a separate process
+       — validate recall on ~200 labelled pairs before swapping the snowflake text tower.
+ - [ ] First real-Colab interop run: index a real nh-dw-2.0 data root, confirm `library.html`
+diff --git a/library-app/librarian.py b/library-app/librarian.py
+index b5b2232..c661107 100644
+--- a/library-app/librarian.py
++++ b/library-app/librarian.py
+@@ -36,6 +36,7 @@ idle timeout) and send `bypass-tunnel-reminder: true` for *.loca.lt URLs.
+ 
+ import argparse
+ import base64
++import errno
+ import glob as globmod
+ import hashlib
+ import io
+@@ -43,9 +44,13 @@ import json
+ import math
+ import mimetypes
+ import os
++import re
++import ssl
++import stat
+ import sys
+ import time
+ import urllib.error
++import urllib.parse
+ import urllib.request
+ from collections import Counter
+ from datetime import datetime, timezone
+@@ -73,8 +78,11 @@ EMBED_BATCH = 16
+ VECS_SCHEMA = 1
+ BLOB_VERSION = "v1"
+ 
+-# Set by resolve_endpoint(); attached to every request when present.
++# Set by resolve_endpoint(). Credentials are only attached to requests for the
++# selected endpoint origin; a key from an endpoint file is never forwarded to a
++# different host merely because a caller supplied --url.
+ API_KEY = None
++API_ORIGIN = None
+ 
+ # nh-dw-2.0 INDEX_SCHEMA = 1 gallery row positions (src/library/indexFormat.ts ROW).
+ ROW_ID, ROW_MEDIA_ID, ROW_TITLE, ROW_PAGES, ROW_UPLOADED, ROW_TAG_IDS, ROW_THUMB_EXT = range(7)
+@@ -178,12 +186,71 @@ def die(msg):
+     sys.exit(1)
+ 
+ 
+-def request_headers(url, ctype="application/json", accept=None):
+-    """Shared request headers: auth bearer, LocalTunnel reminder bypass."""
++def _url_origin(url):
++    """Return (scheme, hostname, effective port), or None for a non-HTTP URL."""
++    try:
++        parsed = urllib.parse.urlsplit(str(url))
++        scheme = parsed.scheme.lower()
++        if (scheme not in ("http", "https") or not parsed.hostname
++                or parsed.username is not None or parsed.password is not None
++                or "\\" in parsed.netloc or parsed.netloc.endswith(":")):
++            return None
++        if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in str(url)):
++            return None
++        port = parsed.port or (443 if scheme == "https" else 80)
++        return scheme, parsed.hostname.lower().rstrip("."), port
++    except (TypeError, ValueError):
++        return None
++
++
++def _same_origin(first, second):
++    first_origin, second_origin = _url_origin(first), _url_origin(second)
++    return first_origin is not None and first_origin == second_origin
++
++
++class _OriginBoundRedirectHandler(urllib.request.HTTPRedirectHandler):
++    """Do not carry endpoint credentials to a different redirect origin."""
++
++    forwarded_headers = {"user-agent", "accept", "accept-encoding"}
++
++    def redirect_request(self, req, fp, code, msg, headers, newurl):
++        original_origin = _url_origin(req.full_url)
++        redirect_origin = _url_origin(newurl)
++        if original_origin is None or redirect_origin is None:
++            return None
++        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
++        if redirected is not None and original_origin != redirect_origin:
++            # A redirected POST body is just as sensitive as its credentials.
++            # urllib turns 301/302/303 POSTs into GETs; preserve that safe case
++            # and reject 307/308 redirects that would carry the body onward.
++            if redirected.data is not None:
++                return None
++            for attr in ("headers", "unredirected_hdrs"):
++                values = getattr(redirected, attr)
++                setattr(redirected, attr, {
++                    key: value for key, value in values.items()
++                    if key.lower() in self.forwarded_headers
++                })
++        return redirected
++
++
++def _open_url(request, timeout):
++    # urllib's default redirect handler copies request headers.  Use the
++    # origin-aware handler for every librarian request, including streaming.
++    if _url_origin(request.full_url) is None:
++        raise ValueError("librarian request URL must be HTTP(S) without embedded credentials")
++    return urllib.request.build_opener(
++        _OriginBoundRedirectHandler(),
++        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
++    ).open(request, timeout=timeout)
++
++
++def request_headers(url, ctype="application/json", accept=None, include_auth=True):
++    """Shared request headers, with credentials bound to the selected origin."""
+     h = {"Content-Type": ctype, "Client-Agent": "librarian:1.0:arena"}
+     if accept:
+         h["Accept"] = accept
+-    if API_KEY:
++    if include_auth and API_KEY and API_ORIGIN and _same_origin(url, API_ORIGIN):
+         h["Authorization"] = "Bearer " + API_KEY
+     if ".loca.lt" in url:
+         # LocalTunnel otherwise serves its HTML interstitial instead of JSON.
+@@ -192,51 +259,62 @@ def request_headers(url, ctype="application/json", accept=None):
+ 
+ 
+ def resolve_endpoint(args):
+-    global API_KEY
++    global API_KEY, API_ORIGIN
+     base = getattr(args, "url", None) or getattr(args, "url_top", None) or os.environ.get("KCPP_URL")
+-    file_key = None
+-    # endpoint files are consulted for url AND api_key even when --url was passed
+-    # (Colab writes the ApiPassword only into koboldcpp_endpoint.json).
++    endpoint_files = []
++    # Endpoint files may supply a URL and key, but a file key is eligible only
++    # when that file's URL has the same origin as the selected endpoint.
+     for cand in (Path.cwd() / "koboldcpp_endpoint.json", SCRIPT_DIR / "koboldcpp_endpoint.json"):
+         if cand.is_file():
+             try:
+                 data = json.loads(cand.read_text(encoding="utf-8"))
+-                if not base and data.get("url"):
+-                    base = data.get("url")
+-                    print(f"using endpoint from {cand}")
+-                if not file_key and data.get("api_key"):
+-                    file_key = data.get("api_key")
++                if isinstance(data, dict):
++                    endpoint_files.append((cand, data))
++                    if not base and data.get("url"):
++                        base = data.get("url")
++                        print(f"using endpoint from {cand}")
+             except Exception:
+                 pass
+-        if base and file_key:
+-            break
+     if not base:
+         die("no endpoint. Pass --url http://...trycloudflare.com (see the Colab "
+             "PUBLIC ENDPOINT URL banner), set $KCPP_URL, or drop "
+             "koboldcpp_endpoint.json next to this script.")
+-    base = base.rstrip("/")
++    base = str(base).rstrip("/")
+     # tolerate pasted API paths like ".../api" or ".../v1" (copied from the launcher output)
+     for suffix in ("/api", "/v1"):
+         if base.lower().endswith(suffix):
+             base = base[: -len(suffix)]
+-    API_KEY = (getattr(args, "api_key", None) or getattr(args, "api_key_top", None)
+-               or os.environ.get("KCPP_API_KEY") or file_key)
++    file_key = next((data.get("api_key") for _cand, data in endpoint_files
++                     if data.get("api_key") and data.get("url")
++                     and _same_origin(base, data["url"])), None)
++    explicit_key = (getattr(args, "api_key", None) or getattr(args, "api_key_top", None)
++                    or os.environ.get("KCPP_API_KEY"))
++    selected_key = explicit_key or file_key
++    # Do not leave credentials from a failed or previous resolution in global
++    # state.  The public probe below does not need either value.
++    API_KEY = None
++    API_ORIGIN = None
+     try:
+-        info = http_json(base + "/api/extra/version", timeout=15)
++        # Capability discovery is public.  Do not send a bearer key to a
++        # health endpoint merely because later API calls need one.
++        info = http_json(base + "/api/extra/version", timeout=15, include_auth=False)
+         caps = " ".join(f"{k}={info.get(k)}" for k in ("llm", "vision", "embeddings", "jinja", "protected")
+                         if k in info)
+         print(f"endpoint OK: {base}  (KoboldCpp {info.get('version', '?')})"
+               + (f"  [{caps}]" if caps else "")
+-              + ("  [auth: bearer]" if API_KEY else ""))
++              + ("  [auth: bearer]" if selected_key else ""))
+     except Exception as e:
+         die(f"endpoint not responding at {base} ({e}). Is the Colab VM still running?")
++    API_KEY = selected_key
++    API_ORIGIN = base
+     return base
+ 
+ 
+-def http_json(url, payload=None, timeout=120):
++def http_json(url, payload=None, timeout=120, include_auth=True):
+     data = json.dumps(payload).encode("utf-8") if payload is not None else None
+-    req = urllib.request.Request(url, data=data, headers=request_headers(url))
+-    with urllib.request.urlopen(req, timeout=timeout) as resp:
++    req = urllib.request.Request(
++        url, data=data, headers=request_headers(url, include_auth=include_auth))
++    with _open_url(req, timeout=timeout) as resp:
+         return json.loads(resp.read().decode("utf-8", "replace"))
+ 
+ 
+@@ -287,7 +365,7 @@ def chat_call(base, messages, max_tokens=700, temperature=0.2, retries=2, timeou
+             req = urllib.request.Request(
+                 url, data=json.dumps(payload).encode("utf-8"),
+                 headers=request_headers(url, accept="text/event-stream"))
+-            with urllib.request.urlopen(req, timeout=timeout) as resp:
++            with _open_url(req, timeout=timeout) as resp:
+                 ctype = resp.headers.get("Content-Type", "")
+                 if "event-stream" in ctype or "ndjson" in ctype:
+                     content = _read_sse(resp)
+@@ -381,7 +459,7 @@ def embed_texts(base, texts, batch=EMBED_BATCH, retries=2):
+                 req = urllib.request.Request(
+                     url, data=json.dumps(payload).encode("utf-8"),
+                     headers=request_headers(url))
+-                with urllib.request.urlopen(req, timeout=120) as resp:
++                with _open_url(req, timeout=120) as resp:
+                     body = json.loads(resp.read().decode("utf-8", "replace"))
+                 data = body.get("data")
+                 if not isinstance(data, list):
+@@ -425,13 +503,19 @@ def _dot(a, b):
+     return sum(x * y for x, y in zip(a, b))
+ 
+ 
+-def load_vecs(path):
++def load_vecs(path, root=None):
+     """-> ({key: vector}, meta) — ({}, None) when the cache file is absent."""
+-    path = Path(path)
+-    if not path.is_file():
++    if root is not None:
++        # The layout selector pins the root.  Do not resolve a mutable path
++        # again here, or a root symlink swap can select a new trust boundary.
++        root = Path(os.path.abspath(Path(root).expanduser()))
++    path = _output_destination(path, root=root)
++    try:
++        text = _read_text_nofollow(path, root=root)
++    except FileNotFoundError:
+         return {}, None
+     vecs, meta = {}, None
+-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
++    for line in text.splitlines():
+         line = line.strip()
+         if not line:
+             continue
+@@ -450,18 +534,14 @@ def load_vecs(path):
+     return vecs, meta
+ 
+ 
+-def save_vecs(path, meta, vecs):
++def save_vecs(path, meta, vecs, root=None):
+     """Stage-then-promote write: _meta line first, then entries sorted by key."""
+-    path = Path(path)
+-    path.parent.mkdir(parents=True, exist_ok=True)
+-    tmp = Path(str(path) + ".tmp")
+-    with open(tmp, "w", encoding="utf-8") as f:
+-        f.write(json.dumps({"_meta": meta}, separators=(",", ":")) + "\n")
+-        for k in sorted(vecs):
+-            f.write(json.dumps({"key": k, "vec": vecs[k]}, separators=(",", ":")) + "\n")
+-        f.flush()
+-        os.fsync(f.fileno())
+-    os.replace(tmp, path)
++    if root is not None:
++        root = Path(os.path.abspath(Path(root).expanduser()))
++    lines = [json.dumps({"_meta": meta}, separators=(",", ":")) + "\n"]
++    lines.extend(json.dumps({"key": k, "vec": vecs[k]}, separators=(",", ":")) + "\n"
++                 for k in sorted(vecs))
++    _atomic_write_text(path, "".join(lines), root=root)
+ 
+ 
+ def entry_blob(cand):
+@@ -525,20 +605,33 @@ def encode_image_bytes(data, mime):
+     return f"data:{mime};base64,{b64}"
+ 
+ 
+-def encode_image(path, resize=False):
+-    """base64 data URL for a file path. resize=True downscales to <=448px JPEG via Pillow."""
++def _image_path_bytes(path, root=None):
++    """Read an image once, optionally relative to the pinned library root."""
++    if root is not None:
++        return _read_bytes_nofollow(path, root=root)
++    return Path(path).read_bytes()
++
++
++def encode_image(path, resize=False, root=None):
++    """base64 data URL for a file path. resize=True downscales to <=448px JPEG via Pillow.
++
++    Library callers supply their pinned root so both Pillow and the raw fallback
++    consume the same no-follow bytes rather than reopening a swappable path.
++    Explicit operator-selected CLI paths retain the root=None behavior.
++    """
++    path = os.fspath(path)
++    data = _image_path_bytes(path, root=root)
++    mime = mimetypes.guess_type(path)[0] or "image/jpeg"
+     if resize:
+         Image = _pil()
+         if Image is not None:
+             try:
+-                out = _shrink_to_448_jpeg(Image.open(path))
++                out = _shrink_to_448_jpeg(Image.open(io.BytesIO(data)))
+             except Exception:
+                 out = None
+             if out:
+                 return encode_image_bytes(out, "image/jpeg")
+-    mime = mimetypes.guess_type(str(path))[0] or "image/jpeg"
+-    b64 = base64.b64encode(Path(path).read_bytes()).decode("ascii")
+-    return f"data:{mime};base64,{b64}"
++    return encode_image_bytes(data, mime)
+ 
+ 
+ def _shrink_to_448_jpeg(img):
+@@ -559,12 +652,16 @@ def _shrink_to_448_jpeg(img):
+         return None
+ 
+ 
+-def _image_item_to_url(item, resize=False):
+-    """item: str path | ('bytes', data, mime) | already-built data URL."""
++def _image_item_to_url(item, resize=False, root=None):
++    """item: str path | ('path', path) | ('bytes', data, mime) | data URL."""
+     if isinstance(item, str):
+         if item.startswith("data:"):
+             return item
+-        return encode_image(item, resize=resize)
++        return encode_image(item, resize=resize, root=root)
++    if isinstance(item, tuple) and item and item[0] == "path":
++        if len(item) != 2:
++            raise ValueError(f"unsupported image path item: {item!r}")
++        return encode_image(item[1], resize=resize, root=root)
+     if isinstance(item, tuple) and item and item[0] == "bytes":
+         data, mime = item[1], item[2]
+         if resize:
+@@ -580,21 +677,27 @@ def _image_item_to_url(item, resize=False):
+     raise ValueError(f"unsupported image item: {type(item)!r}")
+ 
+ 
+-def vision_message(text, image_items, think=False, resize=False):
+-    """image_items: paths, ('bytes', data, mime) tuples, or data URLs."""
++def vision_message(text, image_items, think=False, resize=False, root=None):
++    """image_items: paths, path/bytes tuples, or data URLs.
++
++    ``root`` is the pinned library root for path-like items; it is deliberately
++    optional for operator-selected standalone images.
++    """
+     if not think and "/no_think" not in text:
+         text += "  /no_think"
+     content = [{"type": "text", "text": text}]
+     for item in image_items:
+-        content.append({"type": "image_url", "image_url": {"url": _image_item_to_url(item, resize=resize)}})
++        content.append({"type": "image_url", "image_url": {
++            "url": _image_item_to_url(item, resize=resize, root=root)}})
+     return {"role": "user", "content": content}
+ 
+ 
+-def rgb_color_layout(cover, interiors):
++def rgb_color_layout(cover, interiors, root=None):
+     """Fast local chroma pre-check (Pillow required; None otherwise).
+ 
+-    cover: path or ('bytes', data, mime); interiors: same, pages 2-5 (may be empty —
+-    a monochrome cover alone is conclusive, a colored cover alone is not).
++    cover: path, ('path', path), or ('bytes', data, mime); interiors: same,
++    pages 2-5 (may be empty — a monochrome cover alone is conclusive, a colored
++    cover alone is not). ``root`` pins path reads to the selected library.
+     Returns color_layout string or None when evidence is insufficient.
+     """
+     if cover is None:
+@@ -608,7 +711,9 @@ def rgb_color_layout(cover, interiors):
+             if isinstance(src, tuple) and src and src[0] == "bytes":
+                 img = Image.open(io.BytesIO(src[1]))
+             elif isinstance(src, tuple) and src and src[0] == "path":
+-                img = Image.open(src[1])
++                img = Image.open(io.BytesIO(_image_path_bytes(src[1], root=root)))
++            elif root is not None and isinstance(src, (str, os.PathLike)):
++                img = Image.open(io.BytesIO(_image_path_bytes(src, root=root)))
+             else:
+                 img = Image.open(src)
+             img = img.convert("RGB")
+@@ -745,15 +850,27 @@ def detect_nhdw(root):
+     <site>.jsonl rows; *.full.jsonl never counts as a row catalog (mirrors
+     libraryStore.isFullCatalogFileName skipping on the TS side).
+     """
+-    root = Path(root)
++    # resolve_layout() has already pinned an operator-selected root.  Keep
++    # this helper from following a replacement symlink during later use.
++    root = Path(os.path.abspath(Path(root).expanduser()))
+     if (root / "library").is_dir():
+-        libdir = root / "library"
++        libdir = _contained_path(root, "library")
++        if libdir is None:
++            return None, []
+     elif root.name == "library":
+         libdir = root
+     else:
+         return None, []
++    try:
++        libdir.relative_to(root)
++    except ValueError:
++        return None, []
+     base, full = {}, {}
+     for p in sorted(libdir.glob("*.jsonl")):
++        # A catalog symlink must not turn into a read outside the library.
++        p = _contained_path(libdir, p.name)
++        if p is None or not p.is_file():
++            continue
+         if p.name.lower().endswith(FULL_SUFFIX):
+             if is_full_catalog_file(p):
+                 full[p.name[:-len(FULL_SUFFIX)]] = p
+@@ -818,16 +935,28 @@ def cover_thumb_url(site, media_id, thumb_ext):
+ 
+ def find_pack(root, site, gid, want_ranges=None):
+     """Locate <root>/samples/<site>/[shard/]<id>__<range>.pack -> (path, range) or (None, None)."""
+-    base = Path(root) / "samples" / site
+-    if not base.is_dir():
++    try:
++        _validate_site(site)
++    except ValueError:
++        return None, None
++    gid = str(gid)
++    if not gid or gid in (".", "..") or any(c in gid for c in ("/", "\\", "\x00")):
++        return None, None
++    root = Path(os.path.abspath(Path(root).expanduser()))
++    base = _contained_path(root, Path("samples") / site)
++    if base is None or not base.is_dir():
+         return None, None
+     esc = globmod.escape(gid)
+     hits = list(base.glob(f"{esc}__*.pack")) + list(base.glob(f"*/{esc}__*.pack"))
+     found = {}
+     for p in hits:
+-        stem = p.stem  # <id>__<range>
++        resolved = _contained_path(root, p.relative_to(root))
++        if resolved is None or not resolved.is_file():
++            # Includes symlinked shards and pack files pointing outside root.
++            continue
++        stem = resolved.stem  # <id>__<range>
+         if stem.startswith(gid + "__"):
+-            found[stem[len(gid) + 2:]] = p
++            found[stem[len(gid) + 2:]] = resolved
+     if not found:
+         return None, None
+     order = want_ranges or sorted(found, key=lambda r: (len(r), r))
+@@ -838,7 +967,7 @@ def find_pack(root, site, gid, want_ranges=None):
+     return found[rng], rng
+ 
+ 
+-def pack_slice(path, rng, wanted_abs_pages):
++def pack_slice(path, rng, wanted_abs_pages, root=None):
+     """Extract pages with absolute numbers in wanted_abs_pages from a pack named <id>__<range>.
+ 
+     Sample .pack layout (LIBRARIAN_AND_MULTIROOT_PLAN.md §3.2): a 128-byte JSON offset
+@@ -854,7 +983,10 @@ def pack_slice(path, rng, wanted_abs_pages):
+         range_start = int(str(rng).split("-")[0])
+     except (ValueError, AttributeError):
+         range_start = 1
+-    data = Path(path).read_bytes()
++    # find_pack() validates containment before returning this path.  Reopen it
++    # without following a final symlink or a replaced parent directory so the
++    # validation and read cannot become different trust boundaries.
++    data = _read_bytes_nofollow(path, root=root)
+     entries = []
+     if len(data) >= 128:
+         txt = data[:128].decode("utf-8", "replace").strip("\x00").strip()
+@@ -898,13 +1030,13 @@ def resolve_cover(root, site, media_id, thumb_ext, gid):
+     url = cover_thumb_url(site, media_id, thumb_ext)
+     if url:
+         key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+-        p = Path(root) / "thumbs" / key
+-        if p.is_file():
++        p = _contained_path(root, Path("thumbs") / key)
++        if p is not None and p.is_file():
+             return ("path", str(p))
+     for rng in ("1-5", "1-10"):
+         pack, got_rng = find_pack(root, site, gid, want_ranges=[rng])
+         if pack:
+-            pages = pack_slice(pack, got_rng, {1})
++            pages = pack_slice(pack, got_rng, {1}, root=root)
+             if pages:
+                 ext, data = pages[0]
+                 return ("bytes", data, _mime_for(ext))
+@@ -917,26 +1049,304 @@ def interior_pages_2_5(root, site, gid):
+     if not pack:
+         return []
+     out = []
+-    for ext, data in pack_slice(pack, rng, {2, 3, 4, 5}):
++    for ext, data in pack_slice(pack, rng, {2, 3, 4, 5}, root=root):
+         out.append(("bytes", data, _mime_for(ext)))
+     return out
+ 
+ 
++_SAFE_SITE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
++
++
++def _validate_site(site):
++    """Catalog site names become filenames and directory names; never trust them as paths."""
++    if not isinstance(site, str) or site in ("", ".", "..") or not _SAFE_SITE.fullmatch(site):
++        raise ValueError(f"unsafe catalog site name: {site!r}")
++    return site
++
++
++def _contained_path(root, relative):
++    """Resolve a catalog path below an already-resolved trusted root."""
++    if not isinstance(relative, (str, os.PathLike)) or not str(relative) or "\x00" in str(relative):
++        return None
++    try:
++        root = Path(os.path.abspath(Path(root).expanduser()))
++        rel = Path(relative)
++        if rel.is_absolute():
++            return None
++        candidate = (root / rel).resolve()
++        candidate.relative_to(root)
++        if candidate == root:
++            return None
++        return candidate
++    except (OSError, RuntimeError, ValueError):
++        return None
++
++
++def _nofollow_supported():
++    """Whether this Python/OS can provide directory-relative no-follow opens."""
++    return (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
++            and os.open in os.supports_dir_fd)
++
++
++def _open_directory_chain(path):
++    """Open an already-resolved directory without following any symlink component."""
++    resolved = Path(os.path.abspath(Path(path).expanduser()))
++    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
++    fd = os.open(resolved.anchor, flags)
++    try:
++        for part in resolved.parts[1:]:
++            next_fd = os.open(part, flags, dir_fd=fd)
++            os.close(fd)
++            fd = next_fd
++        return fd, resolved
++    except Exception:
++        os.close(fd)
++        raise
++
++
++def _open_contained_directory(root, relative, create=False):
++    """Return a directory fd below *root*, rejecting symlink components."""
++    root_fd, root_path = _open_directory_chain(root)
++    current = root_fd
++    try:
++        relative = Path(relative)
++        if relative.is_absolute() or ".." in relative.parts:
++            raise ValueError("path escapes selected root")
++        for part in relative.parts:
++            if part in ("", "."):
++                continue
++            try:
++                next_fd = os.open(
++                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
++                    dir_fd=current)
++            except FileNotFoundError:
++                if not create:
++                    raise
++                os.mkdir(part, dir_fd=current)
++                next_fd = os.open(
++                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
++                    dir_fd=current)
++            os.close(current)
++            current = next_fd
++        return current, root_path
++    except Exception:
++        os.close(current)
++        raise
++
++
++def _open_regular_nofollow(path, root=None):
++    """Open a regular file without following its final symlink.
++
++    With a root, parent directories are traversed relative to a pinned root fd;
++    this closes the usual resolve-then-open symlink swap window on POSIX.
++    """
++    path = Path(path).expanduser().absolute()
++    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
++    try:
++        if root is not None and _nofollow_supported():
++            # Public wrappers pin the root once before validation.  Do not
++            # resolve it again here: a replaced root symlink must not redirect
++            # this read to a new destination.
++            root_path = Path(os.path.abspath(Path(root).expanduser()))
++            try:
++                relative = path.relative_to(root_path)
++            except ValueError as exc:
++                raise ValueError("file escapes selected root") from exc
++            if not relative.name or relative.is_absolute() or ".." in relative.parts:
++                raise ValueError("unsafe file path")
++            parent_fd, _root = _open_contained_directory(root_path, relative.parent)
++            try:
++                fd = os.open(relative.name, flags, dir_fd=parent_fd)
++            finally:
++                os.close(parent_fd)
++        else:
++            if path.is_symlink():
++                raise ValueError("refusing to read a symlink")
++            fd = os.open(str(path), flags)
++        if not stat.S_ISREG(os.fstat(fd).st_mode):
++            os.close(fd)
++            raise ValueError("requested path is not a regular file")
++        return fd
++    except OSError as exc:
++        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
++            raise ValueError(f"unsafe file path: {path}") from exc
++        raise
++
++
++def _read_bytes_nofollow(path, root=None):
++    fd = _open_regular_nofollow(path, root=root)
++    with os.fdopen(fd, "rb") as handle:
++        return handle.read()
++
++
++def _read_text_nofollow(path, root=None):
++    return _read_bytes_nofollow(path, root=root).decode("utf-8", errors="replace")
++
++
++def _output_destination(path, root=None):
++    """Return a safe output path, optionally jailed to *root*.
++
++    Library-derived outputs use *root* and are rejected if their lexical path
++    leaves it or any existing symlink resolves outside it.  Explicit operator
++    output paths (legacy index/vector files outside the library) remain valid,
++    but a symlink at the destination itself is never followed.
++    """
++    path = Path(path).expanduser()
++    if not str(path) or "\x00" in str(path):
++        raise ValueError("invalid output path")
++    absolute = Path(os.path.abspath(path))
++    if root is None:
++        if absolute.is_symlink():
++            raise ValueError(f"refusing to replace symlink output: {path}")
++        return absolute
++    # The public wrappers pin root before calling this helper.  Keeping the
++    # lexical root here prevents a replaced root symlink from becoming the
++    # new trust boundary during a later check.
++    root = Path(os.path.abspath(Path(root).expanduser()))
++    try:
++        relative = absolute.relative_to(root)
++    except ValueError as exc:
++        raise ValueError(f"output path escapes selected root: {path}") from exc
++    if absolute.is_symlink():
++        raise ValueError(f"refusing to replace symlink output: {path}")
++    target = _contained_path(root, relative)
++    if target is None:
++        raise ValueError(f"output path escapes selected root: {path}")
++    return target
++
++
++def _atomic_write_text(path, content, root=None):
++    """Write through a non-symlink temporary and atomically replace the target.
++
++    A supplied root must already be resolved by the public wrapper.  Re-resolving
++    it here would reopen the check/use race after a root symlink is swapped.
++    """
++    destination = _output_destination(path, root=root)
++    tmp = destination.with_name(destination.name + ".tmp")
++    if root is not None and _nofollow_supported():
++        root_path = root
++        try:
++            relative = destination.relative_to(root_path)
++        except ValueError as exc:
++            raise ValueError("output path escapes selected root") from exc
++        try:
++            parent_fd, _root = _open_contained_directory(
++                root_path, relative.parent, create=True)
++        except OSError as exc:
++            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
++                raise ValueError(f"unsafe output path: {destination}") from exc
++            raise
++        tmp_name = tmp.name
++        try:
++            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
++            fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
++            with os.fdopen(fd, "w", encoding="utf-8") as handle:
++                handle.write(content)
++                handle.flush()
++                os.fsync(handle.fileno())
++            try:
++                existing = os.lstat(destination.name, dir_fd=parent_fd)
++            except FileNotFoundError:
++                existing = None
++            if existing is not None and stat.S_ISLNK(existing.st_mode):
++                raise ValueError(f"refusing to replace symlink output: {destination}")
++            os.replace(tmp_name, destination.name,
++                       src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
++        except OSError as exc:
++            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
++                raise ValueError(f"unsafe output path: {destination}") from exc
++            raise
++        finally:
++            os.close(parent_fd)
++        return destination
++
++    # Portable fallback for platforms without directory-fd/no-follow support.
++    # The explicit path checks still reject pre-existing symlinks.
++    destination.parent.mkdir(parents=True, exist_ok=True)
++    absolute_tmp = Path(os.path.abspath(tmp))
++    try:
++        if tmp.is_symlink() or tmp.resolve() != absolute_tmp:
++            raise ValueError(f"unsafe temporary output path: {tmp}")
++    except (OSError, RuntimeError) as exc:
++        raise ValueError(f"unsafe temporary output path: {tmp}") from exc
++    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
++    try:
++        fd = os.open(str(tmp), flags, 0o600)
++    except OSError as exc:
++        if exc.errno == errno.ELOOP:
++            raise ValueError(f"unsafe temporary output path: {tmp}") from exc
++        raise
++    with os.fdopen(fd, "w", encoding="utf-8") as handle:
++        handle.write(content)
++        handle.flush()
++        os.fsync(handle.fileno())
++    os.replace(tmp, destination)
++    return destination
++
++
+ def sidecar_path(libdir, site):
+-    return Path(libdir) / "visual-tags" / f"{site}.jsonl"
++    site = _validate_site(site)
++    root = Path(os.path.abspath(Path(libdir).expanduser()))
++    lexical = root / "visual-tags" / f"{site}.jsonl"
++    if lexical.is_symlink():
++        raise ValueError(f"refusing to use symlink sidecar output: {lexical}")
++    target = _contained_path(root, Path("visual-tags") / f"{site}.jsonl")
++    if target is None:
++        raise ValueError(f"sidecar path escapes library root for site {site!r}")
++    return target
++
++
++def _sidecar_destination(path, root=None):
++    """Validate a sidecar destination, including symlinked parent directories."""
++    path = Path(path).expanduser()
++    # Keep the lexical path for choosing the default root.  Resolving it first
++    # would let a symlinked file redefine the root as its outside destination.
++    lexical = Path(os.path.abspath(path))
++    if lexical.is_symlink():
++        raise ValueError(f"refusing to use symlink sidecar output: {lexical}")
++    resolved = path.resolve()
++    if lexical.parent.name != "visual-tags" or not lexical.name.endswith(".jsonl"):
++        raise ValueError("sidecar destination must be visual-tags/<site>.jsonl")
++    _validate_site(lexical.name[:-len(".jsonl")])
++    if root is None:
++        root = lexical.parent.parent
++    root = Path(os.path.abspath(Path(root).expanduser()))
++    target = _contained_path(root, Path("visual-tags") / lexical.name)
++    if target is None or target != resolved:
++        raise ValueError(f"sidecar path escapes library root: {path}")
++    return target
++
++
++def _sidecar_tmp(path):
++    """Return a safe temporary path; never follow a pre-existing symlink."""
++    tmp = path.with_name(path.name + ".tmp")
++    try:
++        absolute = Path(os.path.abspath(tmp))
++        if tmp.is_symlink() or tmp.resolve() != absolute:
++            raise ValueError(f"unsafe sidecar temporary path: {tmp}")
++    except (OSError, RuntimeError) as exc:
++        raise ValueError(f"unsafe sidecar temporary path: {tmp}") from exc
++    return tmp
+ 
+ 
+-def load_sidecar(path):
++def load_sidecar(path, root=None):
+     """Merged records from <site>.jsonl AND a leftover <site>.jsonl.tmp (crash resume).
+ 
+     Malformed lines are skipped so a torn tmp write never poisons the merge.
+     """
+     recs = {}
+-    path = Path(path)
+-    for f in (path, Path(str(path) + ".tmp")):
+-        if not f.is_file():
++    sidecar_root = root
++    if sidecar_root is None:
++        sidecar_root = Path(os.path.abspath(path)).parent.parent
++    sidecar_root = Path(os.path.abspath(Path(sidecar_root).expanduser()))
++    path = _sidecar_destination(path, root=sidecar_root)
++    tmp = _sidecar_tmp(path)
++    for f in (path, tmp):
++        try:
++            text = _read_text_nofollow(f, root=sidecar_root)
++        except FileNotFoundError:
+             continue
+-        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
++        for line in text.splitlines():
+             line = line.strip()
+             if not line:
+                 continue
+@@ -949,21 +1359,20 @@ def load_sidecar(path):
+     return recs
+ 
+ 
+-def save_sidecar(path, recs):
++def save_sidecar(path, recs, root=None):
+     """Stage-then-promote: write <file>.tmp fully, then atomic os.replace -> <file>.
+ 
+     An interrupted run can never corrupt the previously promoted .jsonl; the tmp
+     holds the newest state and is merged back in by load_sidecar() on resume.
+     """
+-    path = Path(path)
+-    path.parent.mkdir(parents=True, exist_ok=True)
+-    tmp = Path(str(path) + ".tmp")
+-    with open(tmp, "w", encoding="utf-8") as f:
+-        for key in sorted(recs):
+-            f.write(json.dumps(recs[key], ensure_ascii=False) + "\n")
+-        f.flush()
+-        os.fsync(f.fileno())
+-    os.replace(tmp, path)
++    sidecar_root = root
++    if sidecar_root is None:
++        sidecar_root = Path(os.path.abspath(path)).parent.parent
++    sidecar_root = Path(os.path.abspath(Path(sidecar_root).expanduser()))
++    path = _sidecar_destination(path, root=sidecar_root)
++    content = "".join(json.dumps(recs[key], ensure_ascii=False) + "\n"
++                      for key in sorted(recs))
++    _atomic_write_text(path, content, root=sidecar_root)
+ 
+ 
+ def build_visual_record(site, gid, title, parsed, rgb_hint):
+@@ -1012,6 +1421,8 @@ def read_sidecar(json_path, txt_path):
+             meta = json.loads(json_path.read_text(encoding="utf-8"))
+         except Exception as e:
+             print(f"  ! bad sidecar {json_path.name}: {e}")
++    if not isinstance(meta, dict):
++        meta = {}
+     tags = meta.get("tags") or ([meta["tag"]] if meta.get("tag") else [])
+     if txt_path and txt_path.is_file():
+         tags += [t.strip() for t in txt_path.read_text(encoding="utf-8", errors="replace").split(",")]
+@@ -1025,12 +1436,23 @@ def discover_items(library_dir):
+     if not root.is_dir():
+         die(f"library_dir not found: {root}")
+     items, seen = [], set()
+-    for dirpath, dirnames, filenames in os.walk(root):
++
++    def safe_path(candidate):
++        """Return a regular file only when its resolved path stays below root."""
++        try:
++            relative = Path(candidate).relative_to(root)
++        except ValueError:
++            return None
++        resolved = _contained_path(root, relative)
++        return resolved if resolved is not None and resolved.is_file() else None
++
++    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+         dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+         here = Path(dirpath)
+         sub_images = sorted(
+             f for f in filenames
+             if Path(f).suffix.lower() in IMAGE_EXTS and not f.startswith(".")
++            and safe_path(here / f) is not None
+         )
+         is_item_dir = here != root and here.name != "samples"  # samples/ pages attach to the parent item
+         if is_item_dir and sub_images:
+@@ -1040,12 +1462,15 @@ def discover_items(library_dir):
+             sdir = here / "samples"
+             if sdir.is_dir():
+                 samples = sorted(f for f in sdir.iterdir()
+-                                 if f.suffix.lower() in IMAGE_EXTS)
++                                 if f.suffix.lower() in IMAGE_EXTS
++                                 and safe_path(f) is not None)
+             title, tags = read_sidecar(
+-                next((here / f for f in sorted(filenames)
+-                      if f.lower() in ("item.json", "meta.json")), None),
+-                next((here / f for f in sorted(filenames)
+-                      if Path(f).suffix.lower() == ".txt"), None),
++                next((safe_path(here / f) for f in sorted(filenames)
++                      if f.lower() in ("item.json", "meta.json")
++                      and safe_path(here / f) is not None), None),
++                next((safe_path(here / f) for f in sorted(filenames)
++                      if Path(f).suffix.lower() == ".txt"
++                      and safe_path(here / f) is not None), None),
+             )
+             if not title:
+                 title = here.name
+@@ -1057,7 +1482,9 @@ def discover_items(library_dir):
+         elif here == root:
+             for f in sub_images:  # flat mode: images directly in the library root
+                 p = here / f
+-                title, tags = read_sidecar(p.with_suffix(".json"), p.with_suffix(".txt"))
++                json_sidecar = safe_path(p.with_suffix(".json"))
++                txt_sidecar = safe_path(p.with_suffix(".txt"))
++                title, tags = read_sidecar(json_sidecar, txt_sidecar)
+                 if not title:
+                     title = p.stem
+                 key = str(p.relative_to(root))
+@@ -1083,7 +1510,7 @@ def load_index(path):
+ 
+ 
+ def save_index(path, index):
+-    Path(path).write_text(json.dumps(index, indent=1, ensure_ascii=False), encoding="utf-8")
++    _atomic_write_text(path, json.dumps(index, indent=1, ensure_ascii=False))
+ 
+ 
+ def resolve_layout(args, cfg, require=True):
+@@ -1130,8 +1557,11 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
+     stop = False
+     # Indexing consumes the positional ROW catalog only; the .full.jsonl
+     # companion is derived from these rows on the nh-dw side (never reversed).
+-    row_catalogs = [p for p in sorted(Path(libdir).glob("*.jsonl"))
+-                    if not p.name.lower().endswith(FULL_SUFFIX) and is_catalog_file(p)]
++    row_catalogs = []
++    for candidate in sorted(Path(libdir).glob("*.jsonl")):
++        p = _contained_path(libdir, candidate.name)
++        if p is not None and not p.name.lower().endswith(FULL_SUFFIX) and is_catalog_file(p):
++            row_catalogs.append(p)
+     if not row_catalogs:
+         die(f"no positional <site>.jsonl catalog under {libdir}")
+     for cpath in row_catalogs:
+@@ -1142,7 +1572,7 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
+         if site_filter and site != site_filter:
+             continue
+         spath = sidecar_path(libdir, site)
+-        recs = load_sidecar(spath)
++        recs = load_sidecar(spath, root=libdir)
+         dirty = False
+         print(f"[{site}] {len(rows)} rows, {sum(1 for r in rows if f'{site}:{r[ROW_ID]}' in recs)} "
+               f"already in sidecar -> {spath.relative_to(root)}")
+@@ -1165,7 +1595,7 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
+                               f"or build a 1-5 sample pack) — skipped")
+                         continue
+                     interiors = interior_pages_2_5(root, site, gid)
+-                    rgb_hint = rgb_color_layout(cover, interiors)
++                    rgb_hint = rgb_color_layout(cover, interiors, root=root)
+                     prompt = _prompt_with_context(
+                         INDEX_PROMPT, interiors, rgb_hint,
+                         "Image 1 is the cover thumbnail; the following images are interior sample "
+@@ -1173,7 +1603,7 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
+                     images = [cover[1] if cover[0] == "path" else ("bytes", cover[1], cover[2])]
+                     images += interiors
+                     print(f"  * {key}: {title[:60]}" + (f"  [rgb:{rgb_hint}]" if rgb_hint else ""))
+-                    msg = vision_message(prompt, images, think=think, resize=True)
++                    msg = vision_message(prompt, images, think=think, resize=True, root=root)
+                     raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
+                                     max_tokens=900, temperature=cfg.get("temperature", 0.2))
+                     parsed = extract_json(raw)
+@@ -1183,7 +1613,7 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
+                     dirty = True
+                     total_new += 1
+                     if total_new % 10 == 0:
+-                        save_sidecar(spath, recs)  # periodic promote
++                        save_sidecar(spath, recs, root=libdir)  # periodic promote
+                 except Exception as e:
+                     # one bad model reply must not kill a long run: no record is
+                     # written, so the item is retried automatically next run.
+@@ -1196,7 +1626,7 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
+         finally:
+             # one promote covers normal completion, SystemExit (die) and Ctrl-C
+             if dirty:
+-                save_sidecar(spath, recs)
++                save_sidecar(spath, recs, root=libdir)
+     print(f"\nindexed {total_new} new records -> {root}/library/visual-tags/"
+           + (f" (skipped {skipped_no_image} without local covers)" if skipped_no_image else "")
+           + (f" (failed {failed}: re-run index to retry)" if failed else ""))
+@@ -1235,7 +1665,7 @@ def cmd_index_legacy(args, base, cfg, root):
+                     "thumb": it["key"], "image": str(Path(img).name),
+                     "kind": kind, "indexed_at": datetime.now(timezone.utc).isoformat()})
+         try:
+-            msg = vision_message(INDEX_PROMPT, [img], think=think, resize=True)
++            msg = vision_message(INDEX_PROMPT, [img], think=think, resize=True, root=root)
+             raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
+                             max_tokens=900, temperature=cfg.get("temperature", 0.2))
+             parsed = extract_json(raw)
+@@ -1296,7 +1726,7 @@ def candidates_from_nhdw(root, libdir, catalogs, site_filter=None):
+             site = meta.get("site") or cpath.name[:-len(FULL_SUFFIX)]
+             if site_filter and site != site_filter:
+                 continue
+-            recs = load_sidecar(sidecar_path(libdir, site))
++            recs = load_sidecar(sidecar_path(libdir, site), root=libdir)
+             for ent in entries:
+                 key = str(ent.get("key"))
+                 gid = str(ent.get("id") or key.split(":", 1)[1])
+@@ -1331,8 +1761,8 @@ def candidates_from_nhdw(root, libdir, catalogs, site_filter=None):
+                 image = None
+                 tp = ent.get("thumb_path")
+                 if tp:
+-                    p = Path(root) / str(tp)
+-                    if p.is_file():
++                    p = _contained_path(root, tp)
++                    if p is not None and p.is_file():
+                         image = str(p)
+                 if image is None:
+                     cover = resolve_cover(root, site, ent.get("media_id"),
+@@ -1360,7 +1790,7 @@ def candidates_from_nhdw(root, libdir, catalogs, site_filter=None):
+         site = meta.get("site") or cpath.stem
+         if site_filter and site != site_filter:
+             continue
+-        recs = load_sidecar(sidecar_path(libdir, site))
++        recs = load_sidecar(sidecar_path(libdir, site), root=libdir)
+         for row in rows:
+             gid = str(row[ROW_ID])
+             key = f"{site}:{gid}"
+@@ -1410,10 +1840,18 @@ def candidates_from_nhdw(root, libdir, catalogs, site_filter=None):
+ 
+ def candidates_from_legacy(index, root):
+     cands = []
+-    for r in index["items"].values():
+-        if r.get("kind", "thumb") != "thumb":
++    items = index.get("items", {}) if isinstance(index, dict) else {}
++    if not isinstance(items, dict):
++        return cands
++    for r in items.values():
++        if not isinstance(r, dict) or r.get("kind", "thumb") != "thumb":
+             continue
+         rel = r.get("key") or r.get("thumb")
++        image_path = _contained_path(root, rel)
++        if image_path is None:
++            # Legacy indexes are data files too; never follow an absolute path,
++            # '..' component, or symlink outside the selected library root.
++            continue
+         tags = [_norm_tag(t) for t in list(r.get("sidecar_tags", [])) + list(r.get("auto_tags", []))]
+         cands.append({
+             "key": rel,
+@@ -1422,7 +1860,7 @@ def candidates_from_legacy(index, root):
+             "genres": [],
+             "status": "",
+             "tags": tags,
+-            "image": str(Path(root) / rel),
++            "image": str(image_path),
+             "site": None,
+             "gid": None,
+             "description": r.get("description", ""),
+@@ -1451,7 +1889,7 @@ def _rgb_exclusion_pass(cands, excluded):
+                     cover = c["image"]
+                 elif isinstance(c.get("image"), tuple):
+                     cover = c["image"]
+-                layout = rgb_color_layout(cover, interiors)
++                layout = rgb_color_layout(cover, interiors, root=c.get("_root"))
+                 if layout in color_ex:
+                     drop = True
+         if not drop:
+@@ -1473,9 +1911,14 @@ def _load_candidates(args, cfg):
+         sites = sorted({c.get("site") for c in cands if c.get("site")})
+         return mode, root, cands, {s: Path(libdir) / f"{s}.vecs.jsonl" for s in sites}
+     index = load_index(index_path)
+-    if not index["items"]:
++    if not isinstance(index, dict) or not isinstance(index.get("items"), dict) or not index["items"]:
+         die(f"no indexed items in {index_path} — run `index` first")
+-    legacy_root = Path(index.get("library_dir") or root or ".").expanduser().resolve()
++    # The index is data, not an operator configuration source.  Never let its
++    # library_dir field move candidate lookup outside the selected root.
++    # With no explicit library_dir, the index file's directory is the only
++    # safe root available to this legacy lookup.
++    legacy_root = (Path(os.path.abspath(Path(root).expanduser())) if root
++                   else Path(index_path).expanduser().resolve().parent)
+     cands = candidates_from_legacy(index, legacy_root)
+     return mode, root, cands, {None: Path(index_path).with_suffix(".vecs.jsonl")}
+ 
+@@ -1483,6 +1926,9 @@ def _load_candidates(args, cfg):
+ def cmd_find(args, base):
+     cfg = load_config()
+     mode, root, cands, vecs_paths = _load_candidates(args, cfg)
++    # Legacy indexes may live outside the library; their candidate root is the
++    # only safe boundary when no explicit library_dir was supplied.
++    image_root = root or next((c.get("_root") for c in cands if c.get("_root")), None)
+ 
+     wanted = _parse_tag_list(args.tags)
+     excluded = _parse_tag_list(getattr(args, "exclude_tags", None))
+@@ -1561,9 +2007,10 @@ def cmd_find(args, base):
+             print("stage 1.2: vector recall skipped (no candidates after filters)")
+         else:
+             vecs, dim, no_file = {}, None, []
++            cache_root = root if mode == "nhdw" else None
+             for site in sorted({c.get("site") for c in cands}):
+                 sp = vecs_paths.get(site)
+-                v, m = load_vecs(sp) if sp else ({}, None)
++                v, m = load_vecs(sp, root=cache_root) if sp else ({}, None)
+                 if not v:
+                     no_file.append(str(sp) if sp else "?")
+                     continue
+@@ -1636,13 +2083,14 @@ def cmd_find(args, base):
+                 interiors = []
+                 if c.get("site") and c.get("gid"):
+                     interiors = interior_pages_2_5(c["_root"], c["site"], c["gid"])
+-                rgb_hint = rgb_color_layout(c["image"], interiors) if interiors else None
++                rgb_hint = (rgb_color_layout(c["image"], interiors, root=c.get("_root") or image_root)
++                            if interiors else None)
+                 prompt = _prompt_with_context(
+                     FIND_PROMPT.format(memory=args.memory, exclude_line=exclude_line),
+                     interiors, rgb_hint,
+                     "Image 1 is the cover thumbnail; following images are interior sample pages 2-5.")
+                 images = [c["image"]] + interiors
+-                msg = vision_message(prompt, images, think=args.think, resize=True)
++                msg = vision_message(prompt, images, think=args.think, resize=True, root=image_root)
+                 raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
+                                 max_tokens=400, temperature=cfg.get("temperature", 0.2))
+                 parsed = extract_json(raw) or {}
+@@ -1655,7 +2103,7 @@ def cmd_find(args, base):
+                                                   exclude_line=exclude_line, candidates=labels)
+                 # resize covers to <=448px JPEG when Pillow is installed (payload + prefill speed)
+                 images = [c["image"] for c in b]
+-                msg = vision_message(prompt, images, think=args.think, resize=True)
++                msg = vision_message(prompt, images, think=args.think, resize=True, root=image_root)
+                 raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
+                                 max_tokens=min(2400, 350 * len(b) + 200),
+                                 temperature=cfg.get("temperature", 0.2))
+@@ -1782,9 +2230,10 @@ def cmd_embed(args, base):
+         if sp:
+             groups.setdefault(sp, []).append(c)
+     embedded = 0
++    cache_root = root if mode == "nhdw" else None
+     for sp in sorted(groups, key=str):
+         group = groups[sp]
+-        old, old_meta = load_vecs(sp)
++        old, old_meta = load_vecs(sp, root=cache_root)
+         keep = {} if force else dict(old)
+         if (old_meta and not force and keep
+                 and old_meta.get("blob") not in (None, BLOB_VERSION)):
+@@ -1806,7 +2255,7 @@ def cmd_embed(args, base):
+         meta = {"schema": VECS_SCHEMA, "kind": "vecs", "dim": dim,
+                 "blob": BLOB_VERSION, "site": group[0].get("site") or "",
+                 "count": len(keep), "updated": datetime.now(timezone.utc).isoformat()}
+-        save_vecs(sp, meta, keep)
++        save_vecs(sp, meta, keep, root=cache_root)
+         embedded += len(missing)
+         print(f"  wrote {len(keep)} vectors -> {sp}")
+     print(f"\nembedded {embedded} new vector(s). Use `find --recall N` "
+@@ -1834,7 +2283,7 @@ def cmd_tags(args, base=None):
+                             names.add(n)
+                     for n in names:
+                         counter[n] += 1
+-                for rec in load_sidecar(sidecar_path(libdir, site)).values():
++                for rec in load_sidecar(sidecar_path(libdir, site), root=libdir).values():
+                     for v in rec.get("vtags") or []:
+                         counter[_norm_tag(v)] += 1
+                 continue
+@@ -1844,7 +2293,7 @@ def cmd_tags(args, base=None):
+             for t in tags_db.values():
+                 if t.get("n"):
+                     counter[_norm_tag(t["n"])] += int(t.get("c") or 0)
+-            for rec in load_sidecar(sidecar_path(libdir, site)).values():
++            for rec in load_sidecar(sidecar_path(libdir, site), root=libdir).values():
+                 for v in rec.get("vtags") or []:
+                     counter[_norm_tag(v)] += 1
+         print(f"{n_rows} catalog rows across {len(catalogs)} site(s), "
+diff --git a/library-app/tests/test_librarian.py b/library-app/tests/test_librarian.py
+index da2df0f..e27a499 100644
+--- a/library-app/tests/test_librarian.py
++++ b/library-app/tests/test_librarian.py
+@@ -19,6 +19,7 @@ import sys
+ import tempfile
+ import threading
+ import unittest
++import urllib.request
+ from argparse import Namespace
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from pathlib import Path
+@@ -60,6 +61,7 @@ class MockKobold(BaseHTTPRequestHandler):
+     stream_sse = True
+     requests = []        # [{"payload", "headers"}] for every chat POST
+     embed_requests = []  # [{"payload", "headers"}] for every /v1/embeddings POST
++    version_requests = []  # headers observed on public capability probes
+     log = []             # [{"kind": "chat"|"embed", "payload"}] in arrival order
+ 
+     def log_message(self, *args):  # keep test output clean
+@@ -67,6 +69,7 @@ class MockKobold(BaseHTTPRequestHandler):
+ 
+     def do_GET(self):
+         if self.path == "/api/extra/version":
++            type(self).version_requests.append({"headers": dict(self.headers)})
+             body = json.dumps(type(self).version_payload).encode()
+             self.send_response(200)
+             self.send_header("Content-Type", "application/json")
+@@ -271,8 +274,10 @@ class LibrarianTest(unittest.TestCase):
+         MockKobold.stream_sse = True
+         MockKobold.requests = []
+         MockKobold.embed_requests = []
++        MockKobold.version_requests = []
+         MockKobold.log = []
+         librarian.API_KEY = None
++        librarian.API_ORIGIN = None
+         self.tmp = tempfile.TemporaryDirectory()
+         self.addCleanup(self.tmp.cleanup)
+         self.old_cwd = os.getcwd()
+@@ -308,6 +313,29 @@ class TestEndpoint(LibrarianTest):
+         librarian.resolve_endpoint(args)
+         self.assertEqual(librarian.API_KEY, "cli-secret")
+ 
++    def test_version_probe_is_unauthenticated_but_api_calls_use_key(self):
++        Path("koboldcpp_endpoint.json").write_text(json.dumps(
++            {"url": self.base, "api_key": "file-secret"}))
++        args = Namespace(url=None, url_top=None, api_key=None, api_key_top=None)
++        librarian.resolve_endpoint(args)
++        self.assertEqual(librarian.API_KEY, "file-secret")
++        self.assertNotIn("Authorization",
++                         MockKobold.version_requests[-1]["headers"])
++
++        librarian.http_json(self.base + "/api/extra/version")
++        self.assertEqual(MockKobold.version_requests[-1]["headers"].get("Authorization"),
++                         "Bearer file-secret")
++
++        # A failed resolution must not leave the old or new key active for a
++        # caller that catches the fatal probe error.
++        librarian.API_KEY = "stale-secret"
++        librarian.API_ORIGIN = "http://stale.example"
++        with mock.patch.object(librarian, "http_json", side_effect=OSError("down")), \
++                self.assertRaises(SystemExit):
++            librarian.resolve_endpoint(args)
++        self.assertIsNone(librarian.API_KEY)
++        self.assertIsNone(librarian.API_ORIGIN)
++
+     def test_no_endpoint_dies(self):
+         args = Namespace(url=None, url_top=None, api_key=None, api_key_top=None)
+         with mock.patch.dict(os.environ, {}, clear=True), \
+@@ -316,13 +344,82 @@ class TestEndpoint(LibrarianTest):
+ 
+     def test_request_headers_auth_and_localtunnel(self):
+         librarian.API_KEY = "tok"
++        librarian.API_ORIGIN = "http://x.example"
+         h = librarian.request_headers("http://x.example/v1")
+         self.assertEqual(h["Authorization"], "Bearer tok")
++        self.assertNotIn("Authorization", librarian.request_headers("http://other.example/v1"))
+         h2 = librarian.request_headers("https://abc.loca.lt/api")
+         self.assertEqual(h2["bypass-tunnel-reminder"], "true")
++        self.assertNotIn("Authorization", h2)
+         self.assertNotIn("bypass-tunnel-reminder", h)
+         librarian.API_KEY = None
+ 
++    def test_endpoint_file_key_is_not_used_for_a_different_selected_host(self):
++        Path("koboldcpp_endpoint.json").write_text(json.dumps(
++            {"url": self.base, "api_key": "file-secret"}))
++        args = Namespace(url="http://selected.example", url_top=None,
++                         api_key=None, api_key_top=None)
++        with mock.patch.object(librarian, "http_json", return_value={}):
++            librarian.resolve_endpoint(args)
++        self.assertIsNone(librarian.API_KEY)
++
++    def test_cross_origin_redirect_drops_authorization(self):
++        received = []
++        initial_headers = []
++
++        class Sink(BaseHTTPRequestHandler):
++            def log_message(self, *args):
++                pass
++
++            def do_GET(self):
++                received.append(dict(self.headers))
++                body = b"{}"
++                self.send_response(200)
++                self.send_header("Content-Type", "application/json")
++                self.send_header("Content-Length", str(len(body)))
++                self.end_headers()
++                self.wfile.write(body)
++
++        sink = ThreadingHTTPServer(("127.0.0.1", 0), Sink)
++        sink_base = f"http://127.0.0.1:{sink.server_address[1]}"
++
++        class Redirect(BaseHTTPRequestHandler):
++            def log_message(self, *args):
++                pass
++
++            def do_GET(self):
++                initial_headers.append(self.headers.get("Authorization"))
++                self.send_response(302)
++                self.send_header("Location", sink_base + "/final")
++                self.end_headers()
++
++        initial = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
++        initial_base = f"http://127.0.0.1:{initial.server_address[1]}"
++        for server in (sink, initial):
++            threading.Thread(target=server.serve_forever, daemon=True).start()
++            self.addCleanup(server.server_close)
++            self.addCleanup(server.shutdown)
++        librarian.API_KEY = "redirect-secret"
++        librarian.API_ORIGIN = initial_base
++        self.assertEqual(librarian.http_json(initial_base + "/start"), {})
++        self.assertEqual(initial_headers, ["Bearer redirect-secret"])
++        self.assertEqual(len(received), 1)
++        self.assertNotIn("Authorization", received[0])
++        with self.assertRaises(ValueError):
++            librarian._open_url(urllib.request.Request("file:///etc/passwd"), timeout=1)
++        handler = librarian._OriginBoundRedirectHandler()
++        self.assertIsNone(handler.redirect_request(
++            urllib.request.Request(initial_base + "/start"), None, 302, "Found", {},
++            "ftp://example.com/data"))
++        redirected = handler.redirect_request(
++            urllib.request.Request(initial_base + "/start", headers={
++                "Authorization": "Bearer secret", "Cookie": "session=secret",
++                "Content-Length": "100", "X-Custom": "secret", "User-Agent": "test"}),
++            None, 302, "Found", {}, sink_base + "/final")
++        self.assertIsNotNone(redirected)
++        self.assertEqual(redirected.headers, {"User-agent": "test"})
++        self.assertEqual(redirected.unredirected_hdrs, {})
++
+     def test_url_suffix_tolerance(self):
+         args = Namespace(url=self.base + "/api", url_top=None,
+                          api_key=None, api_key_top=None)
+@@ -410,6 +507,20 @@ class TestCatalog(unittest.TestCase):
+             self.assertEqual(len(got67), 2, shape)
+             self.assertEqual(got67[0][1], pages[0])
+ 
++    def test_pack_slice_rejects_symlink_swap_after_validation(self):
++        root = self.dir / "data"
++        pack_dir = root / "samples" / "nhentai"
++        pack_dir.mkdir(parents=True)
++        outside = self.dir / "outside.pack"
++        make_pack(pack_dir / "1__1-5.pack", [b"inside"] * 5)
++        make_pack(outside, [b"outside"] * 5)
++        pack, rng = librarian.find_pack(root, "nhentai", "1", want_ranges=["1-5"])
++        self.assertIsNotNone(pack)
++        pack.unlink()
++        pack.symlink_to(outside)
++        with self.assertRaises(ValueError):
++            librarian.pack_slice(pack, rng, {1}, root=root)
++
+     def test_resolve_cover_thumb_and_pack_page1(self):
+         root, thumbs = make_nhdw_root(self.dir, [(1001, 999, "T", [1])])
+         cov = librarian.resolve_cover(root, "nhentai", 999, "jpg", "1001")
+@@ -426,10 +537,202 @@ class TestCatalog(unittest.TestCase):
+         self.assertTrue(all(i[0] == "bytes" for i in interiors))
+ 
+ 
++# --------------------------------------------------------------------------- #
++# legacy catalog path containment
++# --------------------------------------------------------------------------- #
++
++class TestLegacyPathContainment(unittest.TestCase):
++    def test_absolute_traversal_and_symlink_entries_are_skipped(self):
++        with tempfile.TemporaryDirectory() as d:
++            root = Path(d) / "library"
++            root.mkdir()
++            (root / "ok.jpg").write_bytes(b"ok")
++            outside = Path(d) / "outside.jpg"
++            outside.write_bytes(b"outside")
++            (root / "linked.jpg").symlink_to(outside)
++            index = {"items": {
++                "ok": {"key": "ok.jpg"},
++                "traversal": {"key": "../outside.jpg"},
++                "absolute": {"key": str(outside)},
++                "symlink": {"key": "linked.jpg"},
++            }}
++            cands = librarian.candidates_from_legacy(index, root)
++            self.assertEqual([c["key"] for c in cands], ["ok.jpg"])
++            self.assertEqual(cands[0]["image"], str((root / "ok.jpg").resolve()))
++
++    def test_symlinked_pack_and_thumbnail_cannot_escape_root(self):
++        with tempfile.TemporaryDirectory() as d:
++            root = Path(d) / "library"
++            outside = Path(d) / "outside"
++            root.mkdir()
++            outside.mkdir()
++            make_pack(outside / "1001__1-5.pack", [b"outside"])
++            pack_dir = root / "samples" / "nhentai"
++            pack_dir.mkdir(parents=True)
++            (pack_dir / "1001__1-5.pack").symlink_to(outside / "1001__1-5.pack")
++            self.assertEqual(librarian.find_pack(root, "nhentai", "1001"), (None, None))
++
++            media_id = "999"
++            url = f"https://t.nhentai.net/galleries/{media_id}/thumb.jpg"
++            key = hashlib.sha256(url.encode()).hexdigest()
++            thumbs = root / "thumbs"
++            thumbs.mkdir()
++            (thumbs / key).symlink_to(outside / "secret.jpg")
++            (outside / "secret.jpg").write_bytes(b"outside")
++            self.assertIsNone(librarian.resolve_cover(root, "nhentai", media_id, "jpg", "1001"))
++
++    def test_root_symlink_swap_cannot_relocate_pack_lookup(self):
++        with tempfile.TemporaryDirectory() as d:
++            base = Path(d)
++            root = base / "data"
++            outside = base / "outside"
++            (root / "samples" / "nhentai").mkdir(parents=True)
++            (outside / "samples" / "nhentai").mkdir(parents=True)
++            (root / "samples" / "nhentai" / "1__1-5.pack").write_bytes(b"inside")
++            (outside / "samples" / "nhentai" / "1__1-5.pack").write_bytes(b"outside")
++            root.rename(base / "original")
++            root.symlink_to(outside, target_is_directory=True)
++            self.assertEqual(librarian.find_pack(root, "nhentai", "1"), (None, None))
++
++    def test_image_read_rejects_symlink_swap_after_validation(self):
++        with tempfile.TemporaryDirectory() as d:
++            root = Path(d) / "library"
++            root.mkdir()
++            image = root / "ok.jpg"
++            image.write_bytes(b"inside")
++            outside = Path(d) / "outside.jpg"
++            outside.write_bytes(b"outside")
++            validated = librarian._contained_path(root, Path("ok.jpg"))
++            self.assertEqual(validated, image)
++            image.unlink()
++            image.symlink_to(outside)
++            with self.assertRaises(ValueError):
++                librarian.vision_message("inspect", [str(validated)], root=root)
++
++    def test_symlinked_catalog_is_not_read(self):
++        with tempfile.TemporaryDirectory() as d:
++            root = Path(d) / "data"
++            library = root / "library"
++            library.mkdir(parents=True)
++            outside = Path(d) / "outside.jsonl"
++            outside.write_text(json.dumps({"_meta": {"schema": 1, "site": "nhentai"}}) + "\n")
++            (library / "nhentai.jsonl").symlink_to(outside)
++            self.assertEqual(librarian.detect_nhdw(root), (None, []))
++
++    def test_legacy_index_cannot_relocate_library_root(self):
++        with tempfile.TemporaryDirectory() as d:
++            root = Path(d) / "library"
++            outside = Path(d) / "outside"
++            root.mkdir()
++            outside.mkdir()
++            (root / "secret.jpg").write_bytes(b"inside")
++            (outside / "secret.jpg").write_bytes(b"outside")
++            index_path = root / "index.json"
++            index_path.write_text(json.dumps({
++                "library_dir": str(outside),
++                "items": {"secret": {"key": "secret.jpg"}},
++            }))
++            args = Namespace(library_dir=str(root), mode="legacy", index=str(index_path), site=None)
++            with mock.patch.object(librarian, "load_config", return_value={}):
++                _mode, selected_root, candidates, _vecs = librarian._load_candidates(args, {})
++            self.assertEqual(Path(selected_root), root.resolve())
++            self.assertEqual([Path(c["image"]) for c in candidates], [(root / "secret.jpg").resolve()])
++
++
+ # --------------------------------------------------------------------------- #
+ # sidecar stage-then-promote + crash resume
+ # --------------------------------------------------------------------------- #
+ 
++class TestOutputContainment(unittest.TestCase):
++    def test_symlinked_sidecar_tmp_is_rejected_without_touching_target(self):
++        with tempfile.TemporaryDirectory() as d:
++            path = Path(d) / "visual-tags" / "nhentai.jsonl"
++            path.parent.mkdir()
++            outside = Path(d) / "outside.jsonl"
++            outside.write_text("outside secret\n", encoding="utf-8")
++            Path(str(path) + ".tmp").symlink_to(outside)
++            with self.assertRaises(ValueError):
++                librarian.load_sidecar(path)
++            with self.assertRaises(ValueError):
++                librarian.save_sidecar(path, {})
++            self.assertEqual(outside.read_text(encoding="utf-8"), "outside secret\n")
++
++    def test_vector_cache_cannot_escape_selected_root(self):
++        with tempfile.TemporaryDirectory() as d:
++            root = Path(d) / "data"
++            root.mkdir()
++            outside = Path(d) / "outside.vecs.jsonl"
++            outside.write_text("outside secret\n", encoding="utf-8")
++            cache = root / "nhentai.vecs.jsonl"
++            cache.symlink_to(outside)
++            with self.assertRaises(ValueError):
++                librarian.load_vecs(cache, root=root)
++            with self.assertRaises(ValueError):
++                librarian.save_vecs(cache, {}, {}, root=root)
++            self.assertEqual(outside.read_text(encoding="utf-8"), "outside secret\n")
++
++    @unittest.skipUnless(os.name == "posix" and librarian._nofollow_supported(),
++                         "directory-fd no-follow support required")
++    def test_root_swap_after_validation_cannot_redirect_read(self):
++        with tempfile.TemporaryDirectory() as d:
++            base = Path(d)
++            root = base / "data"
++            outside = base / "outside"
++            root.mkdir()
++            outside.mkdir()
++            cache = root / "nhentai.vecs.jsonl"
++            cache.write_text('{"key":"inside","vec":[1]}\n', encoding="utf-8")
++            (outside / cache.name).write_text(
++                '{"key":"outside","vec":[2]}\n', encoding="utf-8")
++            original = librarian._output_destination
++
++            def validate_then_swap(path, root=None):
++                result = original(path, root=root)
++                # Simulate an attacker winning the check/use window after the
++                # containment check but before the actual file open.
++                root.rename(base / "data-original")
++                root.symlink_to(outside, target_is_directory=True)
++                return result
++
++            with mock.patch.object(librarian, "_output_destination",
++                                   side_effect=validate_then_swap):
++                with self.assertRaises(ValueError):
++                    librarian.load_vecs(cache, root=root)
++
++    @unittest.skipUnless(os.name == "posix" and librarian._nofollow_supported(),
++                         "directory-fd no-follow support required")
++    def test_root_swap_during_write_cannot_create_outside_cache(self):
++        with tempfile.TemporaryDirectory() as d:
++            base = Path(d)
++            root = base / "data"
++            outside = base / "outside"
++            root.mkdir()
++            outside.mkdir()
++            cache = root / "nhentai.vecs.jsonl"
++            original = librarian._open_contained_directory
++
++            def swap_then_open(root_path, relative, create=False):
++                root.rename(base / "data-original")
++                root.symlink_to(outside, target_is_directory=True)
++                return original(root_path, relative, create=create)
++
++            with mock.patch.object(librarian, "_open_contained_directory",
++                                   side_effect=swap_then_open):
++                with self.assertRaises(ValueError):
++                    librarian.save_vecs(cache, {}, {"key": [1]}, root=root)
++            self.assertFalse((outside / cache.name).exists())
++
++    def test_index_temp_symlink_is_rejected(self):
++        with tempfile.TemporaryDirectory() as d:
++            index = Path(d) / "index.json"
++            outside = Path(d) / "outside.json"
++            outside.write_text("outside secret", encoding="utf-8")
++            Path(str(index) + ".tmp").symlink_to(outside)
++            with self.assertRaises(ValueError):
++                librarian.save_index(index, {"items": {}})
++            self.assertEqual(outside.read_text(encoding="utf-8"), "outside secret")
++
++
+ class TestSidecar(unittest.TestCase):
+     def setUp(self):
+         self.tmp = tempfile.TemporaryDirectory()
+@@ -461,6 +764,29 @@ class TestSidecar(unittest.TestCase):
+         final = librarian.load_sidecar(self.path)
+         self.assertEqual(set(final), {"nhentai:1", "nhentai:2"})
+ 
++    def test_sidecar_rejects_unsafe_site_and_destination(self):
++        root = Path(self.tmp.name) / "library"
++        with self.assertRaises(ValueError):
++            librarian.sidecar_path(root, "../outside")
++        with self.assertRaises(ValueError):
++            librarian.sidecar_path(root, "safe/../../outside")
++        outside = Path(self.tmp.name) / "outside.jsonl"
++        with self.assertRaises(ValueError):
++            librarian.save_sidecar(outside, {})
++        self.assertFalse(outside.exists())
++
++    def test_symlinked_sidecar_directory_is_rejected(self):
++        root = Path(self.tmp.name) / "library"
++        outside = Path(self.tmp.name) / "outside"
++        root.mkdir()
++        outside.mkdir()
++        (root / "visual-tags").symlink_to(outside, target_is_directory=True)
++        with self.assertRaises(ValueError):
++            librarian.sidecar_path(root, "nhentai")
++        with self.assertRaises(ValueError):
++            librarian.save_sidecar(root / "visual-tags" / "nhentai.jsonl", {}, root=root)
++        self.assertFalse((outside / "nhentai.jsonl").exists())
++
+     def test_rgb_wins_over_model_layout(self):
+         rec = librarian.build_visual_record(
+             "nhentai", "5", "t",

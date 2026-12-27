@@ -1,0 +1,1118 @@
+diff --git a/.github/workflows/real-video-enhancer.yml b/.github/workflows/real-video-enhancer.yml
+index 07e0354..66423d5 100644
+--- a/.github/workflows/real-video-enhancer.yml
++++ b/.github/workflows/real-video-enhancer.yml
+@@ -21,10 +21,12 @@ on:
+   push:
+     paths:
+       - "real-video-enhancer/**"
++      - "manga-upscale/**"
+       - ".github/workflows/real-video-enhancer.yml"
+   pull_request:
+     paths:
+       - "real-video-enhancer/**"
++      - "manga-upscale/**"
+       - ".github/workflows/real-video-enhancer.yml"
+   workflow_dispatch:
+ 
+@@ -62,6 +64,13 @@ jobs:
+           python -m pip install --upgrade pip
+           python -m pip install .
+ 
++      # The legacy image compatibility tests delegate to the sibling package.
++      # Video-only installations do not need it; this monorepo CI installs it
++      # explicitly so those old callers remain covered.
++      - name: Install manga-upscale compatibility companion
++        working-directory: real-video-enhancer
++        run: python -m pip install ../manga-upscale
++
+       - name: Unit tests (incl. live synthetic encode; no GPU, no network)
+         working-directory: real-video-enhancer
+         run: python -m unittest discover -s tests -t .
+diff --git a/real-video-enhancer/BACKLOG.md b/real-video-enhancer/BACKLOG.md
+index c639c93..c28cb48 100644
+--- a/real-video-enhancer/BACKLOG.md
++++ b/real-video-enhancer/BACKLOG.md
+@@ -1,5 +1,11 @@
+ # BACKLOG — real-video-enhancer
+ 
++> **2026-12-26 scope correction:** the image-mode item T-9 below is now
++> canonical in `../manga-upscale/` (standalone package, CLI, tests, slot, and
++> nh-dw-2.0 handoff).  This folder retains only video work and deprecated
++> lazy image compatibility shims.  Do not treat the historical image rows as
++> evidence of a second implementation or of verified learned-model execution.
++
+ Every item not shipped. House format: **IDs**, a **status legend**, and a
+ **depends-on** column, so "queued" never quietly means "forgotten".
+ 
+@@ -73,7 +79,7 @@ section F). The runbook is captured; no GPU render has been executed. See
+ | ID | Item | Status | Depends on | Notes |
+ |---|---|---|---|---|
+ | **T-8** | Standalone-first profiles + lift-out (LICENSE, env-driven local RVE, `build --execute`) | **done** | T-5 | PLAN §9/F1/F8. Cloud-only (§3) superseded for template scope; cloud account rules unchanged for cloud profiles |
+-| **T-9** | Image mode for manga/manhwa (`mode: image`, strip slicing, batch + CBZ, slot endpoint) | **done** | T-3 | PLAN §9/F2/F3. Lanczos template or caller-supplied `{input}/{output}` upscaler command; learned models never vendored |
++| **T-9** | Image mode for manga/manhwa (`mode: image`, strip slicing, batch + CBZ, slot endpoint) | **done — moved** | T-3 | Canonical implementation is now `../manga-upscale/`; this folder keeps only a lazy compatibility shim. Learned models/FFmpeg remain external and unverified |
+ | **T-10** | `verify` subcommand (dims/fps/duration contract) | **partial** | T-3 | PLAN §9/F4. Scale + fps-factor + duration asserted; exact frame count needs ffprobe |
+ | **V-8** | Video resume/chunk manifest (skip-if-verified per chunk, like `images`) | **none** | T-10 | PLAN §9/F5. Hours-long renders still restart from zero |
+ | **V-9** | Enforced model pinning (download + sha256 verify helper) | **partial** | T-9 | PLAN §9/F6. Linter warns `model-unpinned`; nothing downloads or verifies yet |
+diff --git a/real-video-enhancer/HANDOFF.md b/real-video-enhancer/HANDOFF.md
+index 18fd14d..cd7bdb3 100644
+--- a/real-video-enhancer/HANDOFF.md
++++ b/real-video-enhancer/HANDOFF.md
+@@ -1,10 +1,20 @@
+ # SESSION HANDOFF — real-video-enhancer, read this first
+ 
++> **2026-12-26 scope correction:** this folder is now the **video** companion.
++> Canonical manga/manhwa still-image upscaling is in `../manga-upscale/`; its
++> README and `INTEGRATION.md` are authoritative for that package and its
++> nh-dw-2.0 contract.  Older image-mode sections below are historical or
++> describe deprecated lazy compatibility shims, not a second implementation.
++> Synthetic FFmpeg image/video tests have run locally; learned RVE backends,
++> model execution, GPU, and live Colab/nh-dw wiring remain unverified.
++
+ Handoff document for the koboldcpp fork's `real-video-enhancer/` folder. If you
+ (or a fresh agent session) are picking this up, everything important is here.
+ 
+-**Status: captured, not executed.** No Colab session, no Kaggle session, no GPU,
+-no Google account, no render. Nothing here has been run.
++**Status: runbook captured; local synthetic tests executed.** No Colab session,
++no Kaggle session, no GPU, no Google account, and no learned-model render.
++The older runbook checkpoints below remain historical unless explicitly
++marked as locally verified.
+ 
+ ---
+ 
+diff --git a/real-video-enhancer/PLAN.md b/real-video-enhancer/PLAN.md
+index b70c171..0480326 100644
+--- a/real-video-enhancer/PLAN.md
++++ b/real-video-enhancer/PLAN.md
+@@ -1,5 +1,11 @@
+ # PLAN — real-video-enhancer
+ 
++> **2026-12-26 scope correction:** video encoding/upscaling/interpolation and
++> frame generation stay here.  Manga/manhwa still-image upscaling now lives in
++> `../manga-upscale/` with its own CLI, tests, slot, and nh-dw-2.0 contract.
++> Image-mode notes below are historical; `real_video_enhancer.image_upscale`
++> is a deprecated lazy compatibility shim, not the canonical implementation.
++
+ **Status:** the runbook is **captured, not executed**. No Colab session, no
+ Kaggle session, no GPU, no Google account. Nothing in this folder has been run.
+ 
+diff --git a/real-video-enhancer/README.md b/real-video-enhancer/README.md
+index 85375f2..ba405c0 100644
+--- a/real-video-enhancer/README.md
++++ b/real-video-enhancer/README.md
+@@ -1,18 +1,18 @@
+ # REAL-Video-Enhancer — cloud video interpolation / upscaling
+ 
+ **Status:** runbook captured **and** landed as a runnable, standalone
+-side template: plan linter + RVE/FFmpeg command builders +
+-`video-enhancer` CLI + plan-builder slot on port **5011**, **plus image
+-upscaling for manga/manhwa** (still-image mode, tall-strip slicing,
+-batch + `.cbz`). 236 tests green including live synthetic encode proofs
+-(video testsrc → 2× with NVENC-probe fallback; image strip
+-320×2400 → verified 640×4800). **No GPU render has ever run**: no
+-Colab/Kaggle session, no model downloaded, no upstream
+-`rve-backend.py` invoked, no learned upscaler binary run — the cloud
+-checkpoints CP-0…CP-4 in [PLAN.md](PLAN.md) remain `todo`/`human`, and
+-the 2026-12-25 review ([PLAN.md](PLAN.md) §9) made the folder
+-**standalone-first**: local FFmpeg/image paths run anywhere, cloud is
+-one deployment profile among four.
++**video** side template: plan linter + RVE/FFmpeg command builders +
++`video-enhancer` CLI + plan-builder slot on port **5011**.  Manga/manhwa
++still-image upscaling now has its own canonical companion,
++[`../manga-upscale/`](../manga-upscale/README.md); the old image APIs here are
++lazy compatibility shims, not the implementation home.  The legacy suite
++passes with both companions installed: **236 tests, OK, 14 skipped** under
++base Python and **236/236** with the test-only FFmpeg binary available.
++**No GPU render has ever run**: no Colab/Kaggle session, no model downloaded,
++no upstream `rve-backend.py` invoked, no learned upscaler binary run — the
++cloud checkpoints CP-0…CP-4 in [PLAN.md](PLAN.md) remain `todo`/`human`.
++FFmpeg remains an external runtime dependency; learned RVE/model/GPU execution
++is not verified.
+ 
+ **Date:** 2026-12-25 · **Origin:** owner-side execution plan for
+ `TNTwise/REAL-Video-Enhancer-Colab` (`RVEColab.ipynb`, commit `a8feeea`, 290 lines),
+@@ -64,15 +64,16 @@ video-enhancer encode -i in.mp4 -o out.mkv --video-encoder av1 --quality high
+ video-enhancer probe                        # ffmpeg encoders + 3s NVENC preflight + labelled presets/numbering guide
+ video-enhancer smoke -o /tmp/rve_smoke      # LIVE proof: synthetic clip -> 2x encode -> verify
+ video-enhancer verify -i in.mp4 -o out.mkv --scale 2 --fps-factor 2   # assert the output contract
+-video-enhancer image -i page.png -o page_2x.png --scale 2x            # manga page upscale (lanczos template)
+-video-enhancer images ./chapter_pages -o ./upscaled --strip-height 2048 --archive chapter.cbz --execute
+ video-enhancer-slot                         # plan-builder UI/API on http://127.0.0.1:5011
+-python3 -m unittest discover -s tests -t .  # 236 tests (live encode skips only if no ffmpeg)
++python3 -m unittest discover -s tests -t .  # legacy suite; install ../manga-upscale for image shims
++
++# Canonical manga/manhwa still-image commands live in ../manga-upscale/:
++#   cd ../manga-upscale && manga-upscale image -i page.png -o page_2x.png --scale 2x
+ ```
+ 
+ **Drive-thru (the frontend half):** start `video-enhancer-slot`, open
+ `http://127.0.0.1:5011`, and use the *Drive-thru* section — upload a
+-video or image, pick presets/scale, press **Upload & process**, watch
++video, pick presets/scale, press **Upload & process**, watch
+ progress, download the result. That is the whole loop
+ (`POST /api/jobs` → poll `GET /api/jobs?id=` → `GET /api/jobs/file`),
+ the slot-host twin of manga-translator's Translator page. Processing
+@@ -82,10 +83,10 @@ interpolation via FFmpeg `minterpolate` on any ffmpeg host
+ RIFE-style models only if the operator started the slot with
+ `--backend-py` (see `GET /api/drive/info`); when a job does **both**
+ steps, `stage_order` picks which runs first (Step 1 interpolate →
+-Step 2 upscale by default — see RESEARCH §22); image upscaling via the
+-operator's `--upscale-command` if set, else lanczos. Pick the
+-**content type** (anime / live-action / manga / manhwa) to get the
+-matching specific models suggested, a **quality tier**
++Step 2 upscale by default — see RESEARCH §22).  The old picture upload path is
++legacy compatibility only; use `manga-upscale` for still images.  Pick the
++**video content type** (anime / live-action) to get the matching specific
++models suggested, a **quality tier**
+ (high/balanced/compact — auto CRF/CQ for AV1/VP9/NVENC/x264 alike,
+ *no bitrate to set*), and watch a live **ETA** plus a pre-flight
+ **hardware estimate** (Colab-T4-class crash check) while it runs.
+@@ -104,12 +105,12 @@ versions…): see the page's numbering guide, [RESEARCH.md](RESEARCH.md)
+ | `real_video_enhancer/lint.py` | Render-plan linter: presets must be RVE strings (not `h264_nvenc`), models/disk/backend rules |
+ | `real_video_enhancer/encode.py` | Command builders: RVE backend argv (runbook Cell 4 flag-for-flag, `--help`-gated optional flags), plain FFmpeg encode/scale argv with preset→encoder mapping + NVENC fallback, optional `minterpolate` frame interpolation, two-GPU split/concat/remux, ffmpeg/NVENC probes |
+ | `real_video_enhancer/cli.py` | `lint \| build \| encode \| probe \| smoke \| split \| concat` (dry-run by default) |
+-| `real_video_enhancer/image_upscale.py` | Still-image builders: ffmpeg-lanczos upscale or a caller-supplied `{input}/{output}` upscaler command (realesrgan/waifu2x/…), tall-strip slicing with overlap + `vstack` stitch, batch listing, `.cbz` packing |
++| `real_video_enhancer/image_upscale.py` | **Deprecated lazy shim only.** Canonical still-image builders are in `../manga-upscale/manga_upscale/image_upscale.py`; video-only imports do not load the sibling |
+ | `real_video_enhancer/drive.py` | Drive-thru engine: spooled multipart uploads (disk, capped), single-worker job queue, enum-only job fields (content type, quality tier, specific models), ffmpeg-progress tracking with live ETA, cancel/delete; operator-configured RVE backend / upscaler only |
+ | `real_video_enhancer/model_probe.py` | Bring-your-own model-file compatibility check (headers only — safetensors/PyTorch/ONNX/ncnn verdicts, runbook-name recognition; Topaz `.tz`/TensorRT engines report proprietary-locked; uploads discarded, never executed/stored) |
+ | `real_video_enhancer/estimate.py` | Pre-flight workload/hazard heuristic (Colab-T4-class verdict, scratch/VRAM risk, sub-30 fps notes) attached to every drive job; learned-model time honestly unestimated |
+-| `real_video_enhancer/server.py` | Slot on **5011**: `GET /` plan-builder + drive-thru page, `GET /api/extra/version`, `GET /api/presets`, `GET /api/drive/info`, `POST /api/lint\|/api/build\|/api/encode\|/api/image`, `POST /api/model-probe` (BYO model-file check), `POST/GET/DELETE /api/jobs` (+ `/file` download); Translator-shaped CORS + optional `X-Video-Enhancer-Token` auth |
+-| `plans/` | Example plans: the two Dionysus video plans (anime 2× PyTorch; live-action 4K TensorRT two-GPU) + `manhwa-strip-2x.json` (image mode, strip-banded) |
++| `real_video_enhancer/server.py` | Video slot on **5011**: `GET /`, `/api/extra/version`, `/api/presets`, `/api/drive/info`, `POST /api/lint\|/api/build\|/api/encode`, model probe and video jobs. `/api/image` and picture jobs are legacy shims; use `manga-upscale-slot` on **5012** for still images |
++| `plans/` | Example **video** plans: anime 2× PyTorch and live-action 4K TensorRT two-GPU. The standalone manhwa plan is in `../manga-upscale/plans/` |
+ | `config.example.json` · `pyproject.toml` · `requirements.txt` | Strict `--config` (flag > file > default, unknown keys → exit 2); console scripts; **zero runtime dependencies** |
+ | `.github/workflows/real-video-enhancer.yml` · last `colab.ipynb` cell | CI (incl. apt-ffmpeg so the live encode proof runs, not skips) · Colab launcher for the slot |
+ 
+@@ -135,14 +136,15 @@ this folder no longer needs KoboldCpp. It imports only the stdlib +
+ itself, carries its own MIT `LICENSE` (the repo root is AGPL-3.0 —
+ change that choice freely before any separate publication), and runs
+ in four profiles: **local FFmpeg template** (default; video
+-scale/encode + image lanczos, no GPU), **local RVE checkout**
++scale/encode, no GPU), **local RVE checkout**
+ (`build --execute` with `--backend-py`/`$RVE_BACKEND_PY`,
+ `$RVE_WORKDIR`, `$RVE_MODELS_DIR`), **Colab**, **Kaggle** (cloud
+ account rules unchanged for those two). To lift it out:
+ `cp -r real-video-enhancer ~/my-video-tool` (its
+ `.github/workflows/real-video-enhancer.yml` documents the CI shape to
+-bring along, with paths adjusted) — nothing references the parent
+-repo at runtime.
++bring along, with paths adjusted).  Video-only use has no parent-repo or
++sibling-package runtime dependency; the deprecated image shim needs the
++standalone `manga-upscale` companion only when an image API is used.
+ 
+ **Using this as a template for the next side project:** copy the folder
+ shape (`README` migration note + `HANDOFF`/`PLAN`/`BACKLOG`/`RESEARCH`
+@@ -193,8 +195,8 @@ family are trained for that material; SD.cpp's generic ESRGAN is not.
+ | The **models** | `https://github.com/TNTwise/real-video-enhancer-models/releases/download/models/` | downloaded at run time, **not vendored here** |
+ | The **upstream tool** | `https://github.com/TNTwise/REAL-Video-Enhancer-Colab` | cloned at run time, **not vendored here** |
+ | SD.cpp video upscaling | `otherarch/sdcpp/` (this repo) | ❌ **not here — do not move or re-implement it** |
+-| Local template profile (ffmpeg scale/encode; image lanczos or caller's upscaler) | — | ✅ `encode.py` / `image_upscale.py` in this folder, standalone (PLAN §9) |
+-| Still-image upscaling for manga/manhwa | ❌ nowhere in this repo (redraw explicitly avoids whole-image upscale) | ✅ this folder's image mode — separate step, never inside redraw's mask pipeline |
++| Local video template profile (FFmpeg scale/encode) | — | ✅ `encode.py` in this folder, standalone |
++| Still-image upscaling for manga/manhwa | `../manga-upscale/` | ✅ canonical companion — separate step, never inside redraw's mask pipeline |
+ 
+ This is a **bring-your-own-video/image, standalone-first** pipeline
+ (cloud profiles included, PLAN §9). It does not replace
+diff --git a/real-video-enhancer/TWIN.md b/real-video-enhancer/TWIN.md
+new file mode 100644
+index 0000000..733b82d
+--- /dev/null
++++ b/real-video-enhancer/TWIN.md
+@@ -0,0 +1,79 @@
++# Twin synchronization policy — video and manga
++
++`real-video-enhancer/` (video) and `manga-upscale/` (still images) are
++independent standalone projects with a deliberately shared contract, not two
++copies of one program. This file and `twin_features.json` are kept in both
++folders. The matrix describes what may be mirrored and what must be adapted or
++dropped; it is not permission to copy code blindly.
++
++## The rule
++
++When someone changes UI, logic, or adds/removes/edits a feature in either
++folder, review the change against **both** projects:
++
++1. **Mirror** a shared capability when it makes sense in both domains (for
++   example scale, still-image formats, image quality, strip overlap, explicit
++   upload/download, dry-run preview, token/CORS, or batch CBZ).
++2. **Adapt** the implementation to the destination. Use the destination's
++   media types, model catalog, API fields, token header, and job protocol.
++   Manga's content types and models are subsets of RVE's; RVE's extra video
++   content and models are not automatically manga options.
++3. **Drop** domain-incompatible features. Static manga has no frame
++   interpolation, frame generation, video encoding, audio/subtitle presets,
++   interpolation stage order, or video quality tiers. Do not add those to the
++   manga UI or API. Video chunk splitting is not the same as image-strip
++   slicing.
++4. **Record the decision** in the manifest and, for a non-obvious adaptation,
++   in the relevant README/HANDOFF. A new feature not represented in the matrix
++   needs an explicit human decision; CI cannot infer intent from arbitrary
++   source edits.
++
++The current shared matrix is in `twin_features.json`. Its `shared_features`
++entries drive automated checks. Its `domain_exclusions` entries prevent video
++UI/API features from being copied into manga and record the expected
++video/manga capability differences.
++
++## Safe automation and human review
++
++From the repository root:
++
++```sh
++# Check both manifest copies and the real preset/UI contracts.
++python3 tools/twin_sync.py check
++
++# Show the changed files and a manual mirror/adapt/drop checklist.
++python3 tools/twin_sync.py review
++
++# Dry-run synchronization of ONLY the shared policy/manifest.
++python3 tools/twin_sync.py sync --source video
++python3 tools/twin_sync.py sync --source manga
++
++# Apply that declarative synchronization after reviewing the diff.
++python3 tools/twin_sync.py sync --source video --apply
++```
++
++`sync` never edits Python, HTML, command builders, or job logic. It only
++synchronizes `TWIN.md` and the shared sections of `twin_features.json` from the
++selected folder to the other folder. UI/logic changes still require the manual
++adaptation step above. `check` fails on missing/mismatched shared contracts or
++on forbidden manga UI/API entries; it does not claim to prove visual quality,
++backend compatibility, or live browser behavior.
++
++The dedicated `.github/workflows/twin-sync.yml` workflow runs the check when
++either folder, the synchronization tool, or its tests change. The normal
++video and manga test suites remain the authority for their own behavior.
++
++## Current adaptation examples
++
++- Scale 1–4× and still-image PNG/WebP/JPEG formats are shared. Video container
++  and encoder choices are not.
++- `image_quality` is a JPEG/WebP percent in both image paths; it is not RVE's
++  `high`/`balanced`/`compact` video encoding tier.
++- Manga offers `auto`, `manga`, and `manhwa`; RVE additionally has video content
++  types. Manga's still-image model catalog is a subset of RVE's catalog.
++- Strip height and overlap are shared image features. Frame interpolation and
++  video frame generation are excluded from manga.
++- Both slots support explicit upload/process/download and optional token/CORS.
++  Their endpoints, headers, and job protocols are adapted rather than copied.
++- Both retain dry-run command construction. RVE's video plan builder and
++  manga's still-image preview are different UIs for the same safety boundary.
+diff --git a/real-video-enhancer/real_video_enhancer/__init__.py b/real-video-enhancer/real_video_enhancer/__init__.py
+index cbb088c..8965a26 100644
+--- a/real-video-enhancer/real_video_enhancer/__init__.py
++++ b/real-video-enhancer/real_video_enhancer/__init__.py
+@@ -1,5 +1,9 @@
+ """REAL-Video-Enhancer side template — video encoding and upscaling.
+ 
++Canonical manga/manhwa still-image upscaling lives in the sibling
++``manga-upscale`` package.  The image names below are deprecated lazy
++compatibility shims only; video-only use does not import that package.
++
+ KoboldCpp companion folder for the cloud video-enhancement runbook
+ (time-machine the Dionysus staging: RIFE/GMFSS/GIMMVFI interpolation +
+ SPAN/AnimeJaNai/Real-ESRGAN upscaling on Colab/Kaggle T4). This package
+@@ -12,10 +16,9 @@ is the runnable half of that template:
+   plain-FFmpeg encode/scale template command from a plan, with the
+   NVENC-probe fallback the runbook mandates,
+ * ``cli`` — ``video-enhancer lint|build|encode|probe|smoke|split|concat``
+-  plus the still-image half ``image|images|verify`` (manga/manhwa),
+-* ``image_upscale`` — image command builders: ffmpeg lanczos scale or a
+-  caller-supplied upscaler template, tall-strip slicing/stitching,
+-  batch report + ``.cbz`` packing,
++  plus deprecated still-image compatibility commands ``image|images|verify``,
++* ``image_upscale`` — deprecated lazy shim; canonical still-image builders
++  live in the sibling ``manga_upscale`` package,
+ * ``drive`` — drive-thru job engine (upload → process → download;
+   FFmpeg template incl. minterpolate, or operator-configured RVE),
+ * ``model_probe`` — check-only compatibility probe for bring-your-own
+@@ -27,10 +30,10 @@ is the runnable half of that template:
+ Stdlib-only at runtime. FFmpeg is an external binary (discovered by
+ :func:`real_video_enhancer.encode.find_ffmpeg`); model weights and the
+ upstream tool are fetched at render time, never vendored here.
+-Standalone-first since the 2026-12-25 review (PLAN.md §9): the
+-ffmpeg/lanczos and caller-supplied-upscaler image paths run anywhere
+-ffmpeg does; cloud (Colab/Kaggle) is one deployment profile among
+-several, with its account rules unchanged when used.
++Standalone-first since the 2026-12-25 review (PLAN.md §9): video-only use
++has no sibling-package dependency.  The deprecated image shim loads the
++canonical ``manga_upscale`` package only when an image API is used; cloud
++(Colab/Kaggle) remains one deployment profile among several.
+ """
+ 
+ from . import drive, estimate, image_upscale, lint, model_probe, runbook
+@@ -49,12 +52,19 @@ from .encode import (
+     scale_factor_from_upscale_model,
+     smoke_encode,
+ )
+-from .image_upscale import build_image_upscale, make_cbz
+ from .model_probe import probe_model_bytes, probe_model_file
+ from .server import SLOT_NAME, VideoEnhancerSlot
+ 
+ __version__ = "0.1.0"
+ 
++
++def __getattr__(name):
++    """Lazily expose legacy image helpers without a video-package dependency."""
++    if name in ("build_image_upscale", "make_cbz"):
++        from . import image_upscale
++        return getattr(image_upscale, name)
++    raise AttributeError(name)
++
+ __all__ = [
+     "PRESET_TO_FFMPEG_ENCODER",
+     "SLOT_NAME",
+diff --git a/real-video-enhancer/real_video_enhancer/cli.py b/real-video-enhancer/real_video_enhancer/cli.py
+index 3e03280..eb8585a 100644
+--- a/real-video-enhancer/real_video_enhancer/cli.py
++++ b/real-video-enhancer/real_video_enhancer/cli.py
+@@ -24,10 +24,10 @@ Subcommands (all dry-run unless ``--execute`` is given):
+ * ``split -i IN --duration S -o DIR`` / ``concat`` — the two-GPU
+   chunk-parallel helpers: video-only ``-f segment`` split command, and
+   the lossless concat (+ original-media remux) commands.
+-* ``image -i IN -o OUT`` / ``images DIR -o OUTDIR`` — still-image
+-  upscaling for manga/manhwa (lanczos template or a caller's
+-  ``{input}/{output}`` upscaler command, tall-strip slicing, batch
+-  skip-if-verified + ``report.json`` + optional ``.cbz``).
++* ``image -i IN -o OUT`` / ``images DIR -o OUTDIR`` — **deprecated
++  compatibility** still-image commands.  Canonical manga/manhwa upscaling is
++  in the standalone ``manga-upscale`` package; these lazy shims require that
++  companion only when invoked.
+ * ``verify -i IN -o OUT [--scale N] [--fps-factor N]`` — probe both
+   files and assert the dimension/fps/duration contract.
+ 
+diff --git a/real-video-enhancer/real_video_enhancer/drive.py b/real-video-enhancer/real_video_enhancer/drive.py
+index 049b520..8ea79e6 100644
+--- a/real-video-enhancer/real_video_enhancer/drive.py
++++ b/real-video-enhancer/real_video_enhancer/drive.py
+@@ -584,6 +584,22 @@ class DriveThru:
+             strip = self._int_field(f, "strip_height", default=None)
+             if strip:
+                 job.fields["strip_height"] = strip
++            raw_overlap = f.get("overlap", 0)
++            if raw_overlap in (None, ""):
++                overlap = 0
++            else:
++                if isinstance(raw_overlap, bool):
++                    raise ValueError("overlap must be a non-negative integer")
++                try:
++                    overlap = int(raw_overlap)
++                except (TypeError, ValueError) as exc:
++                    raise ValueError(
++                        f"overlap must be a non-negative integer, got {raw_overlap!r}") from exc
++                if overlap < 0:
++                    raise ValueError("overlap must be a non-negative integer")
++            if strip and overlap >= strip:
++                raise ValueError("overlap must be smaller than strip_height")
++            job.fields["overlap"] = overlap
+             img_q = self._int_field(f, "image_quality", default=None)
+             if img_q is not None:
+                 if img_q > 100:
+@@ -847,6 +863,7 @@ class DriveThru:
+             job.src_path, str(dst), scale_factor=f["scale"],
+             ffmpeg=ffmpeg or "ffmpeg",
+             strip_height=f.get("strip_height"),
++            overlap=f.get("overlap", 0),
+             upscale_command=self.upscale_command,
+             input_height=input_height,
+             model=None if f.get("upscale_model") in (None, "none")
+diff --git a/real-video-enhancer/real_video_enhancer/image_upscale.py b/real-video-enhancer/real_video_enhancer/image_upscale.py
+index 7e96a31..f35ee17 100644
+--- a/real-video-enhancer/real_video_enhancer/image_upscale.py
++++ b/real-video-enhancer/real_video_enhancer/image_upscale.py
+@@ -1,327 +1,42 @@
+-"""Image upscaling template — manga pages and manhwa strips.
++"""Deprecated compatibility shim for the standalone ``manga_upscale`` package.
+ 
+-The RVE upscale models are still-image models applied per video frame,
+-so the same plan vocabulary (``upscale_model``, encoder presets aside)
+-covers single images. This module is the standalone image half of the
+-template: it builds the command lines, the caller decides whether to
+-run them (the CLI's ``image``/``images`` subcommands are the executors).
++Video encoding/upscaling remains in this package.  Manga/manhwa still-image
++implementation lives in the sibling ``manga-upscale/`` folder.  This module
++keeps old imports working without making ``real_video_enhancer`` depend on the
++sibling package for video-only use: the sibling is imported lazily, only when
++an image API is actually accessed.
+ 
+-Two upscaling paths, neither of which vendors a model:
+-
+-* **FFmpeg lanczos** (default): ``scale=iw*N:ih*N:flags=lanczos``.
+-  Always available wherever ffmpeg is, exact and testable — but it is a
+-  resize, not a learned upscale. Honest labelling matters: a 2×
+-  lanczos page is bigger, not restored.
+-* **Caller-supplied upscaler command**: a plan/CLI
+-  ``upscale_command`` template with ``{input}``/``{output}``
+-  placeholders, e.g.
+-  ``realesrgan-ncnn-vulkan -i {input} -o {output} -n anime`` or a
+-  waifu2x/Real-ESRGAN python invocation. The template stays agnostic
+-  about which learned upscaler the owner runs; the model *name* in a
+-  plan (AnimeJaNai, SPAN/Nomos, …) documents intent, the command is
+-  what actually runs. Templates may also carry a ``{model}``
+-  placeholder, substituted from the caller's validated model choice
+-  (drive-thru image jobs) — that is how a *specific* anime/manga/
+-  manhwa model reaches a fixed operator command per upload, without
+-  uploaders ever supplying command text.
+-
+-For manhwa — very tall colour strips, often 10k+ px — whole-image
+-upscaling is the documented OOM path (the same reason the video
+-runbook splits on disk/VRAM limits). :func:`build_image_upscale` with
+-``strip_height`` slices the image into horizontal bands (optionally
+-with ``overlap`` for learned upscalers, whose tile edges are trimmed
+-back off at stitch time), upscales each band, and stitches with an
+-ffmpeg ``vstack``. One B&W manga page and one manhwa episode are the
+-same batch shape: ``images`` walks a folder, skips outputs that
+-already exist (skip-if-verified, like redraw-harness), writes a
+-``report.json``, and can pack the results into a ``.cbz`` archive
+-(stdlib ``zipfile``).
+-
+-Boundary with ``redraw-harness/``: upscaling is a whole-image
+-operation. It must never be wired *inside* redraw's mask pipeline,
+-whose contract is byte-identical pixels outside the approved mask.
+-Run upscale as its own before/after step on the file, not inside a
+-mask repair.
++New code should import ``manga_upscale.image_upscale`` directly.
+ """
+-
+ from __future__ import annotations
+ 
+-import shlex
+-import zipfile
+-from dataclasses import dataclass, field
+-from pathlib import Path
+-
+-from .encode import scale_filter
+-
+-__all__ = [
+-    "IMAGE_EXTENSIONS",
+-    "IMAGE_OUTPUT_FORMATS",
+-    "ImageBuild",
+-    "slice_ranges",
+-    "build_image_upscale",
+-    "list_images",
+-    "make_cbz",
+-]
+-
+-#: Still-image inputs the batch walker recognises.
++# These small constant tables are needed by the video CLI/server parser at
++# import time.  They are values, not a second image implementation.
+ IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+-
+-#: Output formats the builders can emit (``.cbz`` via :func:`make_cbz`).
+ IMAGE_OUTPUT_FORMATS = ("png", "webp", "jpg", "jpeg")
+ 
+-_SUFFIX_FORMAT = {".png": "png", ".webp": "webp", ".jpg": "jpg",
+-                  ".jpeg": "jpg"}
+-
+-
+-@dataclass
+-class ImageBuild:
+-    """The command sequence that turns one input image into the output."""
+-
+-    commands: list[list[str]]
+-    output: str
+-    scale_factor: int | None
+-    warnings: list[str] = field(default_factory=list)
+-    intermediates: list[str] = field(default_factory=list)
+-
+-    @property
+-    def command_lines(self) -> list[str]:
+-        return [shlex.join(argv) for argv in self.commands]
+-
+-
+-def _format_args(output_path: str, quality=None) -> list[str]:
+-    fmt = _SUFFIX_FORMAT.get(Path(output_path).suffix.lower(), "png")
+-    if fmt == "webp":
+-        if quality is None:
+-            return ["-c:v", "libwebp", "-lossless", "1"]
+-        return ["-c:v", "libwebp", "-quality", str(quality)]
+-    if fmt == "jpg":
+-        if quality is None:
+-            return ["-q:v", "3"]
+-        # Percent -> ffmpeg mjpeg qscale (1 best .. 31 worst).
+-        q = max(1, min(31, round(1 + (100 - quality) * 0.30)))
+-        return ["-q:v", str(q)]
+-    return ["-c:v", "png"]
+-
+-
+-def _ffmpeg_scale_command(ffmpeg, src, dst, scale_factor,
+-                          quality=None) -> list[str]:
+-    argv = [str(ffmpeg), "-y", "-i", str(src)]
+-    vf = scale_filter(scale_factor)
+-    if vf:
+-        argv += ["-vf", vf]
+-    argv += _format_args(str(dst), quality)
+-    argv += [str(dst)]
+-    return argv
+-
+-
+-def _template_command(template: str, src, dst, model=None) -> list[str]:
+-    if "{input}" not in template or "{output}" not in template:
+-        raise ValueError(
+-            "upscale_command template must contain {input} and {output} "
+-            f"placeholders, got: {template!r}")
+-    if "{model}" in template and not model:
+-        raise ValueError(
+-            "upscale_command template contains {model} but no model was "
+-            "supplied (pass model= / --upscale-model, or a drive-thru "
+-            "upscale_model field)")
+-    argv = []
+-    for token in shlex.split(template):
+-        argv.append(token.replace("{input}", str(src))
+-                    .replace("{output}", str(dst))
+-                    .replace("{model}", str(model or "")))
+-    return argv
+-
+-
+-def _upscale_one(ffmpeg, src, dst, scale_factor, upscale_command,
+-                 model=None, quality=None):
+-    if upscale_command:
+-        return _template_command(upscale_command, src, dst, model=model)
+-    return _ffmpeg_scale_command(ffmpeg, src, dst, scale_factor,
+-                                 quality=quality)
+-
+-
+-def slice_ranges(height: int, strip_height: int,
+-                 overlap: int = 0) -> list[tuple[int, int]]:
+-    """Horizontal ``(y, slice_height)`` bands covering *height* pixels.
+-
+-    Bands step by ``strip_height - overlap`` so neighbours share
+-    *overlap* rows (context for learned upscalers; trimmed again at
+-    stitch time). The last band may be shorter.
+-    """
+-    height, strip_height, overlap = int(height), int(strip_height), int(overlap)
+-    if height <= 0:
+-        raise ValueError(f"height must be positive, got {height}")
+-    if strip_height <= 0:
+-        raise ValueError(f"strip_height must be positive, got {strip_height}")
+-    if overlap < 0 or overlap >= strip_height:
+-        raise ValueError(
+-            f"overlap must be in [0, strip_height), got {overlap} "
+-            f"for strip_height {strip_height}")
+-    ranges: list[tuple[int, int]] = []
+-    step = strip_height - overlap
+-    y = 0
+-    while y < height:
+-        h = min(strip_height, height - y)
+-        ranges.append((y, h))
+-        if y + h >= height:
+-            break
+-        y += step
+-    return ranges
+-
++__all__ = [
++    "IMAGE_EXTENSIONS", "IMAGE_OUTPUT_FORMATS", "ImageBuild",
++    "slice_ranges", "build_image_upscale", "list_images", "make_cbz",
++]
+ 
+-def build_image_upscale(
+-    input_path: str,
+-    output_path: str,
+-    *,
+-    scale_factor=2,
+-    ffmpeg: str = "ffmpeg",
+-    strip_height: int | None = None,
+-    overlap: int = 0,
+-    upscale_command: str | None = None,
+-    input_height: int | None = None,
+-    tile_dir: str | None = None,
+-    model: str | None = None,
+-    quality: int | None = None,
+-) -> ImageBuild:
+-    """Build the command sequence for one image upscale.
+ 
+-    Without ``strip_height`` this is a single command (ffmpeg lanczos
+-    or the caller's ``upscale_command`` template). With it, the image
+-    is sliced into bands of at most ``strip_height`` rows, each band
+-    is upscaled, and the results are stitched with ``vstack`` —
+-    ``input_height`` is required then (probe the file first; the CLI
+-    does). ``overlap`` rows are shared between bands and trimmed from
+-    the upscaled bands at stitch time. ``tile_dir`` defaults to
+-    ``<output stem>.tiles/`` beside the output. ``model`` fills a
+-    ``{model}`` placeholder in ``upscale_command`` (required when the
+-    template has one; ignored by the lanczos path). ``quality`` is an
+-    optional JPEG/WebP quality percent 1-100 (the VideoProc-style
+-    Image Quality slider); PNG ignores it (lossless).
+-    """
+-    warnings: list[str] = []
+-    if upscale_command and scale_factor is None:
+-        warnings.append(
+-            "upscale_command given without a scale factor; overlap "
+-            "trimming at stitch time assumes 2x — pass scale_factor "
+-            "to make the trim exact")
+-        scale_factor = 2
++def _target():
+     try:
+-        factor = int(scale_factor) if scale_factor is not None else None
+-    except (TypeError, ValueError):
+-        factor = None
+-    if quality is not None:
+-        try:
+-            quality = int(quality)
+-        except (TypeError, ValueError):
+-            raise ValueError(
+-                f"quality must be an integer percent 1-100, got {quality!r}")
+-        if not 1 <= quality <= 100:
+-            raise ValueError(
+-                f"quality must be between 1 and 100, got {quality}")
+-        out_fmt = _SUFFIX_FORMAT.get(
+-            Path(output_path).suffix.lower(), "png")
+-        if out_fmt == "png":
+-            warnings.append(
+-                "image quality % applies to JPEG/WebP only; PNG "
+-                "output is lossless — quality ignored")
+-        elif upscale_command:
+-            warnings.append(
+-                "image quality % applies to the template FFmpeg "
+-                "path only; the operator upscale command controls "
+-                "its own output encoding — quality ignored")
+-
+-    if not strip_height:
+-        return ImageBuild(
+-            commands=[_upscale_one(ffmpeg, input_path, output_path,
+-                                   factor, upscale_command, model=model,
+-                                   quality=quality)],
+-            output=str(output_path), scale_factor=factor,
+-            warnings=warnings)
+-
+-    if input_height is None:
+-        raise ValueError(
+-            "strip_height needs input_height (probe the image first "
+-            "so the bands can be planned)")
+-    ranges = slice_ranges(int(input_height), int(strip_height), int(overlap))
+-    if len(ranges) == 1:
+-        return ImageBuild(
+-            commands=[_upscale_one(ffmpeg, input_path, output_path,
+-                                   factor, upscale_command, model=model,
+-                                   quality=quality)],
+-            output=str(output_path), scale_factor=factor,
+-            warnings=warnings)
+-
+-    stem = Path(output_path).stem
+-    out_suffix = Path(output_path).suffix.lower() \
+-        if Path(output_path).suffix.lower() in _SUFFIX_FORMAT else ".png"
+-    tiles = Path(tile_dir) if tile_dir else \
+-        Path(output_path).parent / f"{stem}.tiles"
+-    commands: list[list[str]] = []
+-    intermediates: list[str] = []
+-    upscaled: list[str] = []
+-    for index, (y, h) in enumerate(ranges):
+-        tile_in = tiles / f"{stem}.tile{index}.src.png"
+-        tile_out = tiles / f"{stem}.tile{index}.up{out_suffix}"
+-        intermediates += [str(tile_in), str(tile_out)]
+-        upscaled.append(str(tile_out))
+-        commands.append([str(ffmpeg), "-y", "-i", str(input_path),
+-                         "-vf", f"crop=iw:{h}:0:{y}",
+-                         "-c:v", "png", str(tile_in)])
+-        commands.append(_upscale_one(ffmpeg, tile_in, tile_out,
+-                                     factor, upscale_command, model=model,
+-                                     quality=quality))
+-
+-    # Stitch: trim the shared overlap back off upscaled bands, then stack.
+-    filter_parts: list[str] = []
+-    labels: list[str] = []
+-    for index, ((_y, h), _path) in enumerate(zip(ranges, upscaled)):
+-        trim_top = int(overlap) * factor if index > 0 and factor else 0
+-        trim_bottom = int(overlap) * factor \
+-            if index < len(ranges) - 1 and factor else 0
+-        up_h = h * factor if factor else h
+-        if trim_top + trim_bottom >= up_h:
+-            warnings.append(
+-                f"tile {index} ({h}px) is too short for its {overlap}px "
+-                "overlap trim; leaving it untrimmed (possible seam)")
+-            trim_top = trim_bottom = 0
+-        label = f"v{index}"
+-        if trim_top or trim_bottom:
+-            keep = up_h - trim_top - trim_bottom
+-            filter_parts.append(
+-                f"[{index}:v]crop=iw:{keep}:0:{trim_top}[{label}]")
+-        else:
+-            filter_parts.append(f"[{index}:v]copy[{label}]")
+-        labels.append(f"[{label}]")
+-    filter_parts.append(
+-        "".join(labels) + f"vstack=inputs={len(upscaled)}[vout]")
+-
+-    stitch = [str(ffmpeg), "-y"]
+-    for path in upscaled:
+-        stitch += ["-i", path]
+-    stitch += ["-filter_complex", ";".join(filter_parts),
+-               "-map", "[vout]"]
+-    stitch += _format_args(str(output_path), quality)
+-    stitch += [str(output_path)]
+-    commands.append(stitch)
+-    return ImageBuild(commands=commands, output=str(output_path),
+-                      scale_factor=factor, warnings=warnings,
+-                      intermediates=intermediates)
+-
+-
+-def list_images(input_dir) -> list[Path]:
+-    """Sorted still-image files directly inside *input_dir*."""
+-    directory = Path(input_dir)
+-    return sorted(
+-        p for p in directory.iterdir()
+-        if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+-
+-
+-def make_cbz(pages, output_path) -> Path:
+-    """Pack page files into a ``.cbz`` (zip) archive, names sorted."""
+-    out = Path(output_path)
+-    out.parent.mkdir(parents=True, exist_ok=True)
+-    ordered = sorted((Path(p) for p in pages), key=lambda p: p.name)
+-    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+-        for page in ordered:
+-            zf.write(page, arcname=page.name)
+-    return out
++        from manga_upscale import image_upscale as target
++    except ModuleNotFoundError as exc:
++        if exc.name and not (exc.name == "manga_upscale"
++                             or exc.name.startswith("manga_upscale.")):
++            raise
++        raise ImportError(
++            "legacy real_video_enhancer image APIs require the standalone "
++            "manga-upscale companion; install manga-upscale/ or use "
++            "manga_upscale.image_upscale directly"
++        ) from exc
++    return target
++
++
++def __getattr__(name):
++    if name in __all__:
++        return getattr(_target(), name)
++    raise AttributeError(name)
+diff --git a/real-video-enhancer/real_video_enhancer/lint.py b/real-video-enhancer/real_video_enhancer/lint.py
+index 6993066..b08687a 100644
+--- a/real-video-enhancer/real_video_enhancer/lint.py
++++ b/real-video-enhancer/real_video_enhancer/lint.py
+@@ -1,6 +1,9 @@
+-"""Check a render plan against the REAL-Video-Enhancer runbook's own facts.
++"""Check a video render plan against the RVE runbook's own facts.
+ 
+-A plan is a small JSON document describing one render: the backend, the
++Image-mode plans are delegated lazily to the standalone ``manga_upscale``
++linter.  Video encoding, interpolation, and frame generation remain here.
++
++A video plan is a small JSON document describing one render: the backend, the
+ encoder presets, the models, the interpolation factor and the scene-detect
+ settings. This linter checks it against the verified enums in ``runbook.py``
+ so a wrong preset or an unknown model filename is caught *before* a Colab or
+@@ -62,7 +65,22 @@ class Finding:
+ 
+ 
+ def lint(plan: dict) -> list[Finding]:
+-    """Check *plan* and return every finding."""
++    """Check *plan* and return every finding.
++
++    Image plans are delegated lazily to the standalone manga-upscale
++    linter.  Video plans never import that companion package.
++    """
++    if isinstance(plan, dict) and str(plan.get("mode") or "video").lower() == "image":
++        try:
++            from manga_upscale.lint import lint as image_lint
++        except ModuleNotFoundError as exc:
++            if exc.name and not (exc.name == "manga_upscale"
++                                 or exc.name.startswith("manga_upscale.")):
++                raise
++            return [Finding(
++                "error", "image-package-missing",
++                "image plans require the standalone manga-upscale companion")]
++        return image_lint(plan)
+     findings: list[Finding] = []
+     if not isinstance(plan, dict):
+         return [Finding("error", "plan-not-an-object",
+diff --git a/real-video-enhancer/real_video_enhancer/server.py b/real-video-enhancer/real_video_enhancer/server.py
+index 1e740f3..ec096bd 100644
+--- a/real-video-enhancer/real_video_enhancer/server.py
++++ b/real-video-enhancer/real_video_enhancer/server.py
+@@ -256,10 +256,12 @@ process uploads on this slot's host (see PLAN.md §10).</div>
+  <label>Image output format (image uploads)</label><select id="driveFormat" data-descout="driveFormatDesc">
+    <option data-desc="PNG — lossless, biggest files, keeps transparency. Best for: manga pages and art masters.">png</option>
+    <option data-desc="WebP — modern format, small files at good quality (lossless unless Image quality below 100 is set). Best for: webtoons and web delivery.">webp</option>
+-   <option data-desc="JPEG — smallest, most compatible, no transparency, artifacts at low quality. Best for: photos and sharing.">jpg</option></select>
++   <option data-desc="JPEG — smallest, most compatible, no transparency, artifacts at low quality. Best for: photos and sharing.">jpg</option>
++   <option data-desc="JPEG — explicit .jpeg output extension.">jpeg</option></select>
+  <div id="driveFormatDesc" class="hint">PNG — lossless, biggest files, keeps transparency. Best for: manga pages and art masters.</div>
+  <label>Image quality % (JPEG/WebP only, 1-100 like VideoProc's Image Quality slider; blank = template default, PNG is lossless)</label><input id="driveImageQuality" type="number" min="1" max="100" placeholder="default">
+  <label>Strip height px (tall manhwa strips: slice into bands and stitch back; blank = whole image at once)</label><input id="driveStripHeight" type="number" min="0" placeholder="auto (no slicing)">
++ <label>Overlap rows (shared image-strip context, trimmed at stitch; video interpolation is separate)</label><input id="driveOverlap" type="number" min="0" value="0" placeholder="0">
+  </div>
+  <div><button id="driveBtn">Upload &amp; process</button></div>
+  <label>Progress</label>
+@@ -513,6 +515,8 @@ $d("driveBtn").onclick=async()=>{
+   }else{
+     const sh=$d("driveStripHeight").value.trim();
+     if(sh)fd.append("strip_height",sh);
++    const overlap=$d("driveOverlap").value.trim();
++    if(sh && overlap)fd.append("overlap",overlap);
+     const iq=$d("driveImageQuality").value.trim();
+     if(iq)fd.append("image_quality",iq);
+   }
+@@ -679,7 +683,26 @@ def _presets_payload() -> dict:
+         "preset_to_ffmpeg_encoder": dict(enc.PRESET_TO_FFMPEG_ENCODER),
+         "model_releases_url": runbook.MODEL_RELEASES_URL,
+         "modes": list(lint_mod.MODES),
++        "content_types": list(runbook.CONTENT_TYPES),
+         "image_output_formats": list(img.IMAGE_OUTPUT_FORMATS),
++        "scale_values": [1, 2, 3, 4],
++        "image_quality_range": {"min": 1, "max": 100},
++        # Shared video/manga contract keys.  Video-only capabilities are
++        # explicit here so the twin checker can verify that manga does not
++        # inherit them accidentally.
++        "capabilities": {
++            "still_image_upscale": True,
++            "strip_slicing": True,
++            "strip_overlap": True,
++            "upload_download": True,
++            "dry_run_build": True,
++            "operator_upscale_command": True,
++            "token_auth": True,
++            "cors": True,
++            "batch_cbz": True,
++            "video_encoding": True,
++            "video_interpolation": True,
++        },
+         # Bring-your-own model file check (default stays open-source):
+         # formats this workflow can consume vs proprietary-locked ones.
+         "model_probe": {
+diff --git a/real-video-enhancer/tests/test_drive_thru.py b/real-video-enhancer/tests/test_drive_thru.py
+index 80b028b..114b71a 100644
+--- a/real-video-enhancer/tests/test_drive_thru.py
++++ b/real-video-enhancer/tests/test_drive_thru.py
+@@ -168,7 +168,7 @@ class TestDriveValidation(SlotFixture):
+         # image uploads (tall manhwa strip slicing).
+         status, payload = post_job(
+             self.base, {"scale": "2", "strip_height": "800",
+-                        "image_quality": "90",
++                        "overlap": "64", "image_quality": "90",
+                         "format": "jpg"}, "page.png", b"x" * 64)
+         self.assertEqual(status, 201, payload)
+         self.assertEqual(payload["kind"], "image")
+@@ -177,7 +177,13 @@ class TestDriveValidation(SlotFixture):
+         self.assertEqual(status, 200)
+         fields = json.loads(raw)["fields"]
+         self.assertEqual(fields["strip_height"], 800)
++        self.assertEqual(fields["overlap"], 64)
+         self.assertEqual(fields["image_quality"], 90)
++        status, payload = post_job(
++            self.base, {"strip_height": "800", "overlap": "800"},
++            "page.png", b"x" * 64)
++        self.assertEqual(status, 400)
++        self.assertIn("smaller than strip_height", payload["error"])
+ 
+     def test_interpolation_without_backend_refused(self):
+         status, payload = post_job(
+@@ -482,7 +488,8 @@ class TestDriveThruLive(SlotFixture):
+ 
+     def test_image_drive_thru_roundtrip(self):
+         status, payload = post_job(
+-            self.base, {"scale": "2", "format": "png"},
++            self.base, {"scale": "2", "format": "png",
++                        "strip_height": "100", "overlap": "10"},
+             "page.png", self.page.read_bytes())
+         self.assertEqual(status, 201, payload)
+         self.assertEqual(payload["kind"], "image")
+@@ -506,6 +513,12 @@ class TestDrivePickingUX(SlotFixture):
+         self.assertEqual(status, 200)
+         payload = json.loads(raw)
+         self.assertIs(payload["learned_models_runnable"], False)
++        for key in ("content_types", "scale_values", "image_quality_range",
++                    "capabilities"):
++            self.assertIn(key, payload)
++        self.assertEqual(payload["scale_values"], [1, 2, 3, 4])
++        self.assertTrue(payload["capabilities"]["strip_overlap"])
++        self.assertTrue(payload["capabilities"]["video_interpolation"])
+ 
+     def test_page_has_profiles_followers_and_templates(self):
+         status, _h, raw = http(self.base, "GET", "/")
+@@ -527,7 +540,7 @@ class TestDrivePickingUX(SlotFixture):
+                        "driveStageOrderDesc", "driveInterpModeDesc",
+                        "auto-detected from this slot",
+                        "free_disk_gb_auto",
+-                       "driveStripHeight", "driveFileHint",
++                       "driveStripHeight", "driveOverlap", "driveFileHint",
+                        "driveFormatDesc", "driveImageQuality",
+                        "checkDriveFileType", "driveTemplate",
+                        "Picture template only processes pictures",
+diff --git a/real-video-enhancer/tests/test_image_upscale.py b/real-video-enhancer/tests/test_image_upscale.py
+index 0e9f0f2..151d2f3 100644
+--- a/real-video-enhancer/tests/test_image_upscale.py
++++ b/real-video-enhancer/tests/test_image_upscale.py
+@@ -177,10 +177,11 @@ class TestBuildImageUpscale(unittest.TestCase):
+         # 2400px @800/64 → bands at y=0,736,1472,2208 (4 slices).
+         self.assertEqual(len(build.commands), 9)
+         stitch = " ".join(build.commands[-1])
+-        # 64 shared rows x2 = 128 trimmed from each interior edge:
+-        # tile0 keeps 1600-128, middle tiles keep 1600-256, last 384-128.
+-        self.assertIn("crop=iw:1472:0:0", stitch)
+-        self.assertIn("crop=iw:1344:0:128", stitch)
++        # Shared context is trimmed from later bands, not from both edges:
++        # tile0 contributes all 800 rows; tiles 1/2 contribute 736 rows each;
++        # the last contributes 128 rows.  Total = 2400 rows (4800 at 2x).
++        self.assertIn("[0:v]copy[v0]", stitch)
++        self.assertEqual(stitch.count("crop=iw:1472:0:128"), 2)
+         self.assertIn("crop=iw:256:0:128", stitch)
+         for warning in build.warnings:
+             self.assertNotIn("too short", warning)
+diff --git a/real-video-enhancer/twin_features.json b/real-video-enhancer/twin_features.json
+new file mode 100644
+index 0000000..32edec6
+--- /dev/null
++++ b/real-video-enhancer/twin_features.json
+@@ -0,0 +1,157 @@
++{
++  "schema_version": 1,
++  "shared_features": [
++    {
++      "id": "scale",
++      "api_key": "scale_values",
++      "comparison": "equal",
++      "video_ui": ["driveScale"],
++      "manga_ui": ["driveScale"],
++      "adaptation": "Keep the same 1-4 magnification range. Frame interpolation factor is a separate video-only control."
++    },
++    {
++      "id": "content_types",
++      "api_key": "content_types",
++      "comparison": "manga_subset_video",
++      "video_ui": ["driveContent"],
++      "manga_ui": ["driveContent"],
++      "adaptation": "Manga offers auto/manga/manhwa. RVE may additionally offer anime/live-action for video; do not add those to manga."
++    },
++    {
++      "id": "upscale_models",
++      "api_key": "upscale_models",
++      "comparison": "manga_subset_video",
++      "video_ui": ["driveUpscaleModel"],
++      "manga_ui": ["driveUpscaleModel"],
++      "adaptation": "The still-image catalog is a subset of RVE's catalog. Video-only models stay in RVE; learned choices require an operator backend."
++    },
++    {
++      "id": "image_formats",
++      "api_key": "image_output_formats",
++      "comparison": "equal",
++      "video_ui": ["driveFormat"],
++      "manga_ui": ["driveFormat"],
++      "adaptation": "Share PNG/WebP/JPEG still-image formats only. MKV/MP4 and other video containers remain RVE-only."
++    },
++    {
++      "id": "image_quality",
++      "api_key": "image_quality_range",
++      "comparison": "equal",
++      "video_ui": ["driveImageQuality"],
++      "manga_ui": ["driveImageQuality"],
++      "adaptation": "This is image-quality percent, not RVE's video encoding quality tier. PNG remains lossless."
++    },
++    {
++      "id": "strip_slicing",
++      "api_key": "capabilities.strip_slicing",
++      "comparison": "equal",
++      "video_ui": ["driveStripHeight"],
++      "manga_ui": ["driveStripHeight"],
++      "adaptation": "Both image paths can slice tall still images. Video chunk splitting is a different feature and is not copied."
++    },
++    {
++      "id": "strip_overlap",
++      "api_key": "capabilities.strip_overlap",
++      "comparison": "equal",
++      "video_ui": ["driveOverlap"],
++      "manga_ui": ["driveOverlap"],
++      "adaptation": "Overlap is shared image-strip context, not frame interpolation or video overlap."
++    },
++    {
++      "id": "upload_download",
++      "api_key": "capabilities.upload_download",
++      "comparison": "equal",
++      "video_ui": ["driveFile", "driveBtn", "driveDl"],
++      "manga_ui": ["driveFile", "driveBtn", "driveDl"],
++      "adaptation": "Both slots provide explicit upload/process/download flows, with different job protocols and media types."
++    },
++    {
++      "id": "dry_run_build",
++      "api_key": "capabilities.dry_run_build",
++      "comparison": "equal",
++      "video_ui": ["lintBtn", "buildBtn"],
++      "manga_ui": ["buildBtn"],
++      "adaptation": "RVE also has a video plan builder. Manga provides a still-image command preview; neither preview executes by itself."
++    },
++    {
++      "id": "operator_backend",
++      "api_key": "capabilities.operator_upscale_command",
++      "comparison": "equal",
++      "video_ui": ["driveModelHint"],
++      "manga_ui": ["driveModelHint"],
++      "adaptation": "Learned models are operator-configured in both slots. Never accept command text or weights from a browser caller."
++    },
++    {
++      "id": "token_auth",
++      "api_key": "capabilities.token_auth",
++      "comparison": "equal",
++      "video_ui": ["token"],
++      "manga_ui": ["token"],
++      "adaptation": "Keep the same optional-token UX, but use each slot's own token header."
++    },
++    {
++      "id": "cors",
++      "api_key": "capabilities.cors",
++      "comparison": "equal",
++      "video_ui": [],
++      "manga_ui": [],
++      "adaptation": "CORS is a shared transport contract; header names and origins remain slot-specific."
++    },
++    {
++      "id": "batch_cbz",
++      "api_key": "capabilities.batch_cbz",
++      "comparison": "equal",
++      "video_ui": [],
++      "manga_ui": [],
++      "adaptation": "Batch folder processing and CBZ packing are shared still-image CLI capabilities, not a video job-queue feature."
++    }
++  ],
++  "domain_exclusions": {
++    "manga_ui_ids": [
++      "driveInterpMode",
++      "driveInterpFactor",
++      "driveStageOrder",
++      "video_encoder",
++      "audio_encoder",
++      "subtitle_encoder",
++      "interpolate_model",
++      "interpolate_factor",
++      "driveQuality",
++      "modelProbeBtn",
++      "driveModelSource"
++    ],
++    "manga_api_keys": [
++      "interpolate_models",
++      "interpolate_modes_labeled",
++      "video_encoder_presets",
++      "audio_encoder_presets",
++      "subtitle_encoder_presets",
++      "quality_tiers_labeled",
++      "stage_orders_labeled",
++      "model_probe"
++    ],
++    "domain_capabilities": {
++      "video": {
++        "video_encoding": true,
++        "video_interpolation": true
++      },
++      "manga": {
++        "video_encoding": false,
++        "video_interpolation": false
++      }
++    },
++    "video_only_features": [
++      "video encoding presets",
++      "audio/subtitle presets",
++      "frame interpolation",
++      "interpolation stage order",
++      "video scene detection",
++      "video quality tiers"
++    ],
++    "manga_only_adaptations": [
++      "manga/manhwa content recommendations",
++      "still-image CBZ packaging",
++      "nh-dw still-image slot contract"
++    ]
++  }
++}
