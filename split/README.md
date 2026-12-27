@@ -31,26 +31,45 @@ that references both.
 
 ---
 
+## Why did some files look like they needed a rebase (and others didn't)?
+
+**Neither does — they are already merged.** Every file in the source patch that
+*targets an existing file* is already 100% present on `HEAD`, except the video
+deltas which are genuinely pending. Measured against the current tree:
+
+| File group | Added lines already present | Verdict |
+|---|---|---|
+| `koboldcpp.py`, `kcpp_agent.py`, `library-app/*` | 100% | already merged |
+| `manga-translator/*` | 100% | already merged |
+| `README.md`, `python-security.yml`, `tests/test_security_regressions.py` | 100% | already merged |
+| `real-video-enhancer/*` (video delta) | ~0–20% | **pending** |
+| `manga-upscale/*`, `twin_sync`, `real-video-enhancer/TWIN.md` | absent (new files) | **pending** |
+
+A plain `git apply --check` fails on `manga-translator/*` (and on `library-app/*`)
+only because the surrounding lines **drifted** after the patch was captured — not
+because content is missing. `git apply --3way` merges them and produces **zero
+diff**, which proves the changes are already on the branch. So `03b` was
+misclassified as "needs rebase"; it is actually **already applied**, exactly like
+`librarian`.
+
+---
+
 ## Output patches (in `patches/`)
 
-| # | Patch | Concern | Files | Lines | Applies to `HEAD`? |
+| # | Patch | Concern | Files | Lines | Status vs `HEAD` |
 |---|---|---|---|---|---|
-| 01 | `01-shared-twin-sync.patch` | shared prereq | 3 | 406 | ✅ clean |
-| 02 | `02-video-upscale-interp-encode.patch` | **video** | 15 | 1118 | ✅ clean |
-| 03a | `03a-manga-upscale-package.patch` | **manga** (new pkg) | 26 | 3823 | ✅ clean |
-| 03b | `03b-manga-translator-integration.patch` | **manga** (translator) | 4 | 1894 | ⚠️ conflicts* |
-| 04 | `04-colab-and-readme-integration.patch` | glue (both) | 2 | 213 | ⚠️ conflicts† |
-| 05a | `05a-already-merged-security-tests.patch` | security (merged) | 2 | 827 | ℹ️ already in tree |
+| 01 | `01-shared-twin-sync.patch` | shared prereq | 3 | 406 | ✅ new — applies clean |
+| 02 | `02-video-upscale-interp-encode.patch` | **video** | 15 | 1118 | ✅ pending delta — applies clean |
+| 03a | `03a-manga-upscale-package.patch` | **manga** (new pkg) | 26 | 3823 | ✅ new — applies clean |
+| 04 | `04-colab-and-readme-integration.patch` | glue (both) | 2 | 213 | ⚠️ partial (see below) |
+| 05a | `05a-already-merged-security-tests.patch` | security | 2 | 827 | ℹ️ already merged |
 | 05b | `05b-security-hardening-and-library.patch` | security + library | 5 | 2573 | ℹ️ already merged |
+| 05c | `05c-already-merged-manga-translator.patch` | manga (translator) | 4 | 1894 | ℹ️ already merged |
 
-\* the current `manga-translator/*` files have moved on since the patch base, so
-these hunks need a rebase onto today's `manga-translator/`.
-† `README.md` / `colab.ipynb` also moved on; and the Colab cell itself mixes the
-two features (see below).
-
-`05a`/`05b` are supplied **for provenance only** — their content is already on
-`HEAD` (`read_chunked_body`, `tests/test_security_regressions.py`,
-`python-security.yml` are all present). They are *not* part of video or manga.
+Only `01`, `02`, and `03a` are genuinely pending; `05a/b/c` are supplied **for
+provenance only** (their content is already on `HEAD`). `04` is partial: the
+`README.md` hunks are already merged, while the Colab cells carry the new
+video/manga slots — and the notebook mixes both features.
 
 ---
 
@@ -61,9 +80,9 @@ two features (see below).
 - optional: the *video* Colab cell (see note below)
 
 **PR B — Manga (upscaling + encoding)**
-- `patches/03a-manga-upscale-package.patch`
-- `patches/03b-manga-translator-integration.patch` (rebase first)
+- `patches/03a-manga-upscale-package.patch` (the only pending manga code)
 - the *manga* Colab cells
+  (`manga-translator/*` needs no patch — it is already on `HEAD`)
 
 **Prerequisite for both (tiny, merge first or fold into either):**
 - `patches/01-shared-twin-sync.patch` — `tools/twin_sync.py` +
@@ -96,6 +115,8 @@ at the edges:
 ## Verification done while splitting
 
 - `git apply --check` per patch (results in the table above).
+- `git apply --3way` on the already-merged files → **zero diff** (proof they are
+  already applied, not merely context-drift).
 - `python -m py_compile` on both packages — clean.
 - `manga-upscale` unit tests: **30 passed** (5 live/packaging deselected).
 - `real-video-enhancer` unit tests: **220 passed** (16 live/smoke deselected).

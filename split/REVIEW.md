@@ -153,6 +153,9 @@ own workflows already do this).
 - **Video PR:** ship it; address (1) shared-logic duplication and (2) the
   "generation" wording. No blocking correctness issues.
 - **Manga PR:** ship it; address (1) CORS allowlist and (4) Colab branch-ref
-  before merge. Rebase `03b` onto today's `manga-translator/`.
+  before merge. (`manga-translator/*` is **already merged** on `HEAD` — 100% of
+  its added lines are present, same as `library-app/*`; no rebase is needed. The
+  plain-apply "conflict" is only line-context drift — `git apply --3way` merges it
+  to a zero diff.)
 - **Split hygiene:** de-duplicate `twin_features.json` / `manhwa-strip-2x.json`
   and un-couple the Colab cells so the two PRs are truly independent.

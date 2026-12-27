@@ -46,10 +46,10 @@
 | `03a-manga-package` | manga | `manga-upscale/tests/test_packaging.py` | +47/-0 | new |
 | `03a-manga-package` | manga | `manga-upscale/tests/test_server.py` | +251/-0 | new |
 | `03a-manga-package` | manga | `manga-upscale/twin_features.json` | +157/-0 | new |
-| `03b-manga-translator` | manga | `manga-translator/README.md` | +35/-18 | mod |
-| `03b-manga-translator` | manga | `manga-translator/tests/test_webui.py` | +377/-13 | mod |
-| `03b-manga-translator` | manga | `manga-translator/translate.py` | +71/-1 | mod |
-| `03b-manga-translator` | manga | `manga-translator/webui.py` | +676/-156 | mod |
+| `05c-merged` | manga | `manga-translator/README.md` | +35/-18 | mod |
+| `05c-merged` | manga | `manga-translator/tests/test_webui.py` | +377/-13 | mod |
+| `05c-merged` | manga | `manga-translator/translate.py` | +71/-1 | mod |
+| `05c-merged` | manga | `manga-translator/webui.py` | +676/-156 | mod |
 | `04-integration` | integration | `README.md` | +4/-0 | mod |
 | `04-integration` | integration | `colab.ipynb` | +120/-18 | mod |
 | `05a-merged` | security | `.github/workflows/python-security.yml` | +69/-0 | new |
