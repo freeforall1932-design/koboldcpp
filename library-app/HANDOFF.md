@@ -130,6 +130,19 @@ print('colab.ipynb custom pieces intact')
 EOF
 ```
 
+## 2. What landed in this pass
+
+- `sorter.py` gained the **yes/no review loop** (`review` subcommand, `<bucket>/_ambiguous/`
+  groups, `Needs review` Mihon category, `review-answers.jsonl`) and an **HTTP slot**
+  (`serve`, port 5013, identity `LibrarySorter`) for nh-dw-2.0.
+- `librarian.prepare_image()` is now the single image-preparation path shared with the sorter
+  (448 px stays the indexer's policy, 1024 px the sorter's).
+- `NHDW_WIRING.md` is the combined briefing for the **sorter slot (5013)** and the
+  **upscaler slot (5012)** — one session wires both; `manga-picture-upscale/INTEGRATION.md`
+  points at it.
+- `manga-picture-upscale/` review fixed three defects (JSON body to `/api/upscale` now 400,
+  no second response after headers, batch output-name collisions for same-stem inputs).
+
 ## 2. Current state (as of this handoff)
 
 | Thing | Value |

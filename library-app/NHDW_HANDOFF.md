@@ -63,6 +63,20 @@ all N) → optional vector recall (one embeddings call; ranking local) → reran
 `Library Vision 8B (Library)` branch); keep **32768** when using delegated Task/`--jinja` tool
 loops or long `chat` sessions. The preset ships 32768 because Task mode needs it.
 
+## 2b. Two new slots the extension must wire (one session, both features)
+
+This repository now ships **two** HTTP slots for nh-dw-2.0, deliberately identical in shape:
+
+| Slot | Port | Identity | Job |
+|---|---|---|---|
+| `library-sorter` (`sorter.py serve`) | **5013** | `result: "LibrarySorter"` | sort a backup into Mihon categories, classify one picture, apply yes/no review answers |
+| `manga-picture-upscale` (`manga-picture-upscale-slot`) | **5012** | `result: "MangaPictureUpscale"` | still-image upscale, tall-strip slicing, batch/CBZ |
+
+`library-app/NHDW_WIRING.md` is the combined briefing: request/response fields, capability
+gating, the shared token/CORS/error contract, and one verification checklist that covers both.
+Wire both in a single session rather than one at a time — the ports, tokens and health checks are
+the only per-slot differences.
+
 ## 3. Parity checklist for `library.html`
 
 - OffscreenCanvas batches already resize to **≤448 px** — keep (contract §2 row 1).

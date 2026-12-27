@@ -562,3 +562,61 @@ honest about uncertainty instead of pretending a bigger model solves it.
 change, url-less keys, vision guard, upload downscaling, slug registry, learned-rule write-back.
 Librarian's 63 still pass; Pillow installed locally so nothing skips.
 
+## Review loop, the librarian/sorter compromise, and wiring both nh-dw features at once
+
+**Ask.** (1) Ambiguous items should stay in their bucket but in their own group, and the follow-up
+must be a plain yes/no question. (2) Does the sorter duplicate what `librarian.py` already does in
+the same slot — is there a reconcile or a compromise? (3) Review `manga-picture-upscale/` too and
+produce one briefing so the nh-dw-2.0 agent session wires *both* this feature and the upscaler
+together instead of going back and forth.
+
+**1. Yes/no review (implemented).** A guessed item is no longer just flagged:
+
+- media: the copy goes to `<bucket>/_ambiguous/<file>` (`<bucket>/<dim>/_ambiguous/` in tree
+  layout) — in its bucket, visibly unsettled; sidecar keeps the full decision;
+- Mihon: the entry keeps its decided category **and** gains `Needs review` (created on demand),
+  plus `<out>.review.jsonl` with one `question` per entry;
+- `sorter.py review` asks `Keep this in <bucket>? [Y/n]` per item (evidence printed above it),
+  then: **yes** → promote in place / drop the review membership; **no** → `_rejected/` (or
+  `--reject-bucket`) / remove *the order this run added* and use `Unsorted`. Pre-existing
+  memberships survive because the sort report says which order the run assigned.
+- Batch/unattended: `--yes`, `--no`, `--answers answers.jsonl`, `--dry-run`, `--limit`, and every
+  answer appended to `review-answers.jsonl`. Manifest and sidecars are rewritten on promotion.
+
+**2. The reconcile (answer + code).** The two tools do not overlap in state or purpose —
+identify vs decide — but they did duplicate *policy* in three places. Reconciled:
+
+| Overlap | Decision |
+|---|---|
+| Image prep | one function, `librarian.prepare_image(path, max_side, quality)`; the sorter's `prepare_image_item` delegates. 448 px stays the indexer's **policy**, 1024 px the sorter's; the code no longer differs, and the "Pillow missing -> send full-size" fallback is gone. |
+| Plumbing (endpoint probe, SSE chat, think strip, JSON extract, atomic write, model guard) | stays in `librarian.py`; `sorter.py` imports it (already did — now documented as the rule instead of an accident) |
+| Run order / one GPU | index (≤448 px, 5 images) → sort (1 image, 1024 px, cached) → upscale (separate slot). One endpoint, sequential, no shared cache exists to corrupt |
+
+Deliberately *not* merged: prompts (identify vs decide, plus the sorter's evidence/alternatives
+contract), caches (`index.json` vs `sort-cache.jsonl`), and Mihon write-back (the indexer never
+writes to a library). README gained a reconciliation table; MODEL.md a per-job budget table.
+
+**3. Upscale review + combined wiring.**
+
+- Reviewed `manga-picture-upscale/` (server, CLI, builders, UI). Three real defects fixed with
+  tests: `POST /api/upscale` answered a JSON body with **200 + `executed:false`** (a client could
+  believe the page was upscaled — now 400, plan belongs to `/api/build`); a failure after response
+  headers (including a mid-download `BrokenPipeError`) tried to write a second response (now
+  guarded); batch output names collided for `page.jpg` + `page.png` in one folder (now
+  `page.png` + `page.jpg.png`, stable across runs). Their suite went 38 → **40 tests, OK**.
+- Added the sorter's own slot — `sorter.py serve` on **5013**, identity `LibrarySorter`, token
+  `X-Library-Sorter-Token`, CORS/OPTIONS/error shape copied from the upscaler — with
+  `/api/extra/version`, `/api/health`, `/api/rules`, `/api/sort/mihon` (backup bytes, or a
+  dry-run JSON plan), `/api/classify` (one picture → decision + labels + question) and
+  `/api/sort/review` (answers in, reviewed backup out; idempotent when nothing is parked).
+- Wrote **`NHDW_WIRING.md`**: the single briefing for the extension session — both ports, both
+  health identities, capability flags that decide which buttons appear, the full field-level
+  contract for each route, the one user flow (sort → ask → review → restore → optional upscale),
+  and one verification checklist that covers both features in a single pass.
+- `manga-picture-upscale/INTEGRATION.md` and `library-app/NHDW_HANDOFF.md` now point at that
+  combined document and record the `/api/upscale` 400 change.
+
+**Tests.** `test_sorter.py` 62 -> **79** (review loop for media and Mihon, dry-run/answers-file/
+reject paths, slot health/auth/sort/dry-run/classify/review/idempotence, non-multipart refusal);
+`test_librarian.py` 63 unchanged; upscaler suite **40**. pyflakes clean on every touched file.
+

@@ -163,3 +163,26 @@ Sources: [Ai2 Molmo 3 announcement](https://huggingface.co/blog/allenai/molmo3),
 [N3D-VLM 3D-grounding comparison](https://arxiv.org/html/2512.16561),
 [Qwen3-VL technical report (grounding/3D sections)](https://aiskyeye.com/wp-content/uploads/2026/05/0402%E7%BB%84%E4%BC%9Aqwen3-vl.pdf).
 
+## One model endpoint, two jobs, two image budgets
+
+`librarian.py` and `sorter.py` share this preset and the same plumbing (endpoint probe, SSE chat
+calls, atomic writes, abliterated-model check) but ask different questions, so they must not
+share an image budget:
+
+| | librarian (index / find) | sorter (decide / file) |
+|---|---|---|
+| Pictures per request | up to **5** | **1** (a batch of 4–8 in mihon metadata mode, text only) |
+| Longest side | **≤448 px** — breadth wins, a page is only there to be recognised | **≤1024 px** (`--max-side`) — small text is the evidence (`manga_page` vs `comic_panel`, `stock_chart` vs `ui_screenshot`) |
+| Output tokens | 900 (index), 400–1600 (find) | ~200 (one decision) |
+| Failure policy | retry, then skip the picture | retry, then rules-only; never abort the run |
+
+The 448-px cap is a **policy of the indexer**, not a law of the vision front-end: it keeps a
+five-image request in the low thousands of tokens. The sorter sends one image and can afford
+4–5× the pixels. Both now call one function — `librarian.prepare_image()` — so there is a single
+shrink implementation and a single "Pillow missing" warning; only the number differs.
+
+Practical consequence on a free T4: run indexing at `CustomCtxSize = 16384` with ≤448 px uploads,
+then run the sorter with `--max-side 1024 --batch 4` (its own requests stay far below that
+window). Do not run both at once against one T4 — they queue behind the same model, and the
+sorter's perception cache makes a second pass free anyway.
+

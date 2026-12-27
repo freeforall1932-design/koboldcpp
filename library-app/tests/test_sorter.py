@@ -19,6 +19,9 @@ import sys
 import importlib.util
 import tempfile
 import threading
+import time
+import urllib.error
+import urllib.request
 import unittest
 import unittest.mock
 import zlib
@@ -1214,6 +1217,301 @@ class TestMihonRobustness(SorterTest):
         self.assertGreater(len(MockKobold.requests), calls)
         backup = sorter.MihonBackup(sorter.unwrap_backup(out.read_bytes())[0])
         self.assertIn("Series", {c.name for c in backup.categories})
+
+
+# --------------------------------------------------------------------------- #
+# review: ambiguous items keep their bucket, grouped, and ask one yes/no question
+# --------------------------------------------------------------------------- #
+
+AMBIGUOUS_META = json.dumps({"items": [{
+    "index": 1, "subject": "object", "dimension": "real_life", "content": "product_shot",
+    "nsfw": "safe", "tags": ["bezel"], "caption": "boxy thing", "confidence": 0.5,
+    "evidence": "only one corner is visible",
+    "alternatives": [{"subject": "scenery", "p": 0.45}]}]})
+
+
+class TestMediaReview(SorterTest):
+    def sort_ambiguous(self):
+        folder = self.dir / "in"
+        folder.mkdir()
+        (folder / "blurry.png").write_bytes(png_bytes(40, 40))
+        out = self.dir / "out"
+        rules = write_rules(self.dir / "rules.json", [
+            {"name": "Objects", "priority": 20, "any": {"subject": ["object"]}},
+            {"name": "Scenes", "priority": 10, "any": {"subject": ["scenery"]}},
+        ])
+        MockKobold.chat_content = AMBIGUOUS_META
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1", "--no-escalate"])
+        return out
+
+    def test_ambiguous_picture_keeps_its_bucket_in_its_own_group(self):
+        out = self.sort_ambiguous()
+        self.assertTrue((out / "Objects" / "_ambiguous" / "blurry.png").is_file())
+        self.assertFalse((out / "Objects" / "blurry.png").exists())
+        row = json.loads((out / sorter.REPORT_NAME).read_text().splitlines()[0])
+        self.assertTrue(row["needs_review"])
+        self.assertEqual(row["question"], "Keep this in Objects?")
+
+    def test_review_yes_promotes_the_picture_into_its_bucket(self):
+        out = self.sort_ambiguous()
+        with self.quiet():
+            self.run_sorter(["review", "--out", str(out), "--yes"])
+        self.assertTrue((out / "Objects" / "blurry.png").is_file())
+        self.assertFalse((out / "Objects" / "_ambiguous" / "blurry.png").exists())
+        manifest = [json.loads(line) for line
+                    in (out / sorter.MANIFEST_NAME).read_text().splitlines() if line.strip()]
+        self.assertEqual(Path(manifest[-1]["dest"]), out / "Objects" / "blurry.png")
+        answer = json.loads((out / sorter.REVIEW_MANIFEST).read_text().splitlines()[0])
+        self.assertTrue(answer["answer"])
+
+    def test_review_no_moves_the_picture_out_of_the_bucket(self):
+        out = self.sort_ambiguous()
+        with self.quiet():
+            self.run_sorter(["review", "--out", str(out), "--no"])
+        self.assertTrue((out / "_rejected" / "blurry.png").is_file())
+        self.assertFalse((out / "Objects" / "_ambiguous" / "blurry.png").exists())
+
+    def test_review_answers_file_is_per_file(self):
+        folder = self.dir / "in"
+        folder.mkdir()
+        (folder / "a.png").write_bytes(png_bytes(40, 40))
+        (folder / "b.png").write_bytes(png_bytes(41, 41))
+        out = self.dir / "out"
+        rules = write_rules(self.dir / "rules.json", [
+            {"name": "Objects", "priority": 20, "any": {"subject": ["object"]}}])
+        MockKobold.chat_content = AMBIGUOUS_META
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1", "--no-escalate"])
+        self.assertEqual(len(list((out / "Objects" / "_ambiguous").glob("*.png"))), 2)
+        answers = self.dir / "answers.jsonl"
+        answers.write_text(
+            json.dumps({"name": "a.png", "answer": True}) + "\n"
+            + json.dumps({"name": "b.png", "answer": False}) + "\n", encoding="utf-8")
+        with self.quiet():
+            self.run_sorter(["review", "--out", str(out), "--answers", str(answers),
+                             "--reject-bucket", "Triage"])
+        self.assertTrue((out / "Objects" / "a.png").is_file())
+        self.assertTrue((out / "Triage" / "b.png").is_file())
+
+    def test_dry_run_answers_nothing(self):
+        out = self.sort_ambiguous()
+        with self.quiet():
+            self.run_sorter(["review", "--out", str(out), "--yes", "--dry-run"])
+        self.assertTrue((out / "Objects" / "_ambiguous" / "blurry.png").is_file())
+        self.assertFalse((out / sorter.REVIEW_MANIFEST).exists())
+
+    def test_review_with_nothing_to_do_is_not_an_error(self):
+        out = self.dir / "out"
+        out.mkdir()
+        with self.quiet():
+            self.run_sorter(["review", "--out", str(out), "--yes"])
+
+
+class TestMihonReview(SorterTest):
+    def sorted_ambiguous(self):
+        mangas = [manga_bytes(url="m/1", title="Guessed Series", genres=["Drama"])]
+        blob, _proto = backup_bytes(mangas)
+        path = self.dir / "in.tachibk"
+        path.write_bytes(blob)
+        out = self.dir / "out.tachibk"
+        rules = write_rules(self.dir / "rules.json",
+                            [{"name": "Manga", "priority": 5, "any": {"genre": ["manga"]}}])
+        MockKobold.chat_content = json.dumps({"items": [{
+            "index": 1, "bucket": "Manga", "confidence": 0.62, "why": "serialised",
+            "alternatives": [{"bucket": "Doujinshi", "p": 0.58}]}]})
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "metadata",
+                             "--url", self.base, "--batch", "1"])
+        return out
+
+    def test_guessed_entry_lands_in_its_bucket_and_the_review_category(self):
+        out = self.sorted_ambiguous()
+        backup = sorter.MihonBackup(sorter.unwrap_backup(out.read_bytes())[0])
+        orders = {c.name: c.order for c in backup.categories}
+        self.assertIn("Needs review", orders)
+        self.assertIn(orders["Manga"], backup.mangas[0].categories)
+        self.assertIn(orders["Needs review"], backup.mangas[0].categories)
+        queue = json.loads((out.with_name(out.name + ".review.jsonl")).read_text()
+                           .splitlines()[0])
+        self.assertEqual(queue["question"], "Keep this in Manga?")
+
+    def test_review_yes_drops_the_review_membership(self):
+        out = self.sorted_ambiguous()
+        reviewed = self.dir / "reviewed.tachibk"
+        with self.quiet():
+            self.run_sorter(["review", "--backup", str(out), "--out", str(reviewed), "--yes"])
+        backup = sorter.MihonBackup(sorter.unwrap_backup(reviewed.read_bytes())[0])
+        orders = {c.name: c.order for c in backup.categories}
+        self.assertIn(orders["Manga"], backup.mangas[0].categories)
+        self.assertNotIn(orders["Needs review"], backup.mangas[0].categories)
+
+    def test_review_no_moves_the_entry_to_the_reject_bucket(self):
+        out = self.sorted_ambiguous()
+        reviewed = self.dir / "reviewed.tachibk"
+        with self.quiet():
+            self.run_sorter(["review", "--backup", str(out), "--out", str(reviewed),
+                             "--no", "--reject-bucket", "Unsorted"])
+        backup = sorter.MihonBackup(sorter.unwrap_backup(reviewed.read_bytes())[0])
+        orders = {c.name: c.order for c in backup.categories}
+        self.assertIn(orders["Unsorted"], backup.mangas[0].categories)
+        self.assertNotIn(orders["Manga"], backup.mangas[0].categories)
+        self.assertNotIn(orders["Needs review"], backup.mangas[0].categories)
+
+
+# --------------------------------------------------------------------------- #
+# HTTP slot (what nh-dw-2.0 actually talks to)
+# --------------------------------------------------------------------------- #
+
+class TestSlot(SorterTest):
+    """Start the real slot in-process on an ephemeral port and speak HTTP to it."""
+
+    def start_slot(self, token="s3cret", rules=None, media_rules=None):
+        args = sorter.build_parser().parse_args(
+            ["serve", "--host", "127.0.0.1", "--port", "0", "--token", token,
+             "--url", self.base] + (["--rules", str(rules)] if rules else [])
+            + (["--media-rules", str(media_rules)] if media_rules else []))
+        def run():
+            # the slot prints its banner once; keep it out of the test output
+            with contextlib.redirect_stdout(io.StringIO()):
+                sorter.cmd_serve(args)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        for _ in range(200):
+            port = getattr(args, "bound_port", None)
+            if port:
+                return port
+            time.sleep(0.02)
+        self.fail("slot did not start")
+
+    def call(self, port, path, data=None, token="s3cret", ctype=None):
+        headers = {}
+        if token is not None:
+            headers["X-Library-Sorter-Token"] = token
+        if ctype:
+            headers["Content-Type"] = ctype
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}", data=data,
+            method="POST" if data is not None else "GET", headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return response.status, dict(response.headers), response.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read()
+
+    @staticmethod
+    def multipart(fields=None, files=None, boundary="----test"):
+        chunks = []
+        for key, value in (fields or {}).items():
+            chunks.append(f"--{boundary}\r\nContent-Disposition: form-data; "
+                          f'name="{key}"\r\n\r\n{value}\r\n'.encode())
+        for name, filename, data in files or []:
+            chunks.append(f"--{boundary}\r\nContent-Disposition: form-data; "
+                          f'name="{name}"; filename="{filename}"\r\n'
+                          "Content-Type: application/octet-stream\r\n\r\n".encode())
+            chunks.append(data + b"\r\n")
+        chunks.append(f"--{boundary}--\r\n".encode())
+        return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+    def test_health_identifies_the_slot_and_its_capabilities(self):
+        port = self.start_slot()
+        status, _headers, body = self.call(port, "/api/extra/version")
+        self.assertEqual(status, 200)
+        health = json.loads(body)
+        self.assertEqual(health["result"], "LibrarySorter")
+        self.assertEqual(health["slot"], "library-sorter")
+        self.assertTrue(health["capabilities"]["sort_mihon_backup"])
+        self.assertFalse(health["capabilities"]["upscale"])
+        self.assertTrue(health["vision"])
+        self.assertIn("Manga", health["rules"]["buckets"])
+        self.assertEqual(health["rules"]["default_bucket"], "Unsorted")
+        self.assertIn("Manga & Comics", health["media_rules"]["buckets"])
+
+    def test_wrong_or_missing_token_is_401(self):
+        port = self.start_slot()
+        self.assertEqual(self.call(port, "/api/health", token="nope")[0], 401)
+        self.assertEqual(self.call(port, "/api/health", token=None)[0], 401)
+
+    def test_sort_endpoint_returns_a_restorable_backup(self):
+        port = self.start_slot()
+        blob, _proto = backup_bytes([manga_bytes(url="m/1", title="Alpha",
+                                                 genres=["Romance"])])
+        body, ctype = self.multipart(files=[("file", "in.tachibk", blob)])
+        status, headers, payload = self.call(port, "/api/sort/mihon", body, ctype=ctype)
+        self.assertEqual(status, 200)
+        self.assertIn("X-Sorter-Buckets", headers)
+        backup = sorter.MihonBackup(sorter.unwrap_backup(payload)[0])
+        self.assertEqual(len(backup.mangas), 1)
+        self.assertTrue(backup.categories)
+
+    def test_dry_run_returns_json_instead_of_a_backup(self):
+        port = self.start_slot()
+        blob, _proto = backup_bytes([manga_bytes(url="m/1", title="Alpha")])
+        body, ctype = self.multipart(fields={"dry_run": "true"},
+                                    files=[("file", "in.tachibk", blob)])
+        status, _headers, payload = self.call(port, "/api/sort/mihon", body, ctype=ctype)
+        self.assertEqual(status, 200)
+        summary = json.loads(payload)
+        self.assertTrue(summary["dry_run"])
+        self.assertEqual(summary["entries"], 1)
+
+    def test_classify_uses_the_media_taxonomy(self):
+        port = self.start_slot()
+        MockKobold.chat_content = MEDIA_REPLY_MANGA
+        body, ctype = self.multipart(files=[("file", "page.png", png_bytes(64, 64))])
+        status, _headers, payload = self.call(port, "/api/classify", body, ctype=ctype)
+        self.assertEqual(status, 200)
+        decision = json.loads(payload)
+        self.assertEqual(decision["bucket"], "Manga & Comics")
+        self.assertEqual(decision["labels"]["content"], "manga_page")
+        self.assertIn("question", decision)
+
+    def test_non_multipart_post_is_refused_not_silently_planned(self):
+        port = self.start_slot()
+        status, _headers, payload = self.call(port, "/api/sort/mihon", b'{"a":1}',
+                                              ctype="application/json")
+        self.assertEqual(status, 400)
+        self.assertIn("multipart", json.loads(payload)["error"])
+
+    def test_review_endpoint_applies_answers(self):
+        port = self.start_slot()
+        MockKobold.chat_content = json.dumps({"items": [{
+            "index": 1, "bucket": "Manga", "confidence": 0.62, "why": "looks serialised",
+            "alternatives": [{"bucket": "Doujin", "p": 0.58}]}]})
+        blob, _proto = backup_bytes([manga_bytes(url="m/1", title="Mystery", genres=["Drama"])])
+        body, ctype = self.multipart(fields={"mode": "auto"},
+                                    files=[("file", "in.tachibk", blob)])
+        status, headers, payload = self.call(port, "/api/sort/mihon", body, ctype=ctype)
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(int(headers["X-Sorter-Review"]), 1)
+        answers = json.dumps([{"title": "Mystery", "answer": False},
+                              {"title": "mystery", "answer": False}])
+        body, ctype = self.multipart(fields={"answers": answers,
+                                            "reject_bucket": "Unsorted"},
+                                    files=[("file", "sorted.tachibk", payload)])
+        status, _headers, reviewed = self.call(port, "/api/sort/review", body, ctype=ctype)
+        self.assertEqual(status, 200)
+        backup = sorter.MihonBackup(sorter.unwrap_backup(reviewed)[0])
+        orders = {c.name: c.order for c in backup.categories}
+        self.assertIn(orders["Unsorted"], backup.mangas[0].categories)
+        self.assertNotIn(orders["Manga"], backup.mangas[0].categories)
+        self.assertNotIn(orders["Needs review"], backup.mangas[0].categories)
+
+    def test_review_with_nothing_parked_is_an_idempotent_no_op(self):
+        port = self.start_slot()
+        blob, _proto = backup_bytes([manga_bytes(url="m/1", title="Plain")])
+        body, ctype = self.multipart(fields={"mode": "offline"},
+                                    files=[("file", "in.tachibk", blob)])
+        status, _headers, payload = self.call(port, "/api/sort/review", body, ctype=ctype)
+        self.assertEqual(status, 200)
+        backup = sorter.MihonBackup(sorter.unwrap_backup(payload)[0])
+        self.assertEqual(len(backup.mangas), 1)
 
 
 # --------------------------------------------------------------------------- #

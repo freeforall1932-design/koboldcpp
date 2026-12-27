@@ -483,6 +483,9 @@ class MangaPictureUpscaleSlot:
                                  "Content-Disposition, X-Manga-Upscale-Scale, X-Manga-Upscale-Model")
 
             def _json(self, status, payload, extra_headers=None):
+                if getattr(self, "_responded", False):
+                    return                     # headers already went out; nothing to say
+                self._responded = True
                 raw = json.dumps(payload).encode("utf-8")
                 self.send_response(int(status))
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -543,6 +546,7 @@ class MangaPictureUpscaleSlot:
                         source = safe_source
                     output, metadata = slot.upscale_upload(fields, filename, source, work)
                     mime = _IMAGE_MIME.get(output.suffix.lower(), "application/octet-stream")
+                    self._responded = True
                     self.send_response(200)
                     self.send_header("Content-Type", mime)
                     self.send_header("Content-Length", str(output.stat().st_size))
@@ -553,7 +557,11 @@ class MangaPictureUpscaleSlot:
                     self._cors()
                     self.end_headers()
                     with output.open("rb") as handle:
-                        shutil.copyfileobj(handle, self.wfile)
+                        try:
+                            shutil.copyfileobj(handle, self.wfile)
+                        except (BrokenPipeError, ConnectionResetError):
+                            # the caller hung up mid-download; the job itself succeeded
+                            pass
                 finally:
                     shutil.rmtree(work, ignore_errors=True)
 
@@ -613,7 +621,12 @@ class MangaPictureUpscaleSlot:
                         if self.headers.get("Content-Type", "").lower().startswith("multipart/form-data"):
                             self._multipart()
                         else:
-                            self._json(200, slot.build(self._read_json()))
+                            # A JSON body here cannot be an image. Answering 200 with a
+                            # build plan (executed:false) made a naive client believe the
+                            # page had been upscaled; point it at /api/build instead.
+                            self._json(400, {"error": "send multipart/form-data with a file "
+                                                      "part; JSON only builds a plan at "
+                                                      "POST /api/build"})
                     else:
                         self._json(404, {"error": "not found"})
                 except UploadTooLarge as exc:

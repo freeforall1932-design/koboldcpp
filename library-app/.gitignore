@@ -13,4 +13,6 @@ sort-report.jsonl
 *.thumbs/
 rules.json
 *.learned-rules.json
+review-answers.jsonl
+*.review.jsonl
 

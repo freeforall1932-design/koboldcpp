@@ -151,6 +151,13 @@ python3 sorter.py suggest --backup mihon.tachibk --out rules.json   # buckets fr
 # token-tight or VRAM-tight? one call per picture, smaller uploads, no second pass
 python3 sorter.py media --input ~/Pictures/unsorted --out ~/Pictures/sorted \
     --rules rules.json --max-side 768 --no-escalate
+
+# the guesses: one yes/no question each (media folders or a sorted Mihon backup)
+python3 sorter.py review --out ~/Pictures/sorted
+python3 sorter.py review --backup sorted.tachibk --out reviewed.tachibk
+
+# the slot nh-dw-2.0 talks to (sibling of manga-picture-upscale on 5012)
+python3 sorter.py serve --port 5013 --token '<secret>' --url "$KCPP_URL"
 ```
 
 ### `mihon` — sort a Mihon/Tachiyomi backup into categories
@@ -233,7 +240,9 @@ that away — it asks the model for the *evidence* and for the competing reading
   typography, lighting, reflection — support the labels);
 - `alternatives[]` records the other readings with rough probabilities;
 - when a runner-up is nearly as likely as the answer, the item is filed **and** flagged
-  (`ambiguous: true`, `needs_review: true`) instead of being presented as certain;
+  (`ambiguous: true`, `needs_review: true`) instead of being presented as certain — and it is
+  placed in its bucket's own `_ambiguous/` group (`out/Objects/_ambiguous/pic.png`), so it is
+  still with its own kind but visibly one question away from being settled;
 - `--escalate` (default on) re-asks only the unresolved items once, as a ranked shortlist with
   `most_likely_present` ("is the thing you named even in frame?"). A shortlist result replaces
   the first answer outright; `most_likely_present < 0.5` keeps the review flag;
@@ -242,6 +251,31 @@ that away — it asks the model for the *evidence* and for the competing reading
 Both flows write the full audit trail — labels, evidence, shortlist, probabilities — into
 `sort-report.jsonl` and each `<file>.json` sidecar, so a wrongly bucketed picture can be traced
 to the decision that made it.
+
+### The review loop: one yes/no question per guess
+
+Nothing is ever presented as certainty, and nothing is thrown away either. A guessed picture sits
+in `<bucket>/_ambiguous/`, a guessed Mihon entry sits in its decided category **and** in the
+`Needs review` category, and then one command asks exactly one question per item:
+
+```text
+blurry.png
+  evidence: only one corner is visible
+Keep this in Objects? [Y/n]
+```
+
+- **yes** — media: the file moves up into the bucket (sidecar + manifest updated);
+  Mihon: the `Needs review` membership is removed, the category stays.
+- **no** — media: the file moves to `_rejected/` (`--reject-bucket` to change);
+  Mihon: the category this run assigned is removed and the entry moves to `Unsorted`; memberships
+  that existed before the sort are left alone.
+- `--yes` / `--no` answer everything at once, `--answers answers.jsonl` answers per item
+  (`{"name": "blurry.png", "answer": false}`), `--dry-run` prints the questions and moves nothing,
+  `--limit N` does a few per sitting. Every answer is appended to `review-answers.jsonl`
+  (`<backup>.review.jsonl` for Mihon), so the decision is auditable later.
+
+That is deliberately a **yes/no** loop, not a re-classification: if the answer is "no", the
+sorter does not try again — you either add a rule or the file goes to the rejection bucket.
 
 ### Perception is cached, policy is not
 
@@ -254,6 +288,40 @@ the stale answer is dropped rather than reused.)
 Accepted suggestion buckets are written to `learned-rules.json` (`<backup>.learned-rules.json`
 for Mihon): a complete rules file with the new bucket seeded from the labels/genres that wanted
 it. Pass it as `--rules` next time and the sorter stops asking.
+
+### Librarian and sorter: two jobs, one library, one model endpoint
+
+They are not rivals and they do not share a "section" of state — they answer different
+questions and are reconciled at three points only.
+
+| | `librarian.py` | `sorter.py` |
+|---|---|---|
+| Question | *which one was that title?* (identify, search, verify) | *where does it belong?* (decide, file, review) |
+| Input breadth | up to 5 pictures per request (cover + pages) | one picture, or a backup's metadata |
+| Image budget | **≤448 px** JPEG — breadth over detail | **≤1024 px** — small text *is* the evidence |
+| Output | `index.json` + `.full.jsonl` (byte-exact records) | `out/<bucket>/` copies + sidecars + `sort-report.jsonl` |
+| Writes into your library | never | Mihon backup + `ComicInfo.xml` (+ copies) |
+| Cost control | resize + ≤4-image batches | perception cache + escalate only the unresolved |
+
+The reconciliation, concretely:
+
+1. **One image-preparation path** — `librarian.prepare_image(path, max_side, quality)` is a
+   single function both tools call (`encode_image` for the indexer, `prepare_image_item` for the
+   sorter). The old 448-px hard cap was a *policy*, not a law: the policy differs per job, the
+   code no longer does. That is the compromise — no duplicated shrink logic, no silent
+   "sent the full-size original" fallback.
+2. **One plumbing layer** — endpoint discovery, SSE chat calls, think-stripping, JSON
+   extraction, atomic writes and the abliterated-model warning all live in `librarian.py`;
+   `sorter.py` imports them instead of re-implementing (that is why both show the same
+   `endpoint OK: … [vision=True …]` banner).
+3. **One run order, shared endpoint** — index first (`librarian`), then sort (`sorter`), then
+   upscale if asked (`manga-picture-upscale`). All three can use the same KoboldCpp preset; on a
+   single T4 they queue, they do not run concurrently. Nothing in one tool depends on another's
+   cache, so any of them can be re-run alone.
+
+Where they deliberately stay separate: prompts (identify vs decide), caches (`index.json` vs
+`sort-cache.jsonl`), and refusal handling (the sorter never refuses a caption, the indexer
+prefers accurate attribute extraction).
 
 ### Upload bounds, formats, and the vision guard
 
@@ -361,7 +429,7 @@ KV cache scales with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs 
 
 ```bash
 python3 library-app/tests/test_librarian.py   # 63 tests
-python3 library-app/tests/test_sorter.py     # 62 tests
+python3 library-app/tests/test_sorter.py     # 79 tests
 ```
 
 63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
@@ -377,7 +445,7 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
 containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
 7 image-dependent tests skip cleanly without it.
 
-`test_sorter.py` (62 tests, same mock-server approach) covers the protobuf codec (wire order and
+`test_sorter.py` (79 tests, same mock-server approach) covers the protobuf codec (wire order and
 unknown fields), gzip/zip/raw backup containers, category creation + membership merge +
 `favorite` defaulting, report/cache output, `--out == --backup` refusal, dangling-order
 tolerance, the rules engine (priority, tie-break, `all`/`none`, namespaces, `re:` terms, word
@@ -389,8 +457,9 @@ canonicalisation (`human`→`character`, `candlestick chart`→`stock_chart`), b
 by the model's own `index` instead of position, ambiguity detection from `alternatives[]`, the
 escalation pass (`+2nd`), rules-edit re-bucketing from cached labels with zero model calls, cached
 answers dropped when the rules fingerprint changes, unique decision keys for url-less entries,
-vision-capability refusal, upload downscaling, bucket-folder collisions, and learned-rules
-write-back.
+vision-capability refusal, upload downscaling, bucket-folder collisions, learned-rules write-back,
+the `_ambiguous/` + `Needs review` yes/no review loop (media and Mihon), and the `serve` HTTP
+slot (health, auth, sort, dry-run, classify, review).
 
 ## Roadmap
 
@@ -411,7 +480,7 @@ write-back.
 - [x] **Sorter** (`sorter.py`): rule-first bucketing for Mihon backups (categories + ComicInfo.xml,
       add-only, validated rewrite) and for arbitrary picture folders (2D/3D/real, character vs
       object vs screenshot vs chart), with model fallback, suggestion confirm/auto, resume, and
-      62 offline tests.
+      79 offline tests.
 - [ ] Sorter: validate a rewritten `.tachibk` on a real phone restore (Mihon + a TachiyomiSY
       fork) — schema is confirmed in source, but a round-trip through the app is the final word.
 - [ ] Sorter: expose the media taxonomy per-bucket `tags` in the sidecar so the nh-dw-2.0 UI can

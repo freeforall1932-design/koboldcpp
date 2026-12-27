@@ -67,6 +67,22 @@ class TestCli(unittest.TestCase):
             self.assertFalse(output.exists())
             self.assertEqual(payload["entries"][0]["status"], "planned")
 
+    def test_batch_keeps_same_stem_inputs_apart(self):
+        """page.jpg and page.png in one folder used to map to the same output."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "in"
+            source.mkdir()
+            (source / "page.png").write_bytes(b"png")
+            (source / "page.jpg").write_bytes(b"jpg")
+            output = root / "out"
+            rc, out, _ = self.run_cli(["images", str(source), "-o", str(output),
+                                       "--format", "png", "--json"])
+            self.assertEqual(rc, 0)
+            outs = [entry["output"] for entry in json.loads(out)["entries"]]
+            self.assertEqual(len(outs), 2)
+            self.assertEqual(len(set(outs)), 2, outs)
+
     def test_verify_uses_standalone_probe(self):
         with mock.patch("manga_picture_upscale.cli.find_ffmpeg", return_value="ffmpeg"), \
              mock.patch("manga_picture_upscale.cli.probe_output", side_effect=[

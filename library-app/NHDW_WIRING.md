@@ -1,0 +1,245 @@
+# NHDW_WIRING — wire **both** new features in one session
+
+This is the single briefing for the nh-dw-2.0 agent session. Two features landed in this
+repository that the extension has to talk to, and they are deliberately shaped the same way so
+one pass wires both:
+
+| Feature | Folder | Slot | Port | Default token header |
+|---|---|---|---|---|
+| **Library sorter** (Mihon categories + picture buckets + yes/no review) | `library-app/sorter.py` | `library-sorter` | **5013** | `X-Library-Sorter-Token` |
+| **Manga/manhwa upscaler** (still-image upscale, strips, batch/CBZ) | `manga-picture-upscale/` | `manga-picture-upscale` | **5012** | `X-Manga-Upscale-Token` |
+
+Existing slots stay where they are: Translator **5002**, redraw-harness **5010**,
+video-enhancer **5011**. Do not merge settings, tokens, or routes between them.
+
+Both slots share the same contract shape, which is the whole point of this document:
+
+- `GET /api/extra/version` and `GET /api/health` → identity + capabilities, no auth on the
+  public probe path *unless* a token is configured (then every `/api/*` call needs it);
+- token accepted three ways: the slot header, `Authorization: Bearer <token>`, or `?token=`;
+- `OPTIONS /api/*` → **204**, CORS headers on every response (`*` by default, or the exact
+  `--cors-origin` allowlist, never credentials);
+- errors are `{"error": "..."}` with **400** caller mistake, **401** auth, **413** too large
+  (upscale), **502** model/FFmpeg failure, **500** internal;
+- no caller ever supplies a command, a path, or a model file location.
+
+---
+
+## 1. Start both slots (operator host, behind your tunnel)
+
+```sh
+# sorter: needs KoboldCpp for anything that is not --mode offline
+python3 library-app/sorter.py serve --host 0.0.0.0 --port 5013 --token '<secret>' \
+  --url 'https://<colab-public-url>' \
+  --rules library-app/rules.json --media-rules library-app/media-rules.json
+
+# upscaler: FFmpeg is external; a learned model needs an operator command
+manga-picture-upscale-slot --host 0.0.0.0 --port 5012 --token '<secret>' \
+  --models-dir /path/to/weights \
+  --upscale-command 'realesrgan-ncnn-vulkan -i {input} -o {output} -n anime'
+```
+
+`--host 0.0.0.0` only when the tunnel is the intended exposure; otherwise leave both on
+`127.0.0.1`. Set a token before either leaves localhost.
+
+---
+
+## 2. Health-gate both, then offer the tabs
+
+```js
+const SLOTS = {
+  sorter:  { url: sorterUrl,  token: sorterToken,  header: "X-Library-Sorter-Token",
+             result: "LibrarySorter",       slot: "library-sorter" },
+  upscale: { url: upscaleUrl, token: upscaleToken, header: "X-Manga-Upscale-Token",
+             result: "MangaPictureUpscale", slot: "manga-picture-upscale" },
+};
+
+async function health(entry) {
+  const response = await fetch(`${entry.url}/api/extra/version`, {
+    headers: entry.token ? { [entry.header]: entry.token } : {},
+  });
+  const identity = await response.json().catch(() => ({}));
+  if (!response.ok || identity.result !== entry.result || identity.slot !== entry.slot) {
+    throw new Error(identity.error || `${entry.slot} unavailable`);
+  }
+  return identity;   // capabilities below decide which buttons appear
+}
+```
+
+| `health.capabilities` | Means | Show when true |
+|---|---|---|
+| sorter `sort_mihon_backup` | `/api/sort/mihon` works | "Sort my library" |
+| sorter `classify_image` | a model endpoint is configured | "Where does this belong?" |
+| sorter `review_answers` | `/api/sort/review` works | the yes/no review queue |
+| sorter `media_folder_sort` | always `false` — a phone cannot hand over a local folder | keep media folder sorting in the CLI |
+| upscale `still_image_upscale`, `strip_slicing`, `upload_download` | upscaling is available | "Upscale page" |
+| upscale `learned_models_runnable` | an operator command is configured | offer *learned* model names; otherwise offer lanczos only and say it is a resize |
+
+`health.vision === false` on the sorter means the model cannot see; then `classify_image`
+is `false` too and only rules-only sorting is honest.
+
+---
+
+## 3. Sorter contract (`library-sorter`, 5013)
+
+### 3.1 `POST /api/sort/mihon` — sort a backup, get a restorable backup
+
+`multipart/form-data`, one file part named **`file`** (the `.tachibk` / `.proto` / `.proto.gz`
+backup), plus optional fields:
+
+| Field | Values | Meaning |
+|---|---|---|
+| `mode` | `offline`, `metadata`, `auto`, `thumbnail` | `offline` = rules only, zero tokens; `auto` = metadata, then the cover, then the default bucket |
+| `dry_run` | `1`/`true` | return JSON with the plan instead of a backup |
+| `all_entries` | `1`/`true` | also sort catalogued entries that are not in the library |
+| `rules` | rules JSON **text** | sort with these buckets instead of the slot's `--rules` file |
+
+Response **200** `application/octet-stream` = the sorted backup bytes
+(`Content-Disposition: attachment; filename="sorted.tachibk"`), with:
+
+```text
+X-Sorter-Buckets: Doujin,Manga,Manhwa / Manhua      (names, comma separated)
+X-Sorter-Review: 3                                   (how many are guesses)
+```
+
+`dry_run` response **200** `application/json`:
+
+```json
+{"entries": 412, "buckets": {"Manga": 300, "Doujin": 61, "Unsorted": 51},
+ "review": 51, "questions": [{"key": "1:abc#3", "title": "…", "bucket": "Doujin",
+ "question": "Keep this in Doujin?"}], "rules": ["Doujin", "Manga", "…"], "dry_run": true}
+```
+
+The extension must **save the returned bytes to a new file** and tell the user to restore it in
+Mihon (Settings → Backup → Restore). Never write into Mihon's own database, never overwrite the
+uploaded backup, and always re-read `X-Sorter-Review` to know whether a review pass is worth
+offering.
+
+### 3.2 `POST /api/sort/review` — the yes/no queue (only yes or no)
+
+Every guessed entry keeps its decided category **and** is added to the `Needs review`
+category (`health.review_category`), so one Mihon filter shows every guess. Ask the user one
+question per entry — nothing else:
+
+```json
+POST /api/sort/review      multipart: file=<the sorted backup>, fields:
+  answers        JSON array  [{"key": "1:abc#3", "answer": true}, …]
+  reject_bucket  optional    where a "no" goes (default: the rules default, "Unsorted")
+  review_category optional   default "Needs review"
+```
+
+- `answer: true` → the entry stays in its category, the `Needs review` membership is removed.
+- `answer: false` → the category this run assigned is removed, the entry moves to
+  `reject_bucket`, and `Needs review` is removed. Memberships that existed **before** the sort
+  are preserved (the report says which order the run added).
+- Nothing parked for review → **200** with the input backup returned unchanged (idempotent).
+- Response is the reviewed backup bytes. Save it as a new file; restore the same way.
+
+Question text comes from the sort response (`question` field) — do not invent your own wording,
+because the CLI's `sorter.py review` asks exactly the same sentence.
+
+### 3.3 `POST /api/classify` — "where does this picture belong?"
+
+`multipart/form-data`, one image part named `file` (png/jpg/jpeg/webp/bmp/gif), optional
+`escalate=1` for the second-opinion pass. Response **200**:
+
+```json
+{"bucket": "Objects", "source": "rule+2nd", "confidence": 0.85,
+ "why": "three faces visible, the fourth is out of frame",
+ "needs_review": false, "question": "",
+ "labels": {"subject": "object", "content": "product_shot", "dimension": "real_life",
+            "nsfw": "safe", "tags": ["bezel"], "evidence": "…", "alternatives": […]},
+ "probe": {"w": 1024, "h": 768, "fmt": "png"}, "review_group": "_ambiguous"}
+```
+
+This is the same decision the CLI writes into a sidecar; it is a *suggestion*, so the extension
+should show the bucket + evidence and let the user accept it.
+
+### 3.4 `GET /api/rules` — the taxonomy in force
+
+```json
+{"mihon": {"kind": "mihon", "buckets": [{"name": "Manga", …}], "default_bucket": "Unsorted"},
+ "media": {"buckets": [{"name": "Objects", …}], "default_bucket": "Other"}}
+```
+
+Use it to render a category picker instead of hard-coding bucket names in the extension.
+
+### 3.5 What the sorter will never do
+
+- touch or delete the input backup, `ComicInfo.xml` of unrelated folders, or the source images;
+- send command text anywhere (it takes a *backup* or an *image*, never a command);
+- sort a local folder over HTTP (that stays `sorter.py media` on the operator host);
+- upscale anything (that is 5012).
+
+---
+
+## 4. Upscaler contract (`manga-picture-upscale`, 5012)
+
+Unchanged and already specified in [`../manga-picture-upscale/INTEGRATION.md`](../manga-picture-upscale/INTEGRATION.md);
+the summary the extension needs:
+
+| Route | Purpose |
+|---|---|
+| `GET /api/extra/version`, `/api/health` | identity + `ffmpeg_available`, `learned_backend_configured`, `models_bundled:false`, `max_upload_bytes` |
+| `GET /api/models`, `/api/presets` | still-image catalog, recommendations, caps |
+| `POST /api/build` | JSON → command lines, `executed:false`, never runs |
+| `POST /api/upscale` | multipart `file` + `content_type`, `scale`, `format`, `strip_height`, `overlap`, `image_quality`, `upscale_model` → **raw image bytes** + `X-Manga-Upscale-Scale`, `X-Manga-Upscale-Model` |
+| `OPTIONS /api/*` | 204 preflight |
+
+Rules that matter for a combined session:
+
+- A JSON body on `POST /api/upscale` is now **400**, not a 200 plan — use `/api/build` for
+  dry-run plans. (Changed in this pass; an old client that posted JSON there was silently
+  getting `executed:false` and reporting success.)
+- The source image is never overwritten; save the returned blob as a new file.
+- Requesting a named learned model without an operator `--upscale-command` is **400**: never
+  substitute lanczos and call it that model.
+- Tall manhwa strips need `strip_height` (and `overlap` for learned backends) or the upscale
+  risks OOM; the slot stitches and verifies the result dimensions.
+- `GET /api/health` still reports `models_bundled:false` and `learned_backend_configured:false`
+  on a stock install — say so in the UI instead of promising a learned upscale.
+
+---
+
+## 5. One user flow, both features
+
+```text
+ 1. pick a backup (or a page image)          extension
+ 2. POST /api/sort/mihon                     sorter slot 5013
+ 3. save sorted.tachibk, show bucket counts  extension
+ 4. if X-Sorter-Review > 0: ask each
+    "Keep this in <bucket>?"  yes/no          extension (question text from the slot)
+ 5. POST /api/sort/review with the answers   sorter slot 5013
+ 6. save reviewed.tachibk → user restores    Mihon (Settings → Backup → Restore)
+ 7. optional: for a selected page,
+    POST /api/upscale                         upscale slot 5012
+ 8. save the returned image as a new file    extension
+```
+
+`library-app/librarian.py` (index/find) is a *different* job on the same model endpoint: it
+answers "which one was that title?", the sorter answers "where does it belong?", and the
+upscaler changes pixels. Do not merge their settings; do reuse one slot-URL/token pattern.
+
+---
+
+## 6. Verification checklist for the combined session (do it in one pass)
+
+1. Start both slots with tokens; `GET /api/extra/version` on each returns the expected
+   `result`/`slot`.
+2. Wrong token on each slot → **401** with `{"error": …}`; `OPTIONS /api/upscale` and
+   `OPTIONS /api/sort/mihon` → **204** with the allow-headers echoed.
+3. Sort a real backup in `--mode offline` first (no model dependency), restore in Mihon,
+   confirm the new categories appear and pre-existing memberships survived.
+4. Sort again with `mode=auto` and a configured endpoint; confirm `X-Sorter-Review` > 0 when
+   the model is unsure, answer them through `/api/sort/review`, restore again, confirm the
+   entries left `Needs review` and the "no" ones moved to `Unsorted`.
+5. `POST /api/classify` one manga page and one chart screenshot; confirm different `bucket`
+   values and that `labels.content` distinguishes `manga_page` from `stock_chart`.
+6. `POST /api/upscale` one page (lanczos) and one tall strip; verify output dimensions are
+   exactly `input × scale` and the seams are clean; confirm a JSON body to `/api/upscale`
+   returns **400**.
+7. Extension-origin CORS: a browser fetch from the extension origin with the token reads both
+   slots; without `--cors-origin` the wildcard applies, and no credentials are ever sent.
+
+Anything that fails here is a wiring bug in the extension (or a missing operator setting),
+not a reason to re-open the sorter/upscaler design.

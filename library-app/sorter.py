@@ -35,6 +35,7 @@ MODEL.md): refusals on ecchi/explicit covers would break a bulk run, so
 """
 
 import argparse
+import contextlib
 import difflib
 import gzip
 import hashlib
@@ -62,8 +63,17 @@ die = librarian.die
 norm_tag = librarian._norm_tag
 
 SORTER_VERSION = "1"
-MANIFEST_NAME = "sort-manifest.jsonl"
 REPORT_NAME = "sort-report.jsonl"
+MANIFEST_NAME = "sort-manifest.jsonl"
+#: Sub-folder inside a bucket that holds "probably yes, confirm" pictures.  Ambiguous
+#: items stay *in their bucket* (the user's call: keep it, but in its own group) so the
+#: follow-up pass is a plain yes/no question per file.
+REVIEW_DIR = "_ambiguous"
+#: Where a rejected picture goes when the reviewer answers "no".
+REJECT_DIR = "_rejected"
+REVIEW_MANIFEST = "review-answers.jsonl"
+#: Mihon category that collects every entry whose bucket is a guess.
+REVIEW_CATEGORY = "Needs review"
 COMICINFO_NAME = "ComicInfo.xml"
 # Formats the KoboldCpp vision front-end can actually decode. Anything else is
 # only picked up when the operator asks for it explicitly via --ext, because a
@@ -1207,6 +1217,12 @@ def make_decision(bucket, source, confidence=1.0, why="", suggest=None, meta=Non
             "needs_review": bool(review)}
 
 
+def review_question(decision):
+    """The single yes/no question a review pass asks about one item."""
+    bucket = (decision or {}).get("bucket") or ""
+    return f"Keep this in {bucket}?" if bucket else "Is this sorted correctly?"
+
+
 class DecisionCache:
     """Append-only JSONL cache keyed by item identity (sha256 or source:url).
 
@@ -1982,6 +1998,19 @@ def cmd_mihon(args):
         order_by_bucket[bucket_name] = next_order
         next_order += 1
 
+    review_keys = [k for k, d in decisions.items() if d.get("needs_review")]
+    review_order = None
+    if review_keys and args.review_category:
+        existing = by_name.get(norm_text(args.review_category))
+        if existing is not None:
+            review_order = existing.order
+        else:
+            review_order = next_order
+            categories.append(MihonCategory(_xml_text(args.review_category)[:60],
+                                            review_order))
+            by_name[norm_text(args.review_category)] = categories[-1]
+            next_order += 1
+
     known_orders = {c.order for c in backup.categories}
     preexisting_dangling = {o for m in backup.mangas for o in m.categories
                             if o not in known_orders}
@@ -1995,7 +2024,10 @@ def cmd_mihon(args):
         if order is None:
             rewritten.append(manga)
             continue
-        rewritten.append(manga.with_categories(set(manga.categories) | {order}))
+        membership = {order}
+        if review_order is not None and decision.get("needs_review"):
+            membership.add(review_order)
+        rewritten.append(manga.with_categories(set(manga.categories) | membership))
     backup.replace_mangas(rewritten)
     proto = backup.encode(categories)
 
@@ -2032,6 +2064,12 @@ def cmd_mihon(args):
         info(f"wrote {out_path}  ({out_path.stat().st_size / 1024:.0f} KB, {container})")
     write_jsonl(report_path, rows)
     info(f"report: {report_path} ({len(rows)} row(s))")
+    if review_order is not None:
+        queue_path = out_path.with_name(out_path.name + ".review.jsonl")
+        write_jsonl(queue_path, [
+            {**row, "question": review_question(row), "answer": None}
+            for row in rows if row.get("needs_review")])
+        info(f"review queue: {queue_path} ({len(review_keys)} yes/no question(s))")
 
     # ComicInfo.xml for Local Source folders (additive, never fatal)
     comic_written = 0
@@ -2063,9 +2101,9 @@ def cmd_mihon(args):
         info("  " + "  ".join(f"{key}={value}" for key, value in stats.most_common()))
     review = sum(1 for d in decisions.values() if d.get("needs_review"))
     if review:
-        info(f"\n{review} item(s) needed review (kept in "
-             f"{ruleset.default_bucket!r}, see the report). Re-run with --mode auto "
-             "--confirm to sort them by hand or add rules.")
+        info(f"\n{review} item(s) are guesses: they keep their bucket and are also in the "
+             f"{args.review_category!r} category, so one filter shows them all.")
+        info(f"answer them one by one: python3 sorter.py review --backup {out_path.name}")
     info(f"\nrestore {out_path.name} in Mihon (Settings → Backup → Restore). "
          "Existing categories and memberships are preserved; new ones are appended.")
 
@@ -2176,27 +2214,23 @@ def pick_reply(block, offset):
 
 
 def prepare_image_item(path, max_side=1024):
-    """Upload item for one picture, downscaled when it would blow up prefill."""
-    if max_side and max_side > 0:
-        probe = probe_image(path)
-        longest = max(probe.get("w") or 0, probe.get("h") or 0)
-        if longest > max_side:
-            Image = librarian._pil()
-            if Image is None:
-                warn(f"{path.name}: {longest}px is a heavy upload — install Pillow or "
-                     "pass --max-side to bound it")
-                return str(path)
-            try:
-                with Image.open(path) as img:
-                    if img.mode not in ("RGB", "L"):
-                        img = img.convert("RGB")
-                    img.thumbnail((max_side, max_side))
-                    buf = io.BytesIO()
-                    img.save(buf, format="JPEG", quality=88)
-                return ("bytes", buf.getvalue(), "image/jpeg")
-            except Exception:
-                return str(path)
-    return str(path)
+    """Upload item for one picture, downscaled when it would blow up prefill.
+
+    Shares ``librarian.prepare_image`` so both tools bound uploads with one
+    implementation; only the budget differs (448 px for indexing many pictures,
+    1024 px for one evidence-heavy question).
+    """
+    if not max_side or max_side <= 0:
+        return str(path)
+    probe = probe_image(path)
+    longest = max(probe.get("w") or 0, probe.get("h") or 0)
+    if longest <= max_side:
+        return str(path)
+    if librarian._pil() is None:
+        warn(f"{path.name}: {longest}px is a heavy upload — install Pillow or "
+             "pass --max-side to bound it")
+        return str(path)
+    return librarian.prepare_image(path, max_side=max_side, quality=88)
 
 
 def classify_images(base, paths, ruleset, args):
@@ -2292,6 +2326,10 @@ def _media_destination(out_dir, decision, meta, layout, slugs=None):
     folder = Path(out_dir) / umbrella
     if layout == "tree" and meta.get("dimension"):
         folder = folder / slugify(meta["dimension"], fallback="unknown")
+    if decision.get("needs_review"):
+        # Grouped, not exiled: the picture is in the right bucket with the rest of
+        # its kind, one folder deeper, until a yes/no answer promotes it.
+        folder = folder / REVIEW_DIR
     return folder
 
 
@@ -2536,14 +2574,17 @@ def cmd_media(args):
                 with open(manifest_path, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(manifest[digest], ensure_ascii=False) + "\n")
             counters["bucket:" + decision["bucket"]] += 1
+            if decision["needs_review"]:
+                counters["review"] += 1
             if args.dry_run:
                 counters["dry"] += 1
             rows.append({"sha256": digest, "src": str(path),
                          "dest": "" if args.dry_run else str(dest),
                          "bucket": decision["bucket"], "source": decision["source"],
                          "confidence": decision["confidence"], "why": decision["why"],
-                         "needs_review": decision["needs_review"], "meta": meta,
-                         "probe": probe})
+                         "needs_review": decision["needs_review"],
+                         "question": review_question(decision) if decision["needs_review"] else "",
+                         "meta": meta, "probe": probe})
         except OSError as exc:
             warn(f"could not file {path.name}: {exc}")
             counters["error"] += 1
@@ -2566,6 +2607,743 @@ def cmd_media(args):
              f"{counters['error']} error(s))")
     info(f"report: {report}")
     info(f"manifest: {manifest_path} (delete to start over, or re-run to resume)")
+    if counters["review"]:
+        info("")
+        info(f"{counters['review']} picture(s) are in their bucket's {REVIEW_DIR}/ group and "
+             "need one yes/no answer each:")
+        info(f"  python3 sorter.py review --out {out_dir}          # ask them one by one")
+        info(f"  python3 sorter.py review --out {out_dir} --yes    # accept every guess")
+
+
+# --------------------------------------------------------------------------- #
+# HTTP slot for nh-dw-2.0 (same shape as manga-picture-upscale-slot)
+# --------------------------------------------------------------------------- #
+
+SLOT_NAME = "library-sorter"
+SLOT_VERSION = "1.0.0"
+SLOT_TOKEN_HEADER = "X-Library-Sorter-Token"
+
+
+def slot_health(base, ruleset, model=None, vision=None, media_ruleset=None):
+    return {
+        "result": "LibrarySorter",
+        "slot": SLOT_NAME,
+        "version": SLOT_VERSION,
+        "endpoint": base or "",
+        "model": model or "",
+        "vision": bool(vision),
+        "rules": {
+            "kind": "mihon",
+            "buckets": [b.name for b in ruleset.buckets],
+            "default_bucket": ruleset.default_bucket,
+            "confidence_floor": ruleset.confidence_floor,
+        },
+        "media_rules": {
+            "buckets": [b.name for b in (media_ruleset or ruleset).buckets],
+            "default_bucket": (media_ruleset or ruleset).default_bucket,
+        },
+        "review_group": REVIEW_DIR,
+        "review_category": REVIEW_CATEGORY,
+        "capabilities": {
+            "sort_mihon_backup": True,
+            "classify_image": bool(base),
+            "review_answers": True,
+            "rules_json": True,
+            "media_folder_sort": False,   # a phone cannot hand us a local folder
+            "upscale": False,             # that is manga-picture-upscale-slot (5012)
+        },
+        "note": "Sorting only: this slot never upscales, and the upscale slot never "
+                "sorts. Both speak the same token/CORS contract.",
+    }
+
+
+class SlotError(Exception):
+    """A caller mistake; answered with HTTP 400."""
+
+
+def _slot_multipart(handler, tmp_dir, max_bytes):
+    """Minimal streaming multipart reader: returns (fields, [(name, path)])."""
+    content_type = handler.headers.get("Content-Type", "")
+    match = re.search(r'boundary=(?:"([^"]+)"|([^;]+))', content_type)
+    if not match:
+        raise SlotError("multipart/form-data with a boundary is required")
+    boundary = b"--" + (match.group(1) or match.group(2)).strip().encode("ascii")
+    try:
+        length = int(handler.headers.get("Content-Length", "0"))
+    except ValueError as exc:
+        raise SlotError("invalid Content-Length") from exc
+    if length <= 0:
+        raise SlotError("empty body")
+    if length > max_bytes:
+        raise SlotError(f"upload exceeds the {max_bytes} byte cap")
+    body = handler.rfile.read(length)
+    if len(body) != length:
+        raise SlotError("truncated body")
+    fields, files = {}, []
+    parts = body.split(boundary)
+    for part in parts[1:]:
+        if part[:2] == b"--":
+            break
+        part = part[2:] if part[:2] == b"\r\n" else part
+        header_blob, _, payload = part.partition(b"\r\n\r\n")
+        if not _:
+            continue
+        if payload.endswith(b"\r\n"):
+            payload = payload[:-2]
+        header = header_blob.decode("utf-8", errors="replace")
+        name_match = re.search(r'name="([^"]+)"', header)
+        if not name_match:
+            continue
+        name = name_match.group(1)
+        file_match = re.search(r'filename="([^"]*)"', header)
+        if file_match is None:
+            if len(fields) >= 32:
+                raise SlotError("too many form fields")
+            fields[name] = payload.decode("utf-8", errors="replace")
+            continue
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_",
+                      Path(file_match.group(1) or "upload").name)[:120]
+        if not safe or safe in (".", ".."):
+            raise SlotError("invalid uploaded filename")
+        target = Path(tmp_dir) / safe
+        target.write_bytes(payload)
+        files.append((name, target))
+    if not files:
+        raise SlotError("a file part is required")
+    return fields, files
+
+
+def _slot_ruleset(fields, fallback_path):
+    raw = (fields.get("rules") or "").strip()
+    if not raw:
+        return load_rules(fallback_path, "mihon") if fallback_path else load_rules(None, "mihon")
+    try:
+        spec = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SlotError(f"rules field is not valid JSON: {exc}") from exc
+    if not isinstance(spec, dict):
+        raise SlotError("rules field must be a JSON object")
+    spec.setdefault("kind", "mihon")
+    return RuleSet(spec)
+
+
+def _slot_sort_mihon(fields, files, base, rules_path, work_dir):
+    backup_file = next((path for _name, path in files), None)
+    if backup_file is None:
+        raise SlotError("a backup file part is required")
+    ruleset = _slot_ruleset(fields, rules_path)
+    dry_run = str(fields.get("dry_run") or "").lower() in ("1", "true", "yes")
+    mode = str(fields.get("mode") or ("auto" if base else "offline")).lower()
+    if mode not in MODEL_MODES:
+        raise SlotError(f"mode must be one of {', '.join(MODEL_MODES)}")
+    out_path = Path(work_dir) / "sorted.tachibk"
+    rules_file = Path(work_dir) / "rules.json"
+    atomic_write_bytes(rules_file, json.dumps(ruleset.spec, indent=1).encode("utf-8"))
+    argv = ["mihon", "--backup", str(backup_file), "--out", str(out_path),
+            "--rules", str(rules_file), "--mode", mode, "--batch", "4"]
+    if base:
+        argv += ["--url", base]
+    if str(fields.get("all_entries") or "").lower() in ("1", "true", "yes"):
+        argv.append("--all-entries")
+    # A slot must never sit waiting on stdin: suggestions are reported, not asked.
+    argv.append("--auto")
+    if dry_run:
+        argv.append("--dry-run")
+    args = build_parser().parse_args(argv)
+    stderr = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            cmd_mihon(args)
+    except SystemExit as exc:
+        raise SlotError(stderr.getvalue().strip() or f"sort failed ({exc.code})") from exc
+    report_path = out_path.with_name(out_path.name + ".report.jsonl")
+    rows = []
+    if report_path.is_file():
+        for line in report_path.read_text(encoding="utf-8").splitlines():
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    review_path = out_path.with_name(out_path.name + ".review.jsonl")
+    questions = []
+    if review_path.is_file():
+        for line in review_path.read_text(encoding="utf-8").splitlines():
+            try:
+                questions.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    summary = {
+        "entries": len(rows),
+        "buckets": dict(Counter(row.get("bucket") for row in rows)),
+        "review": len(questions),
+        "questions": [{"key": row.get("key"), "title": row.get("title"),
+                       "bucket": row.get("bucket"), "question": row.get("question")}
+                      for row in questions],
+        "rules": ruleset.valid_names(),
+        "dry_run": dry_run,
+    }
+    if dry_run:
+        return None, summary
+    if not out_path.is_file():
+        raise SlotError("the sorter produced no backup")
+    return out_path, summary
+
+
+def _slot_classify(fields, files, base, ruleset, work_dir):
+    if not base:
+        raise SlotError("this slot has no model endpoint configured; start it with --url")
+    image_file = next((path for _name, path in files), None)
+    if image_file is None:
+        raise SlotError("an image file part is required")
+    probe = probe_image(image_file)
+    if not probe.get("w") or not probe.get("h"):
+        raise SlotError("uploaded file is not a readable still image")
+    args = build_parser().parse_args(
+        ["media", "--input", str(work_dir), "--out", str(Path(work_dir) / "out"),
+         "--batch", "1", "--no-escalate"])
+    args.url = base
+    if str(fields.get("escalate") or "").lower() in ("1", "true", "yes"):
+        args.escalate = True
+    metas = classify_images(base, [image_file], ruleset, args)
+    meta = metas.get(image_file) or {}
+    decision = decide_media(ruleset, meta, probe, image_file) if meta else \
+        make_decision(ruleset.default_bucket, "model-unsure", 0.0,
+                      "no usable answer", review=True)
+    return {
+        "bucket": decision["bucket"],
+        "source": decision["source"],
+        "confidence": decision["confidence"],
+        "why": decision["why"],
+        "needs_review": bool(decision["needs_review"]),
+        "question": review_question(decision) if decision["needs_review"] else "",
+        "labels": {key: meta.get(key) for key in
+                   ("subject", "dimension", "content", "nsfw", "tags",
+                    "evidence", "caption", "alternatives")},
+        "probe": probe,
+        "review_group": REVIEW_DIR,
+    }
+
+
+def _slot_review(fields, files, work_dir, reject_bucket):
+    backup_file = next((path for _name, path in files), None)
+    if backup_file is None:
+        raise SlotError("a backup file part is required")
+    raw = (fields.get("answers") or "").strip()
+    answers = {}
+    if raw:
+        try:
+            rows = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise SlotError(f"answers field is not valid JSON: {exc}") from exc
+        if not isinstance(rows, list):
+            raise SlotError("answers must be a JSON array")
+        answers = load_answers_list(rows)
+    out_path = Path(work_dir) / "reviewed.tachibk"
+    args = build_parser().parse_args(["review", "--backup", str(backup_file),
+                                      "--out", str(out_path)])
+    args.no_prompt = True
+    args.reject_bucket = (fields.get("reject_bucket") or reject_bucket or "").strip() or None
+    if fields.get("review_category"):
+        args.review_category = fields["review_category"]
+    stderr = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            review_mihon(backup_file, answers, args)
+    except SystemExit as exc:
+        raise SlotError(stderr.getvalue().strip() or f"review failed ({exc.code})") from exc
+    if not out_path.is_file():
+        # Nothing was parked for review — hand the input back unchanged so a caller
+        # can loop "sort, ask, review" without special-casing an empty queue.
+        return backup_file, {"answers": len(answers), "review": 0, "reviewed": 0}
+    return out_path, {"answers": len(answers)}
+
+
+def load_answers_list(rows):
+    """Apply the same key aliases as load_answers(), for an in-memory list."""
+    answers = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        answer = row.get("answer")
+        if isinstance(answer, str):
+            answer = answer.strip().lower() in ("y", "yes", "true", "1", "keep")
+        if answer is None:
+            continue
+        for key in ("path", "dest", "src", "key", "title", "name"):
+            value = row.get(key)
+            if value:
+                answers[str(value)] = bool(answer)
+                answers[Path(str(value)).name] = bool(answer)
+    return answers
+
+
+def cmd_serve(args):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import hmac
+    import tempfile
+
+    ruleset_holder = {"mihon": None, "media": None}
+
+    def ruleset_now(kind="mihon"):
+        path = args.rules if kind == "mihon" else args.media_rules
+        current = ruleset_holder[kind]
+        if current is None or (path and Path(path).is_file()
+                               and Path(path).stat().st_mtime > current[0]):
+            loaded = load_rules(path, kind) if path else load_rules(None, kind)
+            ruleset_holder[kind] = (time.time(), loaded)
+            current = ruleset_holder[kind]
+        return current[1]
+
+    base = None
+    model = None
+    vision = None
+    configured = bool(args.url or os.environ.get("KCPP_URL")
+                     or Path("koboldcpp_endpoint.json").is_file()
+                     or (SCRIPT_DIR / "koboldcpp_endpoint.json").is_file())
+    if configured:
+        try:
+            base = librarian.resolve_endpoint(
+                argparse.Namespace(url=args.url, api_key=args.api_key))
+            payload = librarian.http_json(base + "/api/extra/version", include_auth=False)
+            model = payload.get("model")
+            vision = payload.get("vision")
+        except SystemExit:
+            base, model, vision = None, None, None
+        except Exception as exc:
+            warn(f"endpoint probe failed ({exc}); the slot runs rules-only")
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "LibrarySorter/1.0"
+
+        def log_message(self, fmt, *fmt_args):
+            return                     # never log query strings (they may hold the token)
+
+        def _cors(self):
+            self.send_header("Vary", "Origin")
+            origin = self.headers.get("Origin")
+            if not args.cors_origin:
+                self.send_header("Access-Control-Allow-Origin", "*")
+            elif origin and origin in args.cors_origin:
+                self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers",
+                             f"Content-Type, {SLOT_TOKEN_HEADER}, Authorization")
+            self.send_header("Access-Control-Expose-Headers",
+                             "Content-Disposition, X-Sorter-Buckets, X-Sorter-Review")
+
+        def _authorized(self, query):
+            if not args.token:
+                return True
+            supplied = self.headers.get(SLOT_TOKEN_HEADER, "")
+            if not supplied:
+                supplied = self.headers.get("Authorization", "")
+                if supplied.lower().startswith("bearer "):
+                    supplied = supplied[7:]
+            if not supplied:
+                supplied = parse_qs(query).get("token", [""])[0]
+            return hmac.compare_digest(supplied or "", args.token or "")
+
+        def _json(self, status, payload):
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(int(status))
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self._cors()
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _bytes(self, path, filename, summary):
+            raw = Path(path).read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("X-Sorter-Buckets",
+                             ",".join(sorted(summary.get("buckets") or {})))
+            self.send_header("X-Sorter-Review", str(summary.get("review", 0)))
+            self._cors()
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_OPTIONS(self):
+            if not urlparse_module(self.path).path.startswith("/api/"):
+                self._json(404, {"error": "not found"})
+                return
+            self.send_response(204)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            parsed = urlparse_module(self.path)
+            if parsed.path.startswith("/api/") and not self._authorized(parsed.query):
+                self._json(401, {"error": "missing or invalid token"})
+                return
+            if parsed.path in ("/api/extra/version", "/api/health"):
+                self._json(200, slot_health(base, ruleset_now(), model, vision,
+                                            ruleset_now("media")))
+            elif parsed.path == "/api/rules":
+                self._json(200, {"mihon": ruleset_now().spec,
+                                 "media": ruleset_now("media").spec})
+            elif parsed.path == "/api/models":
+                self._json(200, {"endpoint": base or "", "model": model or "",
+                                 "vision": bool(vision)})
+            else:
+                self._json(404, {"error": "not found"})
+        def do_POST(self):
+            parsed = urlparse_module(self.path)
+            if not parsed.path.startswith("/api/"):
+                self._json(404, {"error": "not found"})
+                return
+            if not self._authorized(parsed.query):
+                self._json(401, {"error": "missing or invalid token"})
+                return
+            work_dir = Path(tempfile.mkdtemp(prefix="sorter-slot-"))
+            try:
+                if parsed.path not in ("/api/sort/mihon", "/api/classify",
+                                       "/api/sort/review"):
+                    self._json(404, {"error": "not found"})
+                    return
+                if not self.headers.get("Content-Type", "").lower().startswith(
+                        "multipart/form-data"):
+                    self._json(400, {"error": "send multipart/form-data"})
+                    return
+                fields, files = _slot_multipart(self, work_dir,
+                                               args.max_upload_mb * 1024 * 1024)
+                if parsed.path == "/api/classify":
+                    self._json(200, _slot_classify(fields, files, base,
+                                                   ruleset_now("media"), work_dir))
+                elif parsed.path == "/api/sort/mihon":
+                    out_path, summary = _slot_sort_mihon(fields, files, base,
+                                                         args.rules, work_dir)
+                    if out_path is None:
+                        self._json(200, summary)
+                    else:
+                        self._bytes(out_path, "sorted.tachibk", summary)
+                else:
+                    out_path, summary = _slot_review(fields, files, work_dir,
+                                                     args.reject_bucket)
+                    self._bytes(out_path, "reviewed.tachibk", summary)
+            except SlotError as exc:
+                self._json(400, {"error": str(exc)})
+            except ModelError as exc:
+                self._json(502, {"error": str(exc)})
+            except Exception:
+                self._json(500, {"error": "internal slot error"})
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    port = httpd.server_address[1]
+    args.bound_port = port
+    info(f"library sorter slot: http://{args.host}:{port}")
+    info(f"endpoint: {base or '(none — offline rules only)'}"
+         + (f"  model={model}" if model else ""))
+    info("health: GET /api/extra/version | sort: POST /api/sort/mihon")
+    info("classify: POST /api/classify | review: POST /api/sort/review")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        info("")
+        info("slot stopped")
+    finally:
+        httpd.server_close()
+
+
+def urlparse_module(path):
+    import urllib.parse as _u
+    return _u.urlparse(path)
+
+
+def parse_qs(query):
+    import urllib.parse as _u
+    return _u.parse_qs(query)
+
+
+# --------------------------------------------------------------------------- #
+# review: one yes/no answer per ambiguous item
+# --------------------------------------------------------------------------- #
+
+def load_answers(path):
+    """JSONL/JSON answers keyed by absolute path, backup key or basename."""
+    if not path:
+        return {}
+    raw = Path(path).expanduser().read_text(encoding="utf-8").strip()
+    answers = {}
+    if not raw:
+        return answers
+    if raw.startswith("["):
+        rows = json.loads(raw)
+    else:
+        rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        answer = row.get("answer")
+        if isinstance(answer, str):
+            answer = answer.strip().lower() in ("y", "yes", "true", "1", "keep")
+        if answer is None:
+            continue
+        for key in ("path", "dest", "src", "key", "name"):
+            value = row.get(key)
+            if value:
+                answers[str(value)] = bool(answer)
+                answers[Path(str(value)).name] = bool(answer)
+    return answers
+
+
+def _answered(name, answers, args):
+    for candidate in (name, Path(name).name):
+        if candidate in answers:
+            return answers[candidate]
+    if getattr(args, "yes", False):
+        return True
+    if getattr(args, "no", False):
+        return False
+    return None
+
+
+def _ask(question, stream=sys.stdout):
+    try:
+        reply = input(f"{question} [Y/n] ").strip().lower()
+    except EOFError:
+        return True
+    return reply in ("", "y", "yes")
+
+
+def _sidecar_of(path):
+    return path.with_name(path.name + ".json")
+
+
+def _move_with_sidecar(source, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        target = unique_destination(target.parent, target.name)
+    sidecar = _sidecar_of(source)
+    shutil.move(str(source), str(target))
+    if sidecar.is_file():
+        shutil.move(str(sidecar), str(_sidecar_of(target)))
+    return target
+
+
+def _patch_sidecar(path, answers_entry):
+    sidecar = _sidecar_of(path)
+    if not sidecar.is_file():
+        return
+    try:
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    payload.setdefault("review", {}).update(answers_entry)
+    try:
+        atomic_write_bytes(sidecar, json.dumps(payload, indent=1,
+                                               ensure_ascii=False).encode("utf-8"))
+    except OSError:
+        pass
+
+
+def _rewrite_manifest_paths(manifest_path, moves):
+    """Point the manifest at the post-review location of every moved file."""
+    if not moves:
+        return 0
+    path = Path(manifest_path)
+    if not path.is_file():
+        return 0
+    lines = []
+    changed = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        new_dest = moves.get(row.get("dest"))
+        if new_dest:
+            row["dest"] = new_dest
+            row["review"] = "moved"
+            changed += 1
+        lines.append(json.dumps(row, ensure_ascii=False))
+    if changed:
+        atomic_write_bytes(path, ("\n".join(lines) + "\n").encode("utf-8"))
+    return changed
+
+
+def review_media(root, answers=None, args=None):
+    """Walk every <bucket>/_ambiguous/ group and ask one yes/no question per file."""
+    root = Path(root).expanduser()
+    if not root.is_dir():
+        die(f"{root} is not a folder — pass the --out directory of a media run")
+    files = sorted(p for p in root.rglob(f"{REVIEW_DIR}/*") if p.is_file()
+                   and not p.name.endswith(".json"))
+    stats = {"asked": 0, "kept": 0, "rejected": 0, "skipped": 0, "dry": 0}
+    if not files:
+        info(f"nothing to review: no {REVIEW_DIR}/ groups under {root}")
+        return stats
+    reject_dir = root / (getattr(args, "reject_bucket", None) or REJECT_DIR)
+    answers_log = root / REVIEW_MANIFEST
+    moves = {}
+    manifest_path = getattr(args, "manifest", None) or root / MANIFEST_NAME
+    limit = getattr(args, "limit", None) or 0
+    for path in files:
+        if limit and stats["asked"] >= limit:
+            break
+        bucket_dir = path.parent.parent
+        bucket = bucket_dir.name
+        decision = {"bucket": bucket}
+        sidecar = _sidecar_of(path)
+        if sidecar.is_file():
+            try:
+                decision = json.loads(sidecar.read_text(encoding="utf-8")).get("decision") or decision
+            except (OSError, json.JSONDecodeError):
+                pass
+        question = review_question(decision)
+        answer = _answered(str(path), answers or {}, args)
+        if answer is None and getattr(args, "no_prompt", False):
+            answer = True                      # unattended: keep, and say so
+            stats["unanswered"] = stats.get("unanswered", 0) + 1
+        if answer is None:
+            if not getattr(args, "dry_run", False):
+                print(f"\n{path.relative_to(root)}")
+                evidence = (decision.get("meta") or {}).get("evidence") or decision.get("why")
+                if evidence:
+                    print(f"  evidence: {str(evidence)[:160]}")
+            answer = _ask(question)
+        stats["asked"] += 1
+        target = bucket_dir / path.name if answer else reject_dir / path.name
+        if getattr(args, "dry_run", False):
+            stats["dry"] += 1
+            verdict = "keep" if answer else f"reject -> {target.relative_to(root)}"
+            info(f"{path.relative_to(root)}: {question} {verdict}")
+            continue
+        try:
+            final = _move_with_sidecar(path, target)
+        except OSError as exc:
+            warn(f"could not move {path.name}: {exc}")
+            stats["skipped"] += 1
+            continue
+        moves[str(path)] = str(final)
+        stats["kept" if answer else "rejected"] += 1
+        _patch_sidecar(final, {"answer": answer, "question": question, "at": now_iso()})
+        with open(answers_log, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"path": str(path), "dest": str(final),
+                                     "bucket": bucket, "answer": answer,
+                                     "question": question, "at": now_iso()},
+                                    ensure_ascii=False) + "\n")
+    changed = _rewrite_manifest_paths(manifest_path, moves)
+    if not getattr(args, "dry_run", False):
+        info("")
+        rejected = (f", {stats['rejected']} rejected (-> {reject_dir.name}/)"
+                    if stats["rejected"] else "")
+        info(f"review: {stats['kept']} kept{rejected}, {stats['skipped']} error(s)"
+             + (f", {changed} manifest line(s) updated" if changed else ""))
+        if stats["kept"] or stats["rejected"]:
+            info(f"answers: {answers_log}")
+    return stats
+
+
+def review_mihon(backup, answers=None, args=None):
+    """Ask the yes/no question for every entry parked in the review category."""
+    review_name = getattr(args, "review_category", None) or REVIEW_CATEGORY
+    reject_name = (getattr(args, "reject_bucket", None)
+                   or (getattr(args, "default_bucket", None) or "Unsorted"))
+    loaded, container = load_backup(backup)
+    review_order = next((c.order for c in loaded.categories
+                         if norm_text(c.name) == norm_text(review_name)), None)
+    stats = {"asked": 0, "kept": 0, "rejected": 0, "dry": 0}
+    if review_order is None:
+        info(f"nothing to review: no {review_name!r} category in {backup}")
+        return stats
+    names_by_order = {c.order: c.name for c in loaded.categories}
+    # The sort report says which category the run itself added; removing exactly
+    # that one on "no" keeps memberships that existed before the sort.
+    added_by_run = {}
+    report_path = Path(backup).with_name(Path(backup).name + ".report.jsonl")
+    if report_path.is_file():
+        for line in report_path.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            order = row.get("category_order")
+            if row.get("title") and isinstance(order, int):
+                added_by_run[str(row["title"])] = order
+    pending = [m for m in loaded.mangas if review_order in m.categories]
+    if not pending:
+        info(f"nothing to review: no entry is in {review_name!r}")
+        return stats
+    reject_order = next((c.order for c in loaded.categories
+                         if norm_text(c.name) == norm_text(reject_name)), None)
+    categories = list(loaded.categories)
+    if reject_order is None:
+        reject_order = max([c.order for c in categories], default=0) + 1
+        categories.append(MihonCategory(reject_name[:60], reject_order))
+    limit = getattr(args, "limit", None) or 0
+    rewritten = []
+    decisions = []
+    pending_set = {id(m) for m in pending}
+    for manga in loaded.mangas:
+        if id(manga) not in pending_set or (limit and stats["asked"] >= limit):
+            rewritten.append(manga)
+            continue
+        decided_orders = {o for o in manga.categories if o != review_order}
+        if manga.title in added_by_run:
+            decided_orders = {added_by_run[manga.title]}
+        decided = [names_by_order.get(o, "?") for o in sorted(decided_orders)]
+        decision = {"bucket": decided[0] if decided else reject_name}
+        question = review_question(decision)
+        answer = _answered(manga.title, answers or {}, args)
+        if answer is None and getattr(args, "no_prompt", False):
+            answer = True
+            stats["unanswered"] = stats.get("unanswered", 0) + 1
+        if answer is None:
+            print(f"\n{manga.title}")
+            if manga.genres:
+                print(f"  genres: {', '.join(manga.genres[:6])}")
+            answer = _ask(question)
+        stats["asked"] += 1
+        stats["kept" if answer else "rejected"] += 1
+        decisions.append({"title": manga.title, "bucket": decision["bucket"],
+                          "answer": answer, "question": question})
+        keep = set(manga.categories) - {review_order}
+        if not answer:
+            keep = (keep - decided_orders) | {reject_order}
+        rewritten.append(manga.with_categories(keep))
+    if getattr(args, "dry_run", False):
+        for row in decisions:
+            info(f"{row['title']}: {row['question']} -> "
+                 f"{'keep' if row['answer'] else 'reject'}")
+        return stats
+    loaded.replace_mangas(rewritten)
+    out_path = Path(args.out).expanduser() if getattr(args, "out", None) else \
+        Path(backup).with_name(Path(backup).stem + ".reviewed.tachibk")
+    proto = loaded.encode(categories)
+    try:
+        check = MihonBackup(proto)
+    except ValueError as exc:
+        die(f"reviewed backup failed to parse ({exc}); nothing was written")
+    if len(check.mangas) != len(loaded.mangas):
+        die("reviewed backup lost manga entries; nothing was written")
+    atomic_write_bytes(out_path, wrap_backup(proto, container))
+    info("")
+    info(f"review: {stats['kept']} kept, {stats['rejected']} moved to {reject_name!r}")
+    info(f"wrote {out_path}  ({out_path.stat().st_size / 1024:.0f} KB, {container})")
+    log_path = out_path.with_name(out_path.name + ".review.jsonl")
+    write_jsonl(log_path, decisions)
+    info(f"answers: {log_path}")
+    return stats
+
+
+def cmd_review(args):
+    """`--out` alone = a media run; `--backup` (+ optional `--out` file) = Mihon."""
+    answers = load_answers(args.answers)
+    if args.backup:
+        review_mihon(args.backup, answers, args)
+    elif args.out:
+        review_media(args.out, answers, args)
+    else:
+        die("pass --out (a media run folder) or --backup (a sorted Mihon backup)")
 
 
 # --------------------------------------------------------------------------- #
@@ -2707,7 +3485,8 @@ def _common(parser):
                         help="items required to auto-accept a suggested bucket")
 
 
-def main(argv=None):
+def build_parser():
+    """The full CLI, also reused by the HTTP slot so defaults never drift."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -2723,6 +3502,9 @@ def main(argv=None):
     mihon.add_argument("--local-root", help="Mihon Local Source folder — also write ComicInfo.xml")
     mihon.add_argument("--no-comicinfo", action="store_true",
                        help="do not touch ComicInfo.xml even with --local-root")
+    mihon.add_argument("--review-category", default=REVIEW_CATEGORY,
+                       help=f"category that collects guessed buckets (default: {REVIEW_CATEGORY!r};"
+                            " empty string disables it)")
     mihon.add_argument("--all-entries", action="store_true",
                        help="also sort backed-up entries that are not in the library")
     mihon.set_defaults(func=cmd_mihon)
@@ -2744,6 +3526,38 @@ def main(argv=None):
     media.add_argument("--report", help=f"report path (default: <out>/{REPORT_NAME})")
     media.set_defaults(func=cmd_media)
 
+    serve = sub.add_parser(
+        "serve", help="run the nh-dw HTTP slot (sort/review/classify) on port 5013")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=5013)
+    serve.add_argument("--token", default="", help="require this token on every /api/ call")
+    serve.add_argument("--rules", help="Mihon rules JSON the slot sorts with (reloaded on change)")
+    serve.add_argument("--media-rules",
+                       help="rules JSON for /api/classify (default: built-in media taxonomy)")
+    serve.add_argument("--url", help="KoboldCpp endpoint for classify/sort (default: probe)")
+    serve.add_argument("--api-key", help="Bearer token for the endpoint")
+    serve.add_argument("--max-upload-mb", type=int, default=256)
+    serve.add_argument("--reject-bucket", default=None,
+                       help="where a 'no' answer sends a Mihon entry (default: Unsorted)")
+    serve.add_argument("--cors-origin", action="append", default=None,
+                       help="exact allowed browser origin (repeatable; default: *)")
+    serve.set_defaults(func=cmd_serve, no_prompt=True)
+
+    review = sub.add_parser("review",
+                            help="ask one yes/no question per ambiguous item (media or Mihon)")
+    review.add_argument("--out", help="media run output folder (walks every _ambiguous/ group)")
+    review.add_argument("--backup", help="sorted Mihon backup to review")
+    review.add_argument("--answers", help="JSONL answers: {path|title, answer: true/false}")
+    review.add_argument("--yes", action="store_true", help="accept every guess (no prompting)")
+    review.add_argument("--no", action="store_true", help="reject every guess (no prompting)")
+    review.add_argument("--reject-bucket", help=f"where 'no' goes (default: {REJECT_DIR}/)")
+    review.add_argument("--review-category", default=REVIEW_CATEGORY,
+                        help=f"Mihon review category (default: {REVIEW_CATEGORY!r})")
+    review.add_argument("--limit", type=int, help="answer at most N questions this pass")
+    review.add_argument("--manifest", help=f"media manifest to update (default: <out>/{MANIFEST_NAME})")
+    review.add_argument("--dry-run", action="store_true", help="print the questions, move nothing")
+    review.set_defaults(func=cmd_review, url=None, api_key=None, default_bucket=None)
+
     suggest = sub.add_parser("suggest", help="propose buckets from an existing library or report")
     suggest.add_argument("--backup", help="Mihon backup to mine for genres")
     suggest.add_argument("--report", help="sort-report.jsonl from a media run")
@@ -2759,7 +3573,11 @@ def main(argv=None):
     init.add_argument("--force", action="store_true")
     init.set_defaults(func=cmd_init_rules, url=None, api_key=None)
 
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
     # None -> use the ruleset's own new_bucket_min_items threshold
     if getattr(args, "accept_min", None) is None:
         args.accept_min = None
