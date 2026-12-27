@@ -84,6 +84,10 @@ so video and picture/manga are separate, properly-named top-level folders:
   it (`globals().get("KOBOLDCPP_GIT_REF") or "concedo"`), so the dead
   `arena/a9d15bb6` / `arena/fc0fadb6` dropdown entries are gone and the
   post-merge change is a single line.
+- **Re-land kit: [`reland/`](reland/README.md)** — the patch (+ bundle) to put
+  all of this work on top of a pristine upstream. The delta is 145 additions,
+  5 modifications, **zero deletions**, so re-applying is a merge-free exercise
+  in at most four files.
 - **Transition guide: [`MIGRATION.md`](MIGRATION.md)** — paths, modules, CLI
   commands, slot ports/tokens, moved config keys, the stricter CORS default, and
   a recipe for syncing upstream without fighting the restructure.
