@@ -89,7 +89,7 @@ class RequestBodyTooLargeError(ValueError):
 def decode_request_body(body, content_encoding, max_size):
     """Decode HTTP Content-Encoding values while bounding expanded payload size."""
     encodings = [encoding.strip().lower() for encoding in (content_encoding or "").split(",") if encoding.strip()]
-    decoded = body
+    decoded = body if body is not None else b""
     for encoding in reversed(encodings):
         if encoding == "identity":
             continue
@@ -115,6 +115,77 @@ def decode_request_body(body, content_encoding, max_size):
         if not decompressor.eof or decompressor.unused_data:
             raise RequestBodyEncodingError(f"Invalid {encoding} request body")
     return decoded
+
+def read_chunked_body(rfile, max_size):
+    """Read a bounded HTTP chunked body without unbounded line/read operations."""
+    body = bytearray()
+    for chunk_number in range(1, 513):
+        line = rfile.readline(8193)
+        if len(line) > 8192 or not line.endswith(b"\r\n"):
+            raise RequestBodyEncodingError("Invalid or oversized chunk header")
+        # RFC 9112 chunk-size is hexadecimal digits only.  Do not let int()
+        # accept signs, whitespace, or other Python-specific numeric syntax.
+        size_text = line[:-2].split(b";", 1)[0]
+        if not re.fullmatch(rb"[0-9A-Fa-f]+", size_text):
+            raise RequestBodyEncodingError("Invalid chunk length")
+        try:
+            chunk_length = int(size_text, 16)
+        except (TypeError, ValueError) as e:
+            raise RequestBodyEncodingError("Invalid chunk length") from e
+        if len(body) + chunk_length > max_size:
+            raise RequestBodyTooLargeError("Chunked request body exceeds the payload limit")
+        if chunk_length == 0:
+            # Consume a bounded trailer section, if present.  The terminating
+            # empty line is exactly CRLF, not an arbitrary whitespace line.
+            for _ in range(32):
+                trailer = rfile.readline(8193)
+                if len(trailer) > 8192 or not trailer.endswith(b"\r\n"):
+                    raise RequestBodyEncodingError("Invalid chunk trailer")
+                if trailer == b"\r\n":
+                    return bytes(body)
+            raise RequestBodyEncodingError("Too many chunk trailers")
+        chunk = rfile.read(chunk_length)
+        if len(chunk) != chunk_length or rfile.read(2) != b"\r\n":
+            raise RequestBodyEncodingError("Incomplete chunked request body")
+        body.extend(chunk)
+    raise RequestBodyEncodingError("Too many chunks in request body")
+
+
+def read_request_body(rfile, headers, max_size, chunked_max_size=None):
+    """Read one HTTP request body with strict framing and a hard size limit.
+
+    Returns None when neither Content-Length nor Transfer-Encoding is present.
+    Chunked bodies are decoded here so callers never forward ambiguous framing.
+    ``chunked_max_size`` optionally retains a separate legacy chunked ceiling
+    without reducing the limit for ordinary Content-Length bodies.
+    """
+    content_lengths = headers.get_all("Content-Length", [])
+    transfer_encodings = headers.get_all("Transfer-Encoding", [])
+    if len(content_lengths) > 1 or len(transfer_encodings) > 1:
+        raise RequestBodyEncodingError("Duplicate Content-Length or Transfer-Encoding header")
+    if content_lengths and transfer_encodings:
+        raise RequestBodyEncodingError("Content-Length and Transfer-Encoding cannot be combined")
+    if transfer_encodings:
+        if transfer_encodings[0].strip().lower() == "chunked":
+            chunk_limit = max_size if chunked_max_size is None else min(max_size, chunked_max_size)
+            return read_chunked_body(rfile, chunk_limit)
+        raise RequestBodyEncodingError("Unsupported Transfer-Encoding")
+    if not content_lengths:
+        return None
+    length_text = content_lengths[0].strip()
+    if not re.fullmatch(r"[0-9]+", length_text):
+        raise RequestBodyEncodingError("Invalid Content-Length")
+    try:
+        content_length = int(length_text)
+    except (TypeError, ValueError) as exc:
+        raise RequestBodyEncodingError("Invalid Content-Length") from exc
+    if content_length > max_size:
+        raise RequestBodyTooLargeError("Request body exceeds the payload limit")
+    body = rfile.read(content_length)
+    if len(body) != content_length:
+        raise RequestBodyEncodingError("Incomplete request body")
+    return body
+
 
 def parse_reqtimeout(value):
     try:
@@ -848,7 +919,7 @@ class MCPHTTPClient:
         data = json.dumps(message).encode("utf-8")
         req = urllib.request.Request(self.url, data=data, headers=self.headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+            with open_url_request(req, timeout=self.timeout) as response:
                 sid = response.headers.get("MCP-Session-Id","92604d65-d82c-468a-96e9-cf4463ba68fc")
                 if sid:
                     self.headers["MCP-Session-Id"] = sid
@@ -872,7 +943,7 @@ class MCPHTTPClient:
         data = json.dumps(message).encode("utf-8")
         req = urllib.request.Request(self.url,data=data,headers=self.headers,method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout):
+            with open_url_request(req, timeout=self.timeout):
                 pass
         except urllib.error.HTTPError as e: # Notifications may still return 204/empty; HTTPError means failure
             error_body = e.read().decode("utf-8", errors="replace")
@@ -3947,8 +4018,12 @@ def detokenize_ids(tokids,addspecial):
 def _websearch_url(url):
     """Validate a public HTTP(S) target and preserve existing URL escapes."""
     import ipaddress
-    parts = urllib.parse.urlsplit(url.strip())
-    if parts.scheme not in {"http", "https"} or not parts.hostname:
+    url = url.strip()
+    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in url):
+        raise ValueError("URL must not contain whitespace or control characters")
+    parts = urllib.parse.urlsplit(url)
+    if (parts.scheme not in {"http", "https"} or not parts.hostname
+            or "\\" in parts.netloc or parts.netloc.endswith(":")):
         raise ValueError("expected an HTTP(S) URL")
     if parts.username is not None or parts.password is not None:
         raise ValueError("credentials in URLs are not allowed")
@@ -3971,7 +4046,8 @@ def _websearch_fetch(url, random_agent=False):
         max_redirections = 5
 
         def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return super().redirect_request(req, fp, code, msg, headers, _websearch_url(newurl))
+            target = _websearch_url(urllib.parse.urljoin(req.full_url, newurl))
+            return super().redirect_request(req, fp, code, msg, headers, target)
 
     try:
         url = _websearch_url(url)
@@ -3988,7 +4064,10 @@ def _websearch_fetch(url, random_agent=False):
             ])
         user_agents = [user_agent,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36"]
-        opener = urllib.request.build_opener(PublicRedirectHandler())
+        opener = urllib.request.build_opener(
+            PublicRedirectHandler(),
+            urllib.request.HTTPSHandler(context=_request_ssl_context()),
+        )
         for attempt, current_agent in enumerate(user_agents):
             request = urllib.request.Request(url, headers={
                 "User-Agent": current_agent,
@@ -6160,14 +6239,132 @@ def admin_idle_timeout_expired(activity, timeout, now):
         and not activity.get("active_requests", 0)
         and (now - last_active).total_seconds() > timeout)
 
-def header_password_matches(headers, target_password, target_alt_password=None):
-    if not target_password:
+def _http_origin(url):
+    """Return a normalized HTTP origin, or None for an invalid URL."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        scheme = parts.scheme.lower()
+        if (scheme not in {'http', 'https'} or not parts.hostname
+                or parts.username is not None or parts.password is not None
+                or '\\' in parts.netloc or parts.netloc.endswith(':')):
+            return None
+        if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in str(url)):
+            return None
+        return scheme, parts.hostname.lower().rstrip('.'), parts.port or (
+            443 if scheme == 'https' else 80)
+    except (TypeError, ValueError):
+        return None
+
+
+class OriginBoundRequestRedirect(urllib.request.HTTPRedirectHandler):
+    """Do not forward credentials or authenticated bodies across origins."""
+
+    # Cross-origin redirects are public GET/HEAD requests only.  Do not carry
+    # over framing, cookies, or arbitrary application headers either.
+    forwarded_headers = {'user-agent', 'accept', 'accept-encoding'}
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        original_origin = _http_origin(req.full_url)
+        redirect_origin = _http_origin(newurl)
+        if original_origin is None or redirect_origin is None:
+            return None
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            return None
+        if original_origin == redirect_origin:
+            return redirected
+        if redirected.data is not None:
+            return None
+        for attr in ('headers', 'unredirected_hdrs'):
+            values = getattr(redirected, attr)
+            setattr(redirected, attr, {
+                key: value for key, value in values.items()
+                if key.lower() in self.forwarded_headers
+            })
+        return redirected
+
+
+def _request_ssl_context(ssl_context=None):
+    """Return a verified context unless insecure mode was explicitly selected."""
+    if ssl_context is not None:
+        return ssl_context
+    insecure = bool(nocertify or getattr(globals().get("args"), "nocertify", False))
+    return ssl._create_unverified_context() if insecure else ssl.create_default_context()
+
+
+def open_url_request(request, timeout=600, ssl_context=None):
+    """Open an HTTP(S) request with origin-bound credential forwarding."""
+    if _http_origin(getattr(request, "full_url", request)) is None:
+        raise ValueError("request URL must be an HTTP(S) URL without embedded credentials")
+    return urllib.request.build_opener(
+        OriginBoundRequestRedirect(),
+        urllib.request.HTTPSHandler(context=_request_ssl_context(ssl_context)),
+    ).open(request, timeout=timeout)
+
+
+def cors_origin_allowed(origin, host, allowed_origins=(), request_scheme=None):
+    """Allow same-origin browser calls or an explicit operator allowlist."""
+    if (not isinstance(origin, str) or not origin
+            or any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in origin)):
+        return False
+    if isinstance(allowed_origins, str):
+        allowed_origins = [allowed_origins]
+    try:
+        origin_parts = urllib.parse.urlsplit(origin)
+        origin_scheme = origin_parts.scheme.lower()
+        if (not origin_parts.scheme or not origin_parts.hostname
+                or origin_parts.username is not None or origin_parts.password is not None
+                or origin_parts.path not in ("", "/") or origin_parts.query or origin_parts.fragment
+                or "\\" in origin_parts.netloc or origin_parts.netloc.endswith(":")
+                or "?" in origin or "#" in origin):
+            return False
+        normalized = {str(item).rstrip("/") for item in (allowed_origins or ())}
+        if origin.rstrip("/") in normalized:
+            return True
+        if origin_scheme not in ("http", "https"):
+            return False
+        if request_scheme is not None and origin_scheme != str(request_scheme).lower():
+            return False
+        host = str(host or "")
+        if (any(char in host for char in ("/", "\\", "?", "#", "@"))
+                or any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in host)):
+            return False
+        host_parts = urllib.parse.urlsplit("//" + host)
+        if (not host_parts.hostname or host_parts.username is not None
+                or host_parts.password is not None or host_parts.path or host_parts.query
+                or host_parts.fragment or host_parts.netloc.endswith(":")):
+            return False
+        origin_port = origin_parts.port or (443 if origin_scheme == "https" else 80)
+        request_scheme = str(request_scheme or origin_scheme).lower()
+        if request_scheme not in ("http", "https"):
+            return False
+        # An omitted Host port means the request scheme's default port, not
+        # whatever port the attacker put in Origin.
+        host_port = host_parts.port or (443 if request_scheme == "https" else 80)
+        return (origin_parts.hostname.lower().rstrip(".") == host_parts.hostname.lower().rstrip(".")
+                and origin_port == host_port)
+    except (TypeError, ValueError):
+        return False
+
+
+def header_password_matches(headers, target_password, target_alt_password=None, require_auth=False):
+    """Check a Bearer credential using the API/admin password policy.
+
+    Ordinary generation routes are public when the primary API password is
+    empty; an admin-only password does not independently enable API auth.
+    Privileged routes pass require_auth=True and therefore never treat an
+    empty credential as proof of authentication.  A configured alternate
+    credential remains valid for both kinds of route.
+    """
+    if not require_auth and not target_password:
         return True
     auth_header = headers.get('Authorization', '')
-    if not auth_header.startswith('Bearer '):
-        return False
-    token = auth_header[len('Bearer '):].strip()
-    return token == target_password or bool(target_alt_password and token == target_alt_password)
+    token = auth_header[len('Bearer '):].strip() if auth_header.startswith('Bearer ') else ''
+    if target_password and token == target_password:
+        return True
+    if target_alt_password and token == target_alt_password:
+        return True
+    return False
 
 ###########################################################
 ###   A simple reverse proxy used in Kcpp Router mode   ###
@@ -6211,14 +6408,43 @@ class KcppProxyHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle(self):
         upstream_port = self.server.upstream_port
-        length = self.headers.get("Content-Length") #  read request body
-        body = None
-        if length:
-            body = self.rfile.read(int(length))
-        headers = {} # forward headers
+        max_pl = int(args.maxrequestsize) if args.maxrequestsize else 32
+        max_payload_size = 1024*1024*max_pl
+        try:
+            body = read_request_body(
+                self.rfile, self.headers, max_payload_size,
+                chunked_max_size=48 * 1024 * 1024)
+        except RequestBodyTooLargeError:
+            self.close_connection = True
+            self.send_error(413, "Request body too large")
+            return
+        except RequestBodyEncodingError as e:
+            self.close_connection = True
+            self.send_error(400, str(e))
+            return
+        try:
+            # The upstream still receives the original encoded bytes.  Validate
+            # the expanded representation here so a small compressed body cannot
+            # bypass the configured request-size limit there.
+            decode_request_body(
+                body, self.headers.get('content-encoding', ''), max_payload_size)
+        except RequestBodyTooLargeError:
+            self.close_connection = True
+            self.send_error(413, "Decompressed request body too large")
+            return
+        except RequestBodyEncodingError as e:
+            self.close_connection = True
+            status = 415 if str(e).startswith("Unsupported Content-Encoding:") else 400
+            self.send_error(status, str(e))
+            return
+        headers = {} # forward headers with unambiguous framing
         for k, v in self.headers.items():
-            if k.lower() not in self.HOP_BY_HOP:
+            if k.lower() not in self.HOP_BY_HOP and k.lower() != "content-length":
                 headers[k] = v
+        if body is not None:
+            # Chunked input has been decoded to bytes; never forward the old
+            # Transfer-Encoding or a stale Content-Length upstream.
+            headers["Content-Length"] = str(len(body))
         headers["Connection"] = "close"
 
         global global_memory
@@ -6235,7 +6461,8 @@ class KcppProxyHandler(http.server.BaseHTTPRequestHandler):
         autoswapEnabled = global_memory["autoswapmode"] is not None and global_memory["autoswapmode"]
         model_switch_pass = False
         # The worker checks each route's access rules. Only authenticated requests may trigger a model reload here.
-        can_reload = header_password_matches(self.headers, (args.password or "").strip(), args.adminpassword)
+        can_reload = header_password_matches(
+            self.headers, (args.password or "").strip(), args.adminpassword, require_auth=True)
 
         with proxy_reload_lock:
             if can_reload and is_post and (is_completions_path or is_chat_completions_path or (not autoswapEnabled and is_wake_request)):
@@ -6267,8 +6494,8 @@ class KcppProxyHandler(http.server.BaseHTTPRequestHandler):
                             'Content-Type': 'application/json',
                             'Content-Length': str(len(reqbody)),
                         }
-                        if args.adminpassword:
-                            reqheaders["Authorization"] = f"Bearer {args.adminpassword}"
+                        if args.adminpassword or args.password:
+                            reqheaders["Authorization"] = f"Bearer {args.adminpassword or args.password}"
                         conn = http.client.HTTPConnection('localhost', upstream_port, timeout=args.reqtimeout)
                         conn.request("POST", "/api/admin/reload_config", body=reqbody, headers=reqheaders)
                         resp = conn.getresponse()
@@ -6321,8 +6548,8 @@ class KcppProxyHandler(http.server.BaseHTTPRequestHandler):
                         'Content-Type': 'application/json',
                         'Content-Length': str(len(reqbody)),
                     }
-                    if args.adminpassword:
-                        reqheaders["Authorization"] = f"Bearer {args.adminpassword}"
+                    if args.adminpassword or args.password:
+                        reqheaders["Authorization"] = f"Bearer {args.adminpassword or args.password}"
                     conn = http.client.HTTPConnection('localhost', upstream_port, timeout=args.reqtimeout)
                     conn.request("POST", "/api/admin/reload_config", body=reqbody, headers=reqheaders)
                     resp = conn.getresponse()
@@ -7656,9 +7883,12 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                 return False
         return True
 
-    def secure_endpoint(self): #returns false if auth fails. caller should exit
-        #handle password stuff
-        auth_ok = header_password_matches(self.headers, password, args.adminpassword)
+    def secure_endpoint(self, require_auth=False): #returns false if auth fails. caller should exit
+        # Ordinary generation/API routes retain the configured public mode when
+        # no API password is set.  State-changing administrative routes opt in
+        # to require_auth so an empty password can never authorize them.
+        auth_ok = header_password_matches(
+            self.headers, password, args.adminpassword, require_auth=require_auth)
         if auth_ok is False:
             self.send_response(401)
             self.end_headers(content_type='application/json')
@@ -7936,7 +8166,8 @@ Change Mode<br>
             response_body = (json.dumps({"name":"KoboldAI Lite","short_name":"KoboldAI Lite","description":"Progressive Web App for KoboldAI Lite","start_url":"./","scope":".","display":"standalone","background_color":"#303030","theme_color":"#337ab7","orientation":"portrait-primary","icons":[{"src":"data:image/png;base64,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","type":"image/png","sizes":"150x150"}]}).encode())
 
         elif clean_path.endswith(('/api/v1/model', '/api/latest/model')):
-            auth_ok = header_password_matches(self.headers, password, args.adminpassword)
+            auth_ok = header_password_matches(
+                self.headers, password, args.adminpassword)
             modelNameToReturn = friendlymodelname
             if autoswapmode and textName is not None:
                 modelNameToReturn = textName
@@ -7966,7 +8197,7 @@ Change Mode<br>
 
         elif clean_path.endswith(('/api/admin/list_options')):  # used by admin to get info about a kcpp instance
             opts = []
-            if args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
+            if args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword, password, require_auth=True):
                 opts = get_current_admindir_list()
             response_body = (json.dumps(opts).encode())
 
@@ -8327,59 +8558,37 @@ Change Mode<br>
         global thinkformats
         global modelbusy, batched_request_runner_count, requestsinqueue, currentusergenkey, totalgens, pendingabortkey, lastuploadedcomfyimg, lastgeneratedcomfyimg, lastgeneratedcachedpayload, lastgeneratedcachedpayloadkey, currgenimgkey, sdcpp_current_job, sdcpp_last_job, multiplayer_turn_major, multiplayer_turn_minor, multiplayer_story_data_compressed, multiplayer_dataformat, multiplayer_lastactive, net_save_slots, has_vision_support, savestate_limit, mcp_lock, savedata_obj
         global autoswapmode, textName, sttName, ttsName, embedName, musicName, imageName, mmprojName
-        contlenstr = self.headers['content-length']
-        content_length = 0
-        body = None
         max_pl = int(args.maxrequestsize) if args.maxrequestsize else 32
         max_payload_size = 1024*1024*max_pl
-        if contlenstr:
-            content_length = int(contlenstr)
-            if content_length > max_payload_size: #payload size limit
-                self.send_response(500)
-                self.end_headers(content_type='application/json')
-                self.wfile.write(json.dumps({"detail": {
-                "msg": f"Payload is too big. Max payload size is {max_pl}MB.",
-                "type": "bad_input",
-                }}).encode())
-                return
-            body = self.rfile.read(content_length)
-        elif self.headers.get('transfer-encoding', '').lower()=="chunked":
-            content_length = 0
-            chunklimit = 0  # do not process more than 512 chunks, prevents bad actors
-            body = b''
-            try:
-                while True:
-                    chunklimit += 1
-                    line = self.rfile.readline().strip()
-                    if line:
-                        chunk_length = max(0,int(line, 16))
-                        content_length += chunk_length
-                    if not line or chunklimit > 512 or content_length > (1024*1024*48): #48mb payload limit
-                        self.send_response(500)
-                        self.end_headers(content_type='application/json')
-                        self.wfile.write(json.dumps({"detail": {
-                        "msg": "Payload is too big. Max payload size is 48MB.",
-                        "type": "bad_input",
-                        }}).encode())
-                        return
-                    if chunk_length != 0:
-                        chunk = self.rfile.read(chunk_length)
-                        body += chunk
-                    self.rfile.readline()
-                    if chunk_length == 0:
-                        break
-            except Exception:
-                self.send_response(500)
-                self.end_headers(content_type='application/json')
-                self.wfile.write(json.dumps({"detail": {
-                "msg": "Failed to parse chunked request.",
-                "type": "bad_input",
-                }}).encode())
-                return
+
+        def body_error(code, message):
+            # Do not leave an unread or malformed body on a persistent socket.
+            self.close_connection = True
+            payload = json.dumps({"detail": {
+                "msg": message, "type": "bad_input",
+            }}).encode()
+            self.send_response(code)
+            self.send_header('content-length', str(len(payload)))
+            self.end_headers(content_type='application/json')
+            self.wfile.write(payload)
+
+        try:
+            # Retain the existing 48 MB chunked ceiling while also honoring
+            # the configured request-size limit for either framing mode.
+            body = read_request_body(
+                self.rfile, self.headers, max_payload_size,
+                chunked_max_size=48 * 1024 * 1024)
+        except RequestBodyTooLargeError:
+            body_error(413, f"Payload is too big. Max payload size is {max_pl}MB.")
+            return
+        except RequestBodyEncodingError as e:
+            body_error(400, str(e))
+            return
 
         try:
             body = decode_request_body(body, self.headers.get('content-encoding', ''), max_payload_size)
         except RequestBodyTooLargeError:
+            self.close_connection = True
             self.send_response(413)
             self.end_headers(content_type='application/json')
             self.wfile.write(json.dumps({"detail": {
@@ -8390,6 +8599,7 @@ Change Mode<br>
         except RequestBodyEncodingError as e:
             utfprint("Request Body Encoding Error: " + str(e))
             response_code = 415 if str(e).startswith("Unsupported Content-Encoding:") else 400
+            self.close_connection = True
             self.send_response(response_code)
             self.end_headers(content_type='application/json')
             self.wfile.write(json.dumps({"detail": {
@@ -8402,10 +8612,15 @@ Change Mode<br>
         clean_path = self.path.split("?")[0] #for cases where we do not want query params
         response_body = None
         response_code = 200
-        if clean_path.startswith('/sdcpp/v1/') and not self.secure_endpoint():
+        cancel_match = re.fullmatch(r'/sdcpp/v1/jobs/([^/]+)/cancel', clean_path)
+        privileged_sdcpp = (bool(cancel_match) or clean_path in (
+            '/sdcpp/v1/models/refresh', '/sdcpp/v1/models/load', '/sdcpp/v1/models/unload'))
+        if privileged_sdcpp:
+            if not self.secure_endpoint(require_auth=True):
+                return
+        elif clean_path.startswith('/sdcpp/v1/') and not self.secure_endpoint():
             return
 
-        cancel_match = re.fullmatch(r'/sdcpp/v1/jobs/([^/]+)/cancel', clean_path)
         if cancel_match:
             cancelled = sdcpp_cancel_job(cancel_match.group(1))
             if cancelled is None:
@@ -8724,7 +8939,7 @@ Change Mode<br>
 
         elif clean_path.startswith(("/api/admin/reload_config")):
             resp = {"success": False}
-            if global_memory and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
+            if global_memory and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword, password, require_auth=True):
                 targetfile = ""
                 baseconfig = ""
                 try:
@@ -8920,7 +9135,7 @@ Change Mode<br>
             response_body = None
             use_jinja = args.jinja
             if clean_path.endswith('/api/admin/check_state'):
-                if global_memory and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
+                if global_memory and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword, password, require_auth=True):
                     accepted_request = True
                     cur_states = []
                     for sl in range(savestate_limit): #0,1,2,3
@@ -8933,7 +9148,7 @@ Change Mode<br>
                 else:
                     response_body = (json.dumps({"success": False, "old_states":[], "new_state_size":0, "new_tokens":0}).encode())
             elif clean_path.endswith('/api/admin/load_state'):
-                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
+                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword, password, require_auth=True):
                     accepted_request = True
                     targetslot = 0
                     try:
@@ -8949,7 +9164,7 @@ Change Mode<br>
                 else:
                     response_body = (json.dumps({"success": False, "new_tokens":0}).encode())
             elif clean_path.endswith('/api/admin/save_state'):
-                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
+                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword, password, require_auth=True):
                     accepted_request = True
                     targetslot = 0
                     try:
@@ -8965,7 +9180,7 @@ Change Mode<br>
                 else:
                     response_body = (json.dumps({"success": False, "new_state_size":0, "new_tokens":0}).encode())
             elif clean_path.endswith('/api/admin/clear_state'):
-                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
+                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword, password, require_auth=True):
                     accepted_request = True
                     result = handle.clear_state_kv()
                     response_body = (json.dumps({"success": result}).encode())
@@ -9802,15 +10017,18 @@ Change Mode<br>
 
     def end_headers(self, content_type=None):
         origin = getattr(self, 'headers', {}).get('Origin')
+        allowed_origins = getattr(args, 'cors_origin', None) or []
         if origin:
-            self.send_header('access-control-allow-origin', origin)
-            self.send_header('access-control-allow-credentials', 'true')
             self.send_header('vary', 'Origin')
+            request_scheme = "https" if isinstance(getattr(self, 'connection', None), ssl.SSLSocket) else "http"
+            if cors_origin_allowed(origin, self.headers.get('Host', ''), allowed_origins, request_scheme):
+                self.send_header('access-control-allow-origin', origin)
+                self.send_header('access-control-allow-credentials', 'true')
+                self.send_header('access-control-allow-private-network', 'true')
         else:
             self.send_header('access-control-allow-origin', '*')
         self.send_header('access-control-allow-methods', '*')
-        self.send_header('access-control-allow-headers', '*, Accept, Content-Type, Content-Length, Content-Encoding, Cache-Control, Accept-Encoding, X-CSRF-Token, Client-Agent, X-Fields, Content-Type, Authorization, X-Requested-With, X-HTTP-Method-Override, apikey, genkey')
-        self.send_header('access-control-allow-private-network', 'true')
+        self.send_header('access-control-allow-headers', 'Accept, Content-Type, Content-Length, Content-Encoding, Cache-Control, Accept-Encoding, X-CSRF-Token, Client-Agent, X-Fields, Authorization, X-Requested-With, X-HTTP-Method-Override, apikey, genkey')
         self.send_header("cache-control", "no-store")
         if content_type is not None:
             self.send_header('content-type', content_type)
@@ -9859,9 +10077,23 @@ def RunServerMultiThreaded(addr, port, server_handler, on_ready=None):
 
         def run(self):
             global exitcounter
+            try:
+                self._run_server()
+            except (KeyboardInterrupt, SystemExit):
+                pass
+            except Exception as exc:
+                print(f"HTTP worker failed: {exc}")
+            finally:
+                # A worker that exits for any reason must wake the main loop;
+                # otherwise a constructor/serve_forever failure can hang it.
+                exitcounter = 999
+
+        def _run_server(self):
+            global exitcounter
             handler = server_handler(addr, port)
             with http.server.HTTPServer((addr, port), handler, False) as self.httpd:
                 try:
+                    worker_socket = self.httpd.socket
                     if ipv4_sock and ipv6_sock:
                         self.httpd.socket = ipv4_sock if self.i < (num_server_threads/2) else ipv6_sock
                     elif ipv6_sock:
@@ -9871,17 +10103,21 @@ def RunServerMultiThreaded(addr, port, server_handler, on_ready=None):
                     else:
                         print("ERROR: Both IPv4 and IPv6 cannot bind. Server features will not work.")
                         return
+                    # HTTPServer allocated an unused socket before bind_and_activate=False.
+                    # Do not leak it when replacing it with the shared listener.
+                    worker_socket.close()
 
                     self.httpd.server_bind = self.server_close = lambda self: None
                     self.httpd.serve_forever()
                 except (KeyboardInterrupt,SystemExit):
+                    # A request worker must never terminate the whole process.
+                    # The main server loop observes exitcounter and stops peers.
                     exitcounter = 999
-                    self.httpd.server_close()
-                    sys.exit(0)
+                    return
+                except Exception as exc:
+                    print(f"HTTP worker stopped: {exc}")
                 finally:
-                    exitcounter = 999
                     self.httpd.server_close()
-                    os._exit(0)
         def stop(self):
             global exitcounter
             exitcounter = 999
@@ -9893,19 +10129,29 @@ def RunServerMultiThreaded(addr, port, server_handler, on_ready=None):
     threadArr = []
     for i in range(num_server_threads):
         threadArr.append(Thread(i))
+    exit_code = 0
     try:
         if on_ready:
             on_ready()
-        while 1:
-            time.sleep(10)
+        while exitcounter < 100:
+            time.sleep(1)
     except (KeyboardInterrupt,SystemExit) as exc:
         exitcounter = 999
+        exit_code = exc.code if isinstance(exc, SystemExit) else 0
+    except Exception:
+        # Readiness callbacks and other unexpected failures must not strand
+        # daemon workers with a listening socket.
+        exitcounter = 999
+        raise
+    finally:
         for i in range(num_server_threads):
             try:
                 threadArr[i].stop()
             except Exception:
                 continue
-        sys.exit(exc.code if isinstance(exc, SystemExit) else 0)
+    # This is the main server thread's deliberate shutdown path.  Worker
+    # threads only signal exitcounter and never call os._exit().
+    sys.exit(exit_code)
 
 # Based on https://github.com/mathgeniuszach/xdialog/blob/main/xdialog/zenity_dialogs.py - MIT license | - Expanded version by Henk717
 def zenity(filetypes=None, initialdir="", initialfile="", multiple=False, **kwargs) -> Tuple[int, object]:
@@ -12480,7 +12726,7 @@ def make_url_request(url, data, method='POST', headers={}, timeout=600, error_in
         else:
             request = urllib.request.Request(url, headers=headers, method=method)
         response_data = ""
-        with urllib.request.urlopen(request,timeout=timeout) as response:
+        with open_url_request(request, timeout=timeout) as response:
             if error_info is not None:
                 error_info["status"] = response.status
             content_type = response.headers.get('Content-Type', '')
@@ -13195,7 +13441,8 @@ def run_horde_worker(args, api_key, worker_name, worker_id, parallel_batching_th
         try:
             messages_url = payload.pop("messages_url", None)
             if messages_url:
-                with urllib.request.urlopen(messages_url, timeout=10) as response:
+                request = urllib.request.Request(messages_url)
+                with open_url_request(request, timeout=10) as response:
                     source = gzip.GzipFile(fileobj=response) if response.headers.get('Content-Encoding', '').lower() == 'gzip' else response
                     body = source.read(36 * 1024 * 1024 + 1)
                 if len(body) > 36 * 1024 * 1024:
@@ -13243,7 +13490,7 @@ def run_horde_worker(args, api_key, worker_name, worker_id, parallel_batching_th
                     try:
                         request = urllib.request.Request(genurl, data=json.dumps(payload).encode('utf-8'), headers=horde_headers(True))
                         request.add_header('Content-Type', 'application/json')
-                        with urllib.request.urlopen(request, timeout=args.reqtimeout) as response:
+                        with open_url_request(request, timeout=args.reqtimeout) as response:
                             if 'text/event-stream' not in response.headers.get('Content-Type', ''):
                                 generation = json.loads(response.read())
                                 return
@@ -13686,7 +13933,7 @@ def reload_from_new_args(newargs):
     try:
         args.istemplate = False
         newargs = convert_invalid_args(newargs)
-        protected_args = ["remotetunnel","showgui","port","host","port_param","admin","adminpassword","password","adminunloadtimeout","routermode","admindir","ssl","nocertify","benchmark","prompt","config","baseconfig","downloaddir","rpcmode","rpchost","rpcport","rpcdevice","rpccache","allow_config_onready"]
+        protected_args = ["cors_origin","remotetunnel","showgui","port","host","port_param","admin","adminpassword","password","adminunloadtimeout","routermode","admindir","ssl","nocertify","benchmark","prompt","config","baseconfig","downloaddir","rpcmode","rpchost","rpcport","rpcdevice","rpccache","allow_config_onready"]
         for key, value in newargs.items(): #do not overwrite certain values
             if key == "onready" and getattr(args, "allow_config_onready", False):
                 setattr(args, key, value)
@@ -13878,22 +14125,21 @@ def resolve_huggingface_xet_url(input_url):
     def resolve_with_context(ssl_context=None):
         req = urllib.request.Request(input_url, headers={'User-Agent': 'Mozilla/5.0'}, method="HEAD")
         try:
-            with urllib.request.urlopen(req, timeout=10, context=ssl_context) as response:
+            with open_url_request(req, timeout=10, ssl_context=ssl_context) as response:
                 return response.geturl()
         except Exception:
             req = urllib.request.Request(input_url, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=10, context=ssl_context) as response:
+            with open_url_request(req, timeout=10, ssl_context=ssl_context) as response:
                 return response.geturl()
 
+    # Certificate verification is the default.  The only unverified context is
+    # the explicit --nocertify mode; never downgrade after an arbitrary error.
+    context = _request_ssl_context()
     try:
-        resolved_url = resolve_with_context()
-    except Exception as first_error:
-        try:
-            import ssl
-            resolved_url = resolve_with_context(ssl._create_unverified_context())
-        except Exception as e:
-            print(f"Could not pre-resolve Hugging Face URL, using original URL: {first_error}; {e}")
-            return input_url
+        resolved_url = resolve_with_context(context)
+    except Exception as e:
+        print(f"Could not pre-resolve Hugging Face URL, using original URL: {e}")
+        return input_url
     # resolved_host = urllib.parse.urlparse(resolved_url).netloc.lower()
     if ("xet-bridge" in resolved_url) and resolved_url != input_url:
         utfprint(f"Resolved Hugging Face xet URL to {resolved_url}", 0)
@@ -16077,6 +16323,8 @@ if __name__ == '__main__':
     advparser.add_argument("--quiet", help="Enable quiet mode, which hides generation inputs and outputs in the terminal. Quiet mode is automatically enabled when running a horde worker.", action='store_true')
     advparser.add_argument("--ratelimit", metavar=('[seconds]'), help="If enabled, rate limit generative request by IP address. Each IP can only send a new request once per X seconds.", type=int, default=0)
     advparser.add_argument("--reasoningeffort", help="A quick way to set the default reasoning effort. API values override this.", type=str, choices=['default','none','low','medium','high','xhigh'], default="default")
+    advparser.add_argument("--cors-origin", action="append", default=[], metavar="ORIGIN",
+                           help="Allow credentialed cross-origin browser access from ORIGIN (repeatable; same-origin is always allowed)")
     advparser.add_argument("--remotetunnel", help="Uses Cloudflare to create a remote tunnel, allowing you to access koboldcpp remotely over the internet even behind a firewall.", action='store_true')
     advparser.add_argument("--ropeconfig", help="If set, uses customized RoPE scaling from configured frequency scale and frequency base (e.g. --ropeconfig 0.25 10000). Otherwise, uses NTK-Aware scaling set automatically based on context size. For linear rope, simply set the freq-scale and ignore the freq-base",metavar=('[rope-freq-scale]', '[rope-freq-base]'), default=[0.0, 10000.0], type=float, nargs='+')
     advparser.add_argument("--savedatafile", metavar=('[savefile]'), help="If enabled, creates or opens a persistent database file on the server, that allows users to save and load their data remotely. A new file is created if it does not exist.", default="")

@@ -31,15 +31,19 @@ import json
 import mimetypes
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
+MIN_DPI = 72
+MAX_DPI = 300
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 VISION_PERSONA = (
@@ -100,6 +104,55 @@ def strip_url_suffix(base):
     return base
 
 
+def _http_origin(url):
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        if (scheme not in ("http", "https") or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or "\\" in parsed.netloc or parsed.netloc.endswith(":")):
+            return None
+        if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in str(url)):
+            return None
+        return scheme, parsed.hostname.lower().rstrip("."), parsed.port or (
+            443 if scheme == "https" else 80)
+    except (TypeError, ValueError):
+        return None
+
+
+class _OriginBoundRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Do not forward request payloads or credentials to another origin."""
+
+    forwarded_headers = {"user-agent", "accept", "accept-encoding"}
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        original_origin = _http_origin(req.full_url)
+        redirect_origin = _http_origin(newurl)
+        if original_origin is None or redirect_origin is None:
+            return None
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None or original_origin == redirect_origin:
+            return redirected
+        if redirected.data is not None:
+            return None
+        for attr in ("headers", "unredirected_hdrs"):
+            values = getattr(redirected, attr)
+            setattr(redirected, attr, {
+                key: value for key, value in values.items()
+                if key.lower() in self.forwarded_headers
+            })
+        return redirected
+
+
+def _open_url(request, timeout):
+    if _http_origin(request.full_url) is None:
+        raise ValueError("translator request URL must be HTTP(S) without embedded credentials")
+    return urllib.request.build_opener(
+        _OriginBoundRedirectHandler(),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+    ).open(request, timeout=timeout)
+
+
 def resolve_vision_endpoint(args):
     base = args.url or os.environ.get("KCPP_URL")
     if not base:
@@ -141,7 +194,7 @@ def http_json(url, payload=None, timeout=300):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json", "Client-Agent": "manga-translator:1.0:arena"}
     req = urllib.request.Request(url, data=data, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _open_url(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
@@ -228,6 +281,17 @@ def tool_exists(name):
     return shutil.which(name) is not None
 
 
+def validate_dpi(value):
+    """Bound rasterization work consistently across CLI and web callers."""
+    try:
+        dpi = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"dpi must be an integer from {MIN_DPI} to {MAX_DPI}") from exc
+    if not MIN_DPI <= dpi <= MAX_DPI:
+        raise ValueError(f"dpi must be an integer from {MIN_DPI} to {MAX_DPI}")
+    return dpi
+
+
 def pdf_has_text_layer(pdf):
     try:
         out = subprocess.run(["pdftotext", "-q", str(pdf), "-"],
@@ -239,6 +303,7 @@ def pdf_has_text_layer(pdf):
 
 def pdf_rasterize(pdf, dpi):
     """Rasterize PDF pages to PNGs; returns list of image paths (ordered by page number)."""
+    dpi = validate_dpi(dpi)
     if not tool_exists("pdftoppm"):
         die("pdftoppm not found — install poppler-utils ('apt install poppler-utils', "
             "preinstalled on Colab) or use --text-layer-only sources.")
@@ -490,6 +555,7 @@ def _text_page(page, to, font, font_s, size=(1240, 1754)):
 def render_translated(result, src_path, outdir, dpi=150):
     """Render translation panels back onto pages: <stem>_translated.pdf (PDFs) or
     <stem>_translated.png (images). Returns list of Paths; [] when Pillow is missing."""
+    dpi = validate_dpi(dpi)
     try:
         from PIL import Image
     except ImportError:
@@ -549,6 +615,10 @@ def main():
                     help="skip rendering output images/PDF (text outputs only)")
     ap.add_argument("--think", action="store_true", help="enable model thinking per page (slower, deeper)")
     args = ap.parse_args()
+    try:
+        args.dpi = validate_dpi(args.dpi)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     base = resolve_vision_endpoint(args)
     text_base = resolve_text_endpoint(args)

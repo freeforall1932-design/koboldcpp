@@ -36,6 +36,7 @@ idle timeout) and send `bypass-tunnel-reminder: true` for *.loca.lt URLs.
 
 import argparse
 import base64
+import errno
 import glob as globmod
 import hashlib
 import io
@@ -43,9 +44,13 @@ import json
 import math
 import mimetypes
 import os
+import re
+import ssl
+import stat
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
@@ -73,8 +78,11 @@ EMBED_BATCH = 16
 VECS_SCHEMA = 1
 BLOB_VERSION = "v1"
 
-# Set by resolve_endpoint(); attached to every request when present.
+# Set by resolve_endpoint(). Credentials are only attached to requests for the
+# selected endpoint origin; a key from an endpoint file is never forwarded to a
+# different host merely because a caller supplied --url.
 API_KEY = None
+API_ORIGIN = None
 
 # nh-dw-2.0 INDEX_SCHEMA = 1 gallery row positions (src/library/indexFormat.ts ROW).
 ROW_ID, ROW_MEDIA_ID, ROW_TITLE, ROW_PAGES, ROW_UPLOADED, ROW_TAG_IDS, ROW_THUMB_EXT = range(7)
@@ -178,12 +186,71 @@ def die(msg):
     sys.exit(1)
 
 
-def request_headers(url, ctype="application/json", accept=None):
-    """Shared request headers: auth bearer, LocalTunnel reminder bypass."""
+def _url_origin(url):
+    """Return (scheme, hostname, effective port), or None for a non-HTTP URL."""
+    try:
+        parsed = urllib.parse.urlsplit(str(url))
+        scheme = parsed.scheme.lower()
+        if (scheme not in ("http", "https") or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or "\\" in parsed.netloc or parsed.netloc.endswith(":")):
+            return None
+        if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in str(url)):
+            return None
+        port = parsed.port or (443 if scheme == "https" else 80)
+        return scheme, parsed.hostname.lower().rstrip("."), port
+    except (TypeError, ValueError):
+        return None
+
+
+def _same_origin(first, second):
+    first_origin, second_origin = _url_origin(first), _url_origin(second)
+    return first_origin is not None and first_origin == second_origin
+
+
+class _OriginBoundRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Do not carry endpoint credentials to a different redirect origin."""
+
+    forwarded_headers = {"user-agent", "accept", "accept-encoding"}
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        original_origin = _url_origin(req.full_url)
+        redirect_origin = _url_origin(newurl)
+        if original_origin is None or redirect_origin is None:
+            return None
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and original_origin != redirect_origin:
+            # A redirected POST body is just as sensitive as its credentials.
+            # urllib turns 301/302/303 POSTs into GETs; preserve that safe case
+            # and reject 307/308 redirects that would carry the body onward.
+            if redirected.data is not None:
+                return None
+            for attr in ("headers", "unredirected_hdrs"):
+                values = getattr(redirected, attr)
+                setattr(redirected, attr, {
+                    key: value for key, value in values.items()
+                    if key.lower() in self.forwarded_headers
+                })
+        return redirected
+
+
+def _open_url(request, timeout):
+    # urllib's default redirect handler copies request headers.  Use the
+    # origin-aware handler for every librarian request, including streaming.
+    if _url_origin(request.full_url) is None:
+        raise ValueError("librarian request URL must be HTTP(S) without embedded credentials")
+    return urllib.request.build_opener(
+        _OriginBoundRedirectHandler(),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+    ).open(request, timeout=timeout)
+
+
+def request_headers(url, ctype="application/json", accept=None, include_auth=True):
+    """Shared request headers, with credentials bound to the selected origin."""
     h = {"Content-Type": ctype, "Client-Agent": "librarian:1.0:arena"}
     if accept:
         h["Accept"] = accept
-    if API_KEY:
+    if include_auth and API_KEY and API_ORIGIN and _same_origin(url, API_ORIGIN):
         h["Authorization"] = "Bearer " + API_KEY
     if ".loca.lt" in url:
         # LocalTunnel otherwise serves its HTML interstitial instead of JSON.
@@ -192,51 +259,62 @@ def request_headers(url, ctype="application/json", accept=None):
 
 
 def resolve_endpoint(args):
-    global API_KEY
+    global API_KEY, API_ORIGIN
     base = getattr(args, "url", None) or getattr(args, "url_top", None) or os.environ.get("KCPP_URL")
-    file_key = None
-    # endpoint files are consulted for url AND api_key even when --url was passed
-    # (Colab writes the ApiPassword only into koboldcpp_endpoint.json).
+    endpoint_files = []
+    # Endpoint files may supply a URL and key, but a file key is eligible only
+    # when that file's URL has the same origin as the selected endpoint.
     for cand in (Path.cwd() / "koboldcpp_endpoint.json", SCRIPT_DIR / "koboldcpp_endpoint.json"):
         if cand.is_file():
             try:
                 data = json.loads(cand.read_text(encoding="utf-8"))
-                if not base and data.get("url"):
-                    base = data.get("url")
-                    print(f"using endpoint from {cand}")
-                if not file_key and data.get("api_key"):
-                    file_key = data.get("api_key")
+                if isinstance(data, dict):
+                    endpoint_files.append((cand, data))
+                    if not base and data.get("url"):
+                        base = data.get("url")
+                        print(f"using endpoint from {cand}")
             except Exception:
                 pass
-        if base and file_key:
-            break
     if not base:
         die("no endpoint. Pass --url http://...trycloudflare.com (see the Colab "
             "PUBLIC ENDPOINT URL banner), set $KCPP_URL, or drop "
             "koboldcpp_endpoint.json next to this script.")
-    base = base.rstrip("/")
+    base = str(base).rstrip("/")
     # tolerate pasted API paths like ".../api" or ".../v1" (copied from the launcher output)
     for suffix in ("/api", "/v1"):
         if base.lower().endswith(suffix):
             base = base[: -len(suffix)]
-    API_KEY = (getattr(args, "api_key", None) or getattr(args, "api_key_top", None)
-               or os.environ.get("KCPP_API_KEY") or file_key)
+    file_key = next((data.get("api_key") for _cand, data in endpoint_files
+                     if data.get("api_key") and data.get("url")
+                     and _same_origin(base, data["url"])), None)
+    explicit_key = (getattr(args, "api_key", None) or getattr(args, "api_key_top", None)
+                    or os.environ.get("KCPP_API_KEY"))
+    selected_key = explicit_key or file_key
+    # Do not leave credentials from a failed or previous resolution in global
+    # state.  The public probe below does not need either value.
+    API_KEY = None
+    API_ORIGIN = None
     try:
-        info = http_json(base + "/api/extra/version", timeout=15)
+        # Capability discovery is public.  Do not send a bearer key to a
+        # health endpoint merely because later API calls need one.
+        info = http_json(base + "/api/extra/version", timeout=15, include_auth=False)
         caps = " ".join(f"{k}={info.get(k)}" for k in ("llm", "vision", "embeddings", "jinja", "protected")
                         if k in info)
         print(f"endpoint OK: {base}  (KoboldCpp {info.get('version', '?')})"
               + (f"  [{caps}]" if caps else "")
-              + ("  [auth: bearer]" if API_KEY else ""))
+              + ("  [auth: bearer]" if selected_key else ""))
     except Exception as e:
         die(f"endpoint not responding at {base} ({e}). Is the Colab VM still running?")
+    API_KEY = selected_key
+    API_ORIGIN = base
     return base
 
 
-def http_json(url, payload=None, timeout=120):
+def http_json(url, payload=None, timeout=120, include_auth=True):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(url, data=data, headers=request_headers(url))
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    req = urllib.request.Request(
+        url, data=data, headers=request_headers(url, include_auth=include_auth))
+    with _open_url(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
@@ -287,7 +365,7 @@ def chat_call(base, messages, max_tokens=700, temperature=0.2, retries=2, timeou
             req = urllib.request.Request(
                 url, data=json.dumps(payload).encode("utf-8"),
                 headers=request_headers(url, accept="text/event-stream"))
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _open_url(req, timeout=timeout) as resp:
                 ctype = resp.headers.get("Content-Type", "")
                 if "event-stream" in ctype or "ndjson" in ctype:
                     content = _read_sse(resp)
@@ -381,7 +459,7 @@ def embed_texts(base, texts, batch=EMBED_BATCH, retries=2):
                 req = urllib.request.Request(
                     url, data=json.dumps(payload).encode("utf-8"),
                     headers=request_headers(url))
-                with urllib.request.urlopen(req, timeout=120) as resp:
+                with _open_url(req, timeout=120) as resp:
                     body = json.loads(resp.read().decode("utf-8", "replace"))
                 data = body.get("data")
                 if not isinstance(data, list):
@@ -425,13 +503,19 @@ def _dot(a, b):
     return sum(x * y for x, y in zip(a, b))
 
 
-def load_vecs(path):
+def load_vecs(path, root=None):
     """-> ({key: vector}, meta) — ({}, None) when the cache file is absent."""
-    path = Path(path)
-    if not path.is_file():
+    if root is not None:
+        # The layout selector pins the root.  Do not resolve a mutable path
+        # again here, or a root symlink swap can select a new trust boundary.
+        root = Path(os.path.abspath(Path(root).expanduser()))
+    path = _output_destination(path, root=root)
+    try:
+        text = _read_text_nofollow(path, root=root)
+    except FileNotFoundError:
         return {}, None
     vecs, meta = {}, None
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -450,18 +534,14 @@ def load_vecs(path):
     return vecs, meta
 
 
-def save_vecs(path, meta, vecs):
+def save_vecs(path, meta, vecs, root=None):
     """Stage-then-promote write: _meta line first, then entries sorted by key."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = Path(str(path) + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(json.dumps({"_meta": meta}, separators=(",", ":")) + "\n")
-        for k in sorted(vecs):
-            f.write(json.dumps({"key": k, "vec": vecs[k]}, separators=(",", ":")) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    if root is not None:
+        root = Path(os.path.abspath(Path(root).expanduser()))
+    lines = [json.dumps({"_meta": meta}, separators=(",", ":")) + "\n"]
+    lines.extend(json.dumps({"key": k, "vec": vecs[k]}, separators=(",", ":")) + "\n"
+                 for k in sorted(vecs))
+    _atomic_write_text(path, "".join(lines), root=root)
 
 
 def entry_blob(cand):
@@ -525,20 +605,33 @@ def encode_image_bytes(data, mime):
     return f"data:{mime};base64,{b64}"
 
 
-def encode_image(path, resize=False):
-    """base64 data URL for a file path. resize=True downscales to <=448px JPEG via Pillow."""
+def _image_path_bytes(path, root=None):
+    """Read an image once, optionally relative to the pinned library root."""
+    if root is not None:
+        return _read_bytes_nofollow(path, root=root)
+    return Path(path).read_bytes()
+
+
+def encode_image(path, resize=False, root=None):
+    """base64 data URL for a file path. resize=True downscales to <=448px JPEG via Pillow.
+
+    Library callers supply their pinned root so both Pillow and the raw fallback
+    consume the same no-follow bytes rather than reopening a swappable path.
+    Explicit operator-selected CLI paths retain the root=None behavior.
+    """
+    path = os.fspath(path)
+    data = _image_path_bytes(path, root=root)
+    mime = mimetypes.guess_type(path)[0] or "image/jpeg"
     if resize:
         Image = _pil()
         if Image is not None:
             try:
-                out = _shrink_to_448_jpeg(Image.open(path))
+                out = _shrink_to_448_jpeg(Image.open(io.BytesIO(data)))
             except Exception:
                 out = None
             if out:
                 return encode_image_bytes(out, "image/jpeg")
-    mime = mimetypes.guess_type(str(path))[0] or "image/jpeg"
-    b64 = base64.b64encode(Path(path).read_bytes()).decode("ascii")
-    return f"data:{mime};base64,{b64}"
+    return encode_image_bytes(data, mime)
 
 
 def _shrink_to_448_jpeg(img):
@@ -559,12 +652,16 @@ def _shrink_to_448_jpeg(img):
         return None
 
 
-def _image_item_to_url(item, resize=False):
-    """item: str path | ('bytes', data, mime) | already-built data URL."""
+def _image_item_to_url(item, resize=False, root=None):
+    """item: str path | ('path', path) | ('bytes', data, mime) | data URL."""
     if isinstance(item, str):
         if item.startswith("data:"):
             return item
-        return encode_image(item, resize=resize)
+        return encode_image(item, resize=resize, root=root)
+    if isinstance(item, tuple) and item and item[0] == "path":
+        if len(item) != 2:
+            raise ValueError(f"unsupported image path item: {item!r}")
+        return encode_image(item[1], resize=resize, root=root)
     if isinstance(item, tuple) and item and item[0] == "bytes":
         data, mime = item[1], item[2]
         if resize:
@@ -580,21 +677,27 @@ def _image_item_to_url(item, resize=False):
     raise ValueError(f"unsupported image item: {type(item)!r}")
 
 
-def vision_message(text, image_items, think=False, resize=False):
-    """image_items: paths, ('bytes', data, mime) tuples, or data URLs."""
+def vision_message(text, image_items, think=False, resize=False, root=None):
+    """image_items: paths, path/bytes tuples, or data URLs.
+
+    ``root`` is the pinned library root for path-like items; it is deliberately
+    optional for operator-selected standalone images.
+    """
     if not think and "/no_think" not in text:
         text += "  /no_think"
     content = [{"type": "text", "text": text}]
     for item in image_items:
-        content.append({"type": "image_url", "image_url": {"url": _image_item_to_url(item, resize=resize)}})
+        content.append({"type": "image_url", "image_url": {
+            "url": _image_item_to_url(item, resize=resize, root=root)}})
     return {"role": "user", "content": content}
 
 
-def rgb_color_layout(cover, interiors):
+def rgb_color_layout(cover, interiors, root=None):
     """Fast local chroma pre-check (Pillow required; None otherwise).
 
-    cover: path or ('bytes', data, mime); interiors: same, pages 2-5 (may be empty —
-    a monochrome cover alone is conclusive, a colored cover alone is not).
+    cover: path, ('path', path), or ('bytes', data, mime); interiors: same,
+    pages 2-5 (may be empty — a monochrome cover alone is conclusive, a colored
+    cover alone is not). ``root`` pins path reads to the selected library.
     Returns color_layout string or None when evidence is insufficient.
     """
     if cover is None:
@@ -608,7 +711,9 @@ def rgb_color_layout(cover, interiors):
             if isinstance(src, tuple) and src and src[0] == "bytes":
                 img = Image.open(io.BytesIO(src[1]))
             elif isinstance(src, tuple) and src and src[0] == "path":
-                img = Image.open(src[1])
+                img = Image.open(io.BytesIO(_image_path_bytes(src[1], root=root)))
+            elif root is not None and isinstance(src, (str, os.PathLike)):
+                img = Image.open(io.BytesIO(_image_path_bytes(src, root=root)))
             else:
                 img = Image.open(src)
             img = img.convert("RGB")
@@ -745,15 +850,27 @@ def detect_nhdw(root):
     <site>.jsonl rows; *.full.jsonl never counts as a row catalog (mirrors
     libraryStore.isFullCatalogFileName skipping on the TS side).
     """
-    root = Path(root)
+    # resolve_layout() has already pinned an operator-selected root.  Keep
+    # this helper from following a replacement symlink during later use.
+    root = Path(os.path.abspath(Path(root).expanduser()))
     if (root / "library").is_dir():
-        libdir = root / "library"
+        libdir = _contained_path(root, "library")
+        if libdir is None:
+            return None, []
     elif root.name == "library":
         libdir = root
     else:
         return None, []
+    try:
+        libdir.relative_to(root)
+    except ValueError:
+        return None, []
     base, full = {}, {}
     for p in sorted(libdir.glob("*.jsonl")):
+        # A catalog symlink must not turn into a read outside the library.
+        p = _contained_path(libdir, p.name)
+        if p is None or not p.is_file():
+            continue
         if p.name.lower().endswith(FULL_SUFFIX):
             if is_full_catalog_file(p):
                 full[p.name[:-len(FULL_SUFFIX)]] = p
@@ -818,16 +935,28 @@ def cover_thumb_url(site, media_id, thumb_ext):
 
 def find_pack(root, site, gid, want_ranges=None):
     """Locate <root>/samples/<site>/[shard/]<id>__<range>.pack -> (path, range) or (None, None)."""
-    base = Path(root) / "samples" / site
-    if not base.is_dir():
+    try:
+        _validate_site(site)
+    except ValueError:
+        return None, None
+    gid = str(gid)
+    if not gid or gid in (".", "..") or any(c in gid for c in ("/", "\\", "\x00")):
+        return None, None
+    root = Path(os.path.abspath(Path(root).expanduser()))
+    base = _contained_path(root, Path("samples") / site)
+    if base is None or not base.is_dir():
         return None, None
     esc = globmod.escape(gid)
     hits = list(base.glob(f"{esc}__*.pack")) + list(base.glob(f"*/{esc}__*.pack"))
     found = {}
     for p in hits:
-        stem = p.stem  # <id>__<range>
+        resolved = _contained_path(root, p.relative_to(root))
+        if resolved is None or not resolved.is_file():
+            # Includes symlinked shards and pack files pointing outside root.
+            continue
+        stem = resolved.stem  # <id>__<range>
         if stem.startswith(gid + "__"):
-            found[stem[len(gid) + 2:]] = p
+            found[stem[len(gid) + 2:]] = resolved
     if not found:
         return None, None
     order = want_ranges or sorted(found, key=lambda r: (len(r), r))
@@ -838,7 +967,7 @@ def find_pack(root, site, gid, want_ranges=None):
     return found[rng], rng
 
 
-def pack_slice(path, rng, wanted_abs_pages):
+def pack_slice(path, rng, wanted_abs_pages, root=None):
     """Extract pages with absolute numbers in wanted_abs_pages from a pack named <id>__<range>.
 
     Sample .pack layout (LIBRARIAN_AND_MULTIROOT_PLAN.md §3.2): a 128-byte JSON offset
@@ -854,7 +983,10 @@ def pack_slice(path, rng, wanted_abs_pages):
         range_start = int(str(rng).split("-")[0])
     except (ValueError, AttributeError):
         range_start = 1
-    data = Path(path).read_bytes()
+    # find_pack() validates containment before returning this path.  Reopen it
+    # without following a final symlink or a replaced parent directory so the
+    # validation and read cannot become different trust boundaries.
+    data = _read_bytes_nofollow(path, root=root)
     entries = []
     if len(data) >= 128:
         txt = data[:128].decode("utf-8", "replace").strip("\x00").strip()
@@ -898,13 +1030,13 @@ def resolve_cover(root, site, media_id, thumb_ext, gid):
     url = cover_thumb_url(site, media_id, thumb_ext)
     if url:
         key = hashlib.sha256(url.encode("utf-8")).hexdigest()
-        p = Path(root) / "thumbs" / key
-        if p.is_file():
+        p = _contained_path(root, Path("thumbs") / key)
+        if p is not None and p.is_file():
             return ("path", str(p))
     for rng in ("1-5", "1-10"):
         pack, got_rng = find_pack(root, site, gid, want_ranges=[rng])
         if pack:
-            pages = pack_slice(pack, got_rng, {1})
+            pages = pack_slice(pack, got_rng, {1}, root=root)
             if pages:
                 ext, data = pages[0]
                 return ("bytes", data, _mime_for(ext))
@@ -917,26 +1049,304 @@ def interior_pages_2_5(root, site, gid):
     if not pack:
         return []
     out = []
-    for ext, data in pack_slice(pack, rng, {2, 3, 4, 5}):
+    for ext, data in pack_slice(pack, rng, {2, 3, 4, 5}, root=root):
         out.append(("bytes", data, _mime_for(ext)))
     return out
 
 
+_SAFE_SITE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def _validate_site(site):
+    """Catalog site names become filenames and directory names; never trust them as paths."""
+    if not isinstance(site, str) or site in ("", ".", "..") or not _SAFE_SITE.fullmatch(site):
+        raise ValueError(f"unsafe catalog site name: {site!r}")
+    return site
+
+
+def _contained_path(root, relative):
+    """Resolve a catalog path below an already-resolved trusted root."""
+    if not isinstance(relative, (str, os.PathLike)) or not str(relative) or "\x00" in str(relative):
+        return None
+    try:
+        root = Path(os.path.abspath(Path(root).expanduser()))
+        rel = Path(relative)
+        if rel.is_absolute():
+            return None
+        candidate = (root / rel).resolve()
+        candidate.relative_to(root)
+        if candidate == root:
+            return None
+        return candidate
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _nofollow_supported():
+    """Whether this Python/OS can provide directory-relative no-follow opens."""
+    return (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+            and os.open in os.supports_dir_fd)
+
+
+def _open_directory_chain(path):
+    """Open an already-resolved directory without following any symlink component."""
+    resolved = Path(os.path.abspath(Path(path).expanduser()))
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(resolved.anchor, flags)
+    try:
+        for part in resolved.parts[1:]:
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return fd, resolved
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _open_contained_directory(root, relative, create=False):
+    """Return a directory fd below *root*, rejecting symlink components."""
+    root_fd, root_path = _open_directory_chain(root)
+    current = root_fd
+    try:
+        relative = Path(relative)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("path escapes selected root")
+        for part in relative.parts:
+            if part in ("", "."):
+                continue
+            try:
+                next_fd = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=current)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, dir_fd=current)
+                next_fd = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=current)
+            os.close(current)
+            current = next_fd
+        return current, root_path
+    except Exception:
+        os.close(current)
+        raise
+
+
+def _open_regular_nofollow(path, root=None):
+    """Open a regular file without following its final symlink.
+
+    With a root, parent directories are traversed relative to a pinned root fd;
+    this closes the usual resolve-then-open symlink swap window on POSIX.
+    """
+    path = Path(path).expanduser().absolute()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        if root is not None and _nofollow_supported():
+            # Public wrappers pin the root once before validation.  Do not
+            # resolve it again here: a replaced root symlink must not redirect
+            # this read to a new destination.
+            root_path = Path(os.path.abspath(Path(root).expanduser()))
+            try:
+                relative = path.relative_to(root_path)
+            except ValueError as exc:
+                raise ValueError("file escapes selected root") from exc
+            if not relative.name or relative.is_absolute() or ".." in relative.parts:
+                raise ValueError("unsafe file path")
+            parent_fd, _root = _open_contained_directory(root_path, relative.parent)
+            try:
+                fd = os.open(relative.name, flags, dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+        else:
+            if path.is_symlink():
+                raise ValueError("refusing to read a symlink")
+            fd = os.open(str(path), flags)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise ValueError("requested path is not a regular file")
+        return fd
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"unsafe file path: {path}") from exc
+        raise
+
+
+def _read_bytes_nofollow(path, root=None):
+    fd = _open_regular_nofollow(path, root=root)
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read()
+
+
+def _read_text_nofollow(path, root=None):
+    return _read_bytes_nofollow(path, root=root).decode("utf-8", errors="replace")
+
+
+def _output_destination(path, root=None):
+    """Return a safe output path, optionally jailed to *root*.
+
+    Library-derived outputs use *root* and are rejected if their lexical path
+    leaves it or any existing symlink resolves outside it.  Explicit operator
+    output paths (legacy index/vector files outside the library) remain valid,
+    but a symlink at the destination itself is never followed.
+    """
+    path = Path(path).expanduser()
+    if not str(path) or "\x00" in str(path):
+        raise ValueError("invalid output path")
+    absolute = Path(os.path.abspath(path))
+    if root is None:
+        if absolute.is_symlink():
+            raise ValueError(f"refusing to replace symlink output: {path}")
+        return absolute
+    # The public wrappers pin root before calling this helper.  Keeping the
+    # lexical root here prevents a replaced root symlink from becoming the
+    # new trust boundary during a later check.
+    root = Path(os.path.abspath(Path(root).expanduser()))
+    try:
+        relative = absolute.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"output path escapes selected root: {path}") from exc
+    if absolute.is_symlink():
+        raise ValueError(f"refusing to replace symlink output: {path}")
+    target = _contained_path(root, relative)
+    if target is None:
+        raise ValueError(f"output path escapes selected root: {path}")
+    return target
+
+
+def _atomic_write_text(path, content, root=None):
+    """Write through a non-symlink temporary and atomically replace the target.
+
+    A supplied root must already be resolved by the public wrapper.  Re-resolving
+    it here would reopen the check/use race after a root symlink is swapped.
+    """
+    destination = _output_destination(path, root=root)
+    tmp = destination.with_name(destination.name + ".tmp")
+    if root is not None and _nofollow_supported():
+        root_path = root
+        try:
+            relative = destination.relative_to(root_path)
+        except ValueError as exc:
+            raise ValueError("output path escapes selected root") from exc
+        try:
+            parent_fd, _root = _open_contained_directory(
+                root_path, relative.parent, create=True)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(f"unsafe output path: {destination}") from exc
+            raise
+        tmp_name = tmp.name
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                existing = os.lstat(destination.name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                existing = None
+            if existing is not None and stat.S_ISLNK(existing.st_mode):
+                raise ValueError(f"refusing to replace symlink output: {destination}")
+            os.replace(tmp_name, destination.name,
+                       src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(f"unsafe output path: {destination}") from exc
+            raise
+        finally:
+            os.close(parent_fd)
+        return destination
+
+    # Portable fallback for platforms without directory-fd/no-follow support.
+    # The explicit path checks still reject pre-existing symlinks.
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    absolute_tmp = Path(os.path.abspath(tmp))
+    try:
+        if tmp.is_symlink() or tmp.resolve() != absolute_tmp:
+            raise ValueError(f"unsafe temporary output path: {tmp}")
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"unsafe temporary output path: {tmp}") from exc
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(tmp), flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"unsafe temporary output path: {tmp}") from exc
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, destination)
+    return destination
+
+
 def sidecar_path(libdir, site):
-    return Path(libdir) / "visual-tags" / f"{site}.jsonl"
+    site = _validate_site(site)
+    root = Path(os.path.abspath(Path(libdir).expanduser()))
+    lexical = root / "visual-tags" / f"{site}.jsonl"
+    if lexical.is_symlink():
+        raise ValueError(f"refusing to use symlink sidecar output: {lexical}")
+    target = _contained_path(root, Path("visual-tags") / f"{site}.jsonl")
+    if target is None:
+        raise ValueError(f"sidecar path escapes library root for site {site!r}")
+    return target
 
 
-def load_sidecar(path):
+def _sidecar_destination(path, root=None):
+    """Validate a sidecar destination, including symlinked parent directories."""
+    path = Path(path).expanduser()
+    # Keep the lexical path for choosing the default root.  Resolving it first
+    # would let a symlinked file redefine the root as its outside destination.
+    lexical = Path(os.path.abspath(path))
+    if lexical.is_symlink():
+        raise ValueError(f"refusing to use symlink sidecar output: {lexical}")
+    resolved = path.resolve()
+    if lexical.parent.name != "visual-tags" or not lexical.name.endswith(".jsonl"):
+        raise ValueError("sidecar destination must be visual-tags/<site>.jsonl")
+    _validate_site(lexical.name[:-len(".jsonl")])
+    if root is None:
+        root = lexical.parent.parent
+    root = Path(os.path.abspath(Path(root).expanduser()))
+    target = _contained_path(root, Path("visual-tags") / lexical.name)
+    if target is None or target != resolved:
+        raise ValueError(f"sidecar path escapes library root: {path}")
+    return target
+
+
+def _sidecar_tmp(path):
+    """Return a safe temporary path; never follow a pre-existing symlink."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        absolute = Path(os.path.abspath(tmp))
+        if tmp.is_symlink() or tmp.resolve() != absolute:
+            raise ValueError(f"unsafe sidecar temporary path: {tmp}")
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"unsafe sidecar temporary path: {tmp}") from exc
+    return tmp
+
+
+def load_sidecar(path, root=None):
     """Merged records from <site>.jsonl AND a leftover <site>.jsonl.tmp (crash resume).
 
     Malformed lines are skipped so a torn tmp write never poisons the merge.
     """
     recs = {}
-    path = Path(path)
-    for f in (path, Path(str(path) + ".tmp")):
-        if not f.is_file():
+    sidecar_root = root
+    if sidecar_root is None:
+        sidecar_root = Path(os.path.abspath(path)).parent.parent
+    sidecar_root = Path(os.path.abspath(Path(sidecar_root).expanduser()))
+    path = _sidecar_destination(path, root=sidecar_root)
+    tmp = _sidecar_tmp(path)
+    for f in (path, tmp):
+        try:
+            text = _read_text_nofollow(f, root=sidecar_root)
+        except FileNotFoundError:
             continue
-        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in text.splitlines():
             line = line.strip()
             if not line:
                 continue
@@ -949,21 +1359,20 @@ def load_sidecar(path):
     return recs
 
 
-def save_sidecar(path, recs):
+def save_sidecar(path, recs, root=None):
     """Stage-then-promote: write <file>.tmp fully, then atomic os.replace -> <file>.
 
     An interrupted run can never corrupt the previously promoted .jsonl; the tmp
     holds the newest state and is merged back in by load_sidecar() on resume.
     """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = Path(str(path) + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        for key in sorted(recs):
-            f.write(json.dumps(recs[key], ensure_ascii=False) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    sidecar_root = root
+    if sidecar_root is None:
+        sidecar_root = Path(os.path.abspath(path)).parent.parent
+    sidecar_root = Path(os.path.abspath(Path(sidecar_root).expanduser()))
+    path = _sidecar_destination(path, root=sidecar_root)
+    content = "".join(json.dumps(recs[key], ensure_ascii=False) + "\n"
+                      for key in sorted(recs))
+    _atomic_write_text(path, content, root=sidecar_root)
 
 
 def build_visual_record(site, gid, title, parsed, rgb_hint):
@@ -1012,6 +1421,8 @@ def read_sidecar(json_path, txt_path):
             meta = json.loads(json_path.read_text(encoding="utf-8"))
         except Exception as e:
             print(f"  ! bad sidecar {json_path.name}: {e}")
+    if not isinstance(meta, dict):
+        meta = {}
     tags = meta.get("tags") or ([meta["tag"]] if meta.get("tag") else [])
     if txt_path and txt_path.is_file():
         tags += [t.strip() for t in txt_path.read_text(encoding="utf-8", errors="replace").split(",")]
@@ -1025,12 +1436,23 @@ def discover_items(library_dir):
     if not root.is_dir():
         die(f"library_dir not found: {root}")
     items, seen = [], set()
-    for dirpath, dirnames, filenames in os.walk(root):
+
+    def safe_path(candidate):
+        """Return a regular file only when its resolved path stays below root."""
+        try:
+            relative = Path(candidate).relative_to(root)
+        except ValueError:
+            return None
+        resolved = _contained_path(root, relative)
+        return resolved if resolved is not None and resolved.is_file() else None
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
         here = Path(dirpath)
         sub_images = sorted(
             f for f in filenames
             if Path(f).suffix.lower() in IMAGE_EXTS and not f.startswith(".")
+            and safe_path(here / f) is not None
         )
         is_item_dir = here != root and here.name != "samples"  # samples/ pages attach to the parent item
         if is_item_dir and sub_images:
@@ -1040,12 +1462,15 @@ def discover_items(library_dir):
             sdir = here / "samples"
             if sdir.is_dir():
                 samples = sorted(f for f in sdir.iterdir()
-                                 if f.suffix.lower() in IMAGE_EXTS)
+                                 if f.suffix.lower() in IMAGE_EXTS
+                                 and safe_path(f) is not None)
             title, tags = read_sidecar(
-                next((here / f for f in sorted(filenames)
-                      if f.lower() in ("item.json", "meta.json")), None),
-                next((here / f for f in sorted(filenames)
-                      if Path(f).suffix.lower() == ".txt"), None),
+                next((safe_path(here / f) for f in sorted(filenames)
+                      if f.lower() in ("item.json", "meta.json")
+                      and safe_path(here / f) is not None), None),
+                next((safe_path(here / f) for f in sorted(filenames)
+                      if Path(f).suffix.lower() == ".txt"
+                      and safe_path(here / f) is not None), None),
             )
             if not title:
                 title = here.name
@@ -1057,7 +1482,9 @@ def discover_items(library_dir):
         elif here == root:
             for f in sub_images:  # flat mode: images directly in the library root
                 p = here / f
-                title, tags = read_sidecar(p.with_suffix(".json"), p.with_suffix(".txt"))
+                json_sidecar = safe_path(p.with_suffix(".json"))
+                txt_sidecar = safe_path(p.with_suffix(".txt"))
+                title, tags = read_sidecar(json_sidecar, txt_sidecar)
                 if not title:
                     title = p.stem
                 key = str(p.relative_to(root))
@@ -1083,7 +1510,7 @@ def load_index(path):
 
 
 def save_index(path, index):
-    Path(path).write_text(json.dumps(index, indent=1, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(path, json.dumps(index, indent=1, ensure_ascii=False))
 
 
 def resolve_layout(args, cfg, require=True):
@@ -1130,8 +1557,11 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
     stop = False
     # Indexing consumes the positional ROW catalog only; the .full.jsonl
     # companion is derived from these rows on the nh-dw side (never reversed).
-    row_catalogs = [p for p in sorted(Path(libdir).glob("*.jsonl"))
-                    if not p.name.lower().endswith(FULL_SUFFIX) and is_catalog_file(p)]
+    row_catalogs = []
+    for candidate in sorted(Path(libdir).glob("*.jsonl")):
+        p = _contained_path(libdir, candidate.name)
+        if p is not None and not p.name.lower().endswith(FULL_SUFFIX) and is_catalog_file(p):
+            row_catalogs.append(p)
     if not row_catalogs:
         die(f"no positional <site>.jsonl catalog under {libdir}")
     for cpath in row_catalogs:
@@ -1142,7 +1572,7 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
         if site_filter and site != site_filter:
             continue
         spath = sidecar_path(libdir, site)
-        recs = load_sidecar(spath)
+        recs = load_sidecar(spath, root=libdir)
         dirty = False
         print(f"[{site}] {len(rows)} rows, {sum(1 for r in rows if f'{site}:{r[ROW_ID]}' in recs)} "
               f"already in sidecar -> {spath.relative_to(root)}")
@@ -1165,7 +1595,7 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
                               f"or build a 1-5 sample pack) — skipped")
                         continue
                     interiors = interior_pages_2_5(root, site, gid)
-                    rgb_hint = rgb_color_layout(cover, interiors)
+                    rgb_hint = rgb_color_layout(cover, interiors, root=root)
                     prompt = _prompt_with_context(
                         INDEX_PROMPT, interiors, rgb_hint,
                         "Image 1 is the cover thumbnail; the following images are interior sample "
@@ -1173,7 +1603,7 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
                     images = [cover[1] if cover[0] == "path" else ("bytes", cover[1], cover[2])]
                     images += interiors
                     print(f"  * {key}: {title[:60]}" + (f"  [rgb:{rgb_hint}]" if rgb_hint else ""))
-                    msg = vision_message(prompt, images, think=think, resize=True)
+                    msg = vision_message(prompt, images, think=think, resize=True, root=root)
                     raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
                                     max_tokens=900, temperature=cfg.get("temperature", 0.2))
                     parsed = extract_json(raw)
@@ -1183,7 +1613,7 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
                     dirty = True
                     total_new += 1
                     if total_new % 10 == 0:
-                        save_sidecar(spath, recs)  # periodic promote
+                        save_sidecar(spath, recs, root=libdir)  # periodic promote
                 except Exception as e:
                     # one bad model reply must not kill a long run: no record is
                     # written, so the item is retried automatically next run.
@@ -1196,7 +1626,7 @@ def cmd_index_nhdw(args, base, cfg, root, libdir, catalogs):
         finally:
             # one promote covers normal completion, SystemExit (die) and Ctrl-C
             if dirty:
-                save_sidecar(spath, recs)
+                save_sidecar(spath, recs, root=libdir)
     print(f"\nindexed {total_new} new records -> {root}/library/visual-tags/"
           + (f" (skipped {skipped_no_image} without local covers)" if skipped_no_image else "")
           + (f" (failed {failed}: re-run index to retry)" if failed else ""))
@@ -1235,7 +1665,7 @@ def cmd_index_legacy(args, base, cfg, root):
                     "thumb": it["key"], "image": str(Path(img).name),
                     "kind": kind, "indexed_at": datetime.now(timezone.utc).isoformat()})
         try:
-            msg = vision_message(INDEX_PROMPT, [img], think=think, resize=True)
+            msg = vision_message(INDEX_PROMPT, [img], think=think, resize=True, root=root)
             raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
                             max_tokens=900, temperature=cfg.get("temperature", 0.2))
             parsed = extract_json(raw)
@@ -1296,7 +1726,7 @@ def candidates_from_nhdw(root, libdir, catalogs, site_filter=None):
             site = meta.get("site") or cpath.name[:-len(FULL_SUFFIX)]
             if site_filter and site != site_filter:
                 continue
-            recs = load_sidecar(sidecar_path(libdir, site))
+            recs = load_sidecar(sidecar_path(libdir, site), root=libdir)
             for ent in entries:
                 key = str(ent.get("key"))
                 gid = str(ent.get("id") or key.split(":", 1)[1])
@@ -1331,8 +1761,8 @@ def candidates_from_nhdw(root, libdir, catalogs, site_filter=None):
                 image = None
                 tp = ent.get("thumb_path")
                 if tp:
-                    p = Path(root) / str(tp)
-                    if p.is_file():
+                    p = _contained_path(root, tp)
+                    if p is not None and p.is_file():
                         image = str(p)
                 if image is None:
                     cover = resolve_cover(root, site, ent.get("media_id"),
@@ -1360,7 +1790,7 @@ def candidates_from_nhdw(root, libdir, catalogs, site_filter=None):
         site = meta.get("site") or cpath.stem
         if site_filter and site != site_filter:
             continue
-        recs = load_sidecar(sidecar_path(libdir, site))
+        recs = load_sidecar(sidecar_path(libdir, site), root=libdir)
         for row in rows:
             gid = str(row[ROW_ID])
             key = f"{site}:{gid}"
@@ -1410,10 +1840,18 @@ def candidates_from_nhdw(root, libdir, catalogs, site_filter=None):
 
 def candidates_from_legacy(index, root):
     cands = []
-    for r in index["items"].values():
-        if r.get("kind", "thumb") != "thumb":
+    items = index.get("items", {}) if isinstance(index, dict) else {}
+    if not isinstance(items, dict):
+        return cands
+    for r in items.values():
+        if not isinstance(r, dict) or r.get("kind", "thumb") != "thumb":
             continue
         rel = r.get("key") or r.get("thumb")
+        image_path = _contained_path(root, rel)
+        if image_path is None:
+            # Legacy indexes are data files too; never follow an absolute path,
+            # '..' component, or symlink outside the selected library root.
+            continue
         tags = [_norm_tag(t) for t in list(r.get("sidecar_tags", [])) + list(r.get("auto_tags", []))]
         cands.append({
             "key": rel,
@@ -1422,7 +1860,7 @@ def candidates_from_legacy(index, root):
             "genres": [],
             "status": "",
             "tags": tags,
-            "image": str(Path(root) / rel),
+            "image": str(image_path),
             "site": None,
             "gid": None,
             "description": r.get("description", ""),
@@ -1451,7 +1889,7 @@ def _rgb_exclusion_pass(cands, excluded):
                     cover = c["image"]
                 elif isinstance(c.get("image"), tuple):
                     cover = c["image"]
-                layout = rgb_color_layout(cover, interiors)
+                layout = rgb_color_layout(cover, interiors, root=c.get("_root"))
                 if layout in color_ex:
                     drop = True
         if not drop:
@@ -1473,9 +1911,14 @@ def _load_candidates(args, cfg):
         sites = sorted({c.get("site") for c in cands if c.get("site")})
         return mode, root, cands, {s: Path(libdir) / f"{s}.vecs.jsonl" for s in sites}
     index = load_index(index_path)
-    if not index["items"]:
+    if not isinstance(index, dict) or not isinstance(index.get("items"), dict) or not index["items"]:
         die(f"no indexed items in {index_path} — run `index` first")
-    legacy_root = Path(index.get("library_dir") or root or ".").expanduser().resolve()
+    # The index is data, not an operator configuration source.  Never let its
+    # library_dir field move candidate lookup outside the selected root.
+    # With no explicit library_dir, the index file's directory is the only
+    # safe root available to this legacy lookup.
+    legacy_root = (Path(os.path.abspath(Path(root).expanduser())) if root
+                   else Path(index_path).expanduser().resolve().parent)
     cands = candidates_from_legacy(index, legacy_root)
     return mode, root, cands, {None: Path(index_path).with_suffix(".vecs.jsonl")}
 
@@ -1483,6 +1926,9 @@ def _load_candidates(args, cfg):
 def cmd_find(args, base):
     cfg = load_config()
     mode, root, cands, vecs_paths = _load_candidates(args, cfg)
+    # Legacy indexes may live outside the library; their candidate root is the
+    # only safe boundary when no explicit library_dir was supplied.
+    image_root = root or next((c.get("_root") for c in cands if c.get("_root")), None)
 
     wanted = _parse_tag_list(args.tags)
     excluded = _parse_tag_list(getattr(args, "exclude_tags", None))
@@ -1561,9 +2007,10 @@ def cmd_find(args, base):
             print("stage 1.2: vector recall skipped (no candidates after filters)")
         else:
             vecs, dim, no_file = {}, None, []
+            cache_root = root if mode == "nhdw" else None
             for site in sorted({c.get("site") for c in cands}):
                 sp = vecs_paths.get(site)
-                v, m = load_vecs(sp) if sp else ({}, None)
+                v, m = load_vecs(sp, root=cache_root) if sp else ({}, None)
                 if not v:
                     no_file.append(str(sp) if sp else "?")
                     continue
@@ -1636,13 +2083,14 @@ def cmd_find(args, base):
                 interiors = []
                 if c.get("site") and c.get("gid"):
                     interiors = interior_pages_2_5(c["_root"], c["site"], c["gid"])
-                rgb_hint = rgb_color_layout(c["image"], interiors) if interiors else None
+                rgb_hint = (rgb_color_layout(c["image"], interiors, root=c.get("_root") or image_root)
+                            if interiors else None)
                 prompt = _prompt_with_context(
                     FIND_PROMPT.format(memory=args.memory, exclude_line=exclude_line),
                     interiors, rgb_hint,
                     "Image 1 is the cover thumbnail; following images are interior sample pages 2-5.")
                 images = [c["image"]] + interiors
-                msg = vision_message(prompt, images, think=args.think, resize=True)
+                msg = vision_message(prompt, images, think=args.think, resize=True, root=image_root)
                 raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
                                 max_tokens=400, temperature=cfg.get("temperature", 0.2))
                 parsed = extract_json(raw) or {}
@@ -1655,7 +2103,7 @@ def cmd_find(args, base):
                                                   exclude_line=exclude_line, candidates=labels)
                 # resize covers to <=448px JPEG when Pillow is installed (payload + prefill speed)
                 images = [c["image"] for c in b]
-                msg = vision_message(prompt, images, think=args.think, resize=True)
+                msg = vision_message(prompt, images, think=args.think, resize=True, root=image_root)
                 raw = chat_call(base, [{"role": "system", "content": SYSTEM_PERSONA}, msg],
                                 max_tokens=min(2400, 350 * len(b) + 200),
                                 temperature=cfg.get("temperature", 0.2))
@@ -1782,9 +2230,10 @@ def cmd_embed(args, base):
         if sp:
             groups.setdefault(sp, []).append(c)
     embedded = 0
+    cache_root = root if mode == "nhdw" else None
     for sp in sorted(groups, key=str):
         group = groups[sp]
-        old, old_meta = load_vecs(sp)
+        old, old_meta = load_vecs(sp, root=cache_root)
         keep = {} if force else dict(old)
         if (old_meta and not force and keep
                 and old_meta.get("blob") not in (None, BLOB_VERSION)):
@@ -1806,7 +2255,7 @@ def cmd_embed(args, base):
         meta = {"schema": VECS_SCHEMA, "kind": "vecs", "dim": dim,
                 "blob": BLOB_VERSION, "site": group[0].get("site") or "",
                 "count": len(keep), "updated": datetime.now(timezone.utc).isoformat()}
-        save_vecs(sp, meta, keep)
+        save_vecs(sp, meta, keep, root=cache_root)
         embedded += len(missing)
         print(f"  wrote {len(keep)} vectors -> {sp}")
     print(f"\nembedded {embedded} new vector(s). Use `find --recall N` "
@@ -1834,7 +2283,7 @@ def cmd_tags(args, base=None):
                             names.add(n)
                     for n in names:
                         counter[n] += 1
-                for rec in load_sidecar(sidecar_path(libdir, site)).values():
+                for rec in load_sidecar(sidecar_path(libdir, site), root=libdir).values():
                     for v in rec.get("vtags") or []:
                         counter[_norm_tag(v)] += 1
                 continue
@@ -1844,7 +2293,7 @@ def cmd_tags(args, base=None):
             for t in tags_db.values():
                 if t.get("n"):
                     counter[_norm_tag(t["n"])] += int(t.get("c") or 0)
-            for rec in load_sidecar(sidecar_path(libdir, site)).values():
+            for rec in load_sidecar(sidecar_path(libdir, site), root=libdir).values():
                 for v in rec.get("vtags") or []:
                     counter[_norm_tag(v)] += 1
         print(f"{n_rows} catalog rows across {len(catalogs)} site(s), "

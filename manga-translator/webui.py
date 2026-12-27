@@ -11,27 +11,32 @@ accent, 3-pane layout: queue | preview+results | settings). The app has TWO SLOT
                         PC (paste the trycloudflare endpoint). Two endpoint slots:
                         slot 1 = vision (KoboldCpp), slot 2 = the Translator, an
                         optional dedicated translation model URL (Sakura/GalTransl).
-  --librarian         : adds the Library slot/tab backed by ../library-app/index.json —
-                        browse indexed items (thumbnail+tags), translate covers/pages,
-                        writes <item>.<lang>.txt sidecars + updates the index.
+  --librarian         : search-only Library slot/tab backed by the startup library/index
+                        configuration; translation jobs are refused in this slot.
 
 Run:  python3 webui.py [--port 5002] [--url KCPP_ENDPOINT] [--librarian]
+      [--staff-url KCPP_ENDPOINT] [--library-dir PATH] [--index-path PATH]
+      [--token SECRET] [--cors-origin ORIGIN] [--allow-any-origin]
 Requires: Python 3.9+, and translate.py in the same folder. Pillow optional (for
 rendered image/PDF outputs; preinstalled on Colab).
 """
 
 import argparse
 import base64
+import errno
 import json
 import os
 import re
 import shutil
+import ssl
+import stat
 import sys
 import tempfile
 import threading
 import time
 import urllib.request
 import uuid
+import urllib.parse
 from email.parser import BytesParser
 from email.policy import default as EMAIL_POLICY
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +48,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 import translate as T  # noqa: E402  (same folder)
 
 MAX_PAGES_PER_ITEM = 400  # whole-series safety cap per item
+MAX_REQUEST_BYTES = 64 * 1024 * 1024
 
 JOBS = {}          # job_id -> dict(state, files[], log[], thread, outdir, ...)
 JOBS_LOCK = threading.Lock()
@@ -63,11 +69,296 @@ def load_config():
 
 
 def save_config(cfg):
-    CONFIG_FILE.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    _atomic_write_text(CONFIG_FILE, json.dumps(cfg, indent=1))
+
+
+def contained_path(root, relative):
+    """Resolve *relative* below an already-pinned absolute *root*.
+
+    Callers resolve trusted roots once at startup (or when creating a job
+    directory).  Resolving *root* again here would let a replaced root symlink
+    redefine the trust boundary in the middle of a request.
+    """
+    if not isinstance(relative, (str, os.PathLike)) or not str(relative) or "\x00" in str(relative):
+        return None
+    try:
+        root = Path(os.path.abspath(Path(root).expanduser()))
+        rel = Path(relative)
+        if rel.is_absolute():
+            return None
+        candidate = (root / rel).resolve()
+        candidate.relative_to(root)
+        if candidate == root:
+            return None
+        return candidate
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _open_directory_chain(path):
+    """Open an absolute directory without following any symlink component."""
+    resolved = Path(os.path.abspath(Path(path).expanduser()))
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(resolved.anchor, flags)
+    try:
+        for part in resolved.parts[1:]:
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _read_nofollow_bytes(path, root=None):
+    """Read a regular file without following a replaced file or parent symlink.
+
+    POSIX directory-fd traversal starts at the filesystem anchor and keeps the
+    pinned root open across the check/use window.  The fallback still rejects a
+    final symlink and uses O_NOFOLLOW when the platform provides it; platforms
+    without either primitive cannot offer the same race guarantee.
+    """
+    path = Path(os.path.abspath(Path(path).expanduser()))
+    root_path = (Path(os.path.abspath(Path(root).expanduser()))
+                 if root is not None else None)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        relative = None
+        if root_path is not None:
+            if root_path.is_symlink():
+                raise ValueError("refusing to read through a symlinked root")
+            try:
+                relative = path.relative_to(root_path)
+            except ValueError as exc:
+                raise ValueError("file escapes selected root") from exc
+            if relative.is_absolute() or ".." in relative.parts or not relative.name:
+                raise ValueError("unsafe output path")
+        if (root_path is not None and os.open in os.supports_dir_fd
+                and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")):
+            current_fd = _open_directory_chain(root_path)
+            try:
+                for part in relative.parent.parts:
+                    if part in ("", "."):
+                        continue
+                    next_fd = os.open(part, dir_flags, dir_fd=current_fd)
+                    os.close(current_fd)
+                    current_fd = next_fd
+                fd = os.open(relative.name, file_flags, dir_fd=current_fd)
+            finally:
+                os.close(current_fd)
+        else:
+            if path.is_symlink():
+                raise ValueError("refusing to read a symlink")
+            if root_path is not None:
+                try:
+                    # The startup root is canonical.  A replaced ancestor must
+                    # not make both root and file resolve to a new outside tree.
+                    if root_path.resolve(strict=True) != root_path:
+                        raise ValueError("root path contains a symlink")
+                    path.resolve(strict=True).relative_to(root_path)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise ValueError("file escapes selected root") from exc
+            fd = os.open(str(path), file_flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("requested path is not a regular file")
+            with os.fdopen(fd, "rb") as handle:
+                return handle.read()
+        except Exception:
+            # fdopen owns fd after construction; this branch is only for fstat
+            # or construction failures before ownership is transferred.
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"unsafe file path: {path}") from exc
+        raise
+
+
+def configured_index_path(config):
+    """Return an operator-selected index path without following its final symlink."""
+    value = (config or {}).get("index_path")
+    if not value:
+        return None
+    try:
+        path = Path(os.path.abspath(Path(value).expanduser()))
+        if path.is_symlink():
+            return None
+        return path
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def freeze_library_config(config):
+    """Snapshot trusted roots before the server accepts any requests."""
+    frozen = dict(config)
+    library_dir = library_root(frozen)
+    frozen["library_dir"] = str(library_dir) if library_dir is not None else ""
+    index_path = configured_index_path(frozen)
+    if index_path is None and "index_path" not in frozen and library_dir is not None:
+        # Retain the established default only when no index was explicitly
+        # selected.  An empty, unsafe, or symlinked explicit path must disable
+        # library access rather than silently reading a different index.
+        default_index = library_dir.parent / "index.json"
+        index_path = None if default_index.is_symlink() else default_index.absolute()
+    if index_path is not None:
+        # Resolve parent symlinks once; subsequent requests use the fixed
+        # destination rather than re-resolving a mutable parent path.
+        try:
+            frozen["index_path"] = str(index_path.resolve())
+        except (OSError, RuntimeError):
+            frozen["index_path"] = ""
+    else:
+        frozen["index_path"] = ""
+    return frozen
+
+
+def _atomic_write_text(path, content, root=None):
+    """Write atomically without following a destination or temporary symlink."""
+    if path is None or not str(path) or "\x00" in str(path):
+        raise ValueError("invalid output path")
+    destination = Path(os.path.abspath(Path(path).expanduser()))
+    if root is not None:
+        root = Path(root).expanduser().resolve()
+        try:
+            relative = destination.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("output path escapes selected root") from exc
+        resolved = (root / relative).resolve()
+        resolved.relative_to(root)
+        if resolved == root or destination.is_symlink():
+            raise ValueError("unsafe output path")
+        destination = resolved
+    elif destination.is_symlink():
+        raise ValueError("refusing to replace symlink output")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp = destination.with_name(destination.name + ".tmp")
+    absolute_tmp = Path(os.path.abspath(tmp))
+    try:
+        if tmp.is_symlink() or tmp.resolve() != absolute_tmp:
+            raise ValueError("unsafe temporary output path")
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("unsafe temporary output path") from exc
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, destination)
+    return destination
+
+
+def library_root(config, *, resolve=True):
+    """Return a safe, non-filesystem-root library directory.
+
+    Startup uses the default ``resolve=True`` to pin an operator-supplied path.
+    Runtime callers use ``resolve=False`` because the configuration already
+    contains that pinned path; resolving it again would trust a replacement
+    symlink instead of the directory selected at startup.
+    """
+    value = (config or {}).get("library_dir")
+    if not value:
+        return None
+    try:
+        root = Path(value).expanduser()
+        root = root.resolve() if resolve else Path(os.path.abspath(root))
+        if not root.is_dir() or root == Path(root.anchor):
+            return None
+        return root
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def normalized_endpoint(value):
+    """Normalize an HTTP(S) endpoint without accepting credentials or other schemes."""
+    try:
+        value = str(value or "").strip().rstrip("/")
+        parsed = urllib.parse.urlsplit(value)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return None
+        if (parsed.username is not None or parsed.password is not None
+                or "\\" in parsed.netloc or parsed.netloc.endswith(":")):
+            return None
+        if (parsed.query or parsed.fragment
+                or any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value)):
+            return None
+        # Accessing .port validates malformed and out-of-range ports.
+        parsed.port
+        return T.strip_url_suffix(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _origin_tuple(value):
+    """Parse an HTTP(S) or explicitly listed extension origin."""
+    if not isinstance(value, str) or not value:
+        return None
+    if (value != value.strip()
+            or any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value)):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        scheme = parsed.scheme.lower()
+        if (not scheme or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.path not in ("", "/")
+                or parsed.query or parsed.fragment or "\\" in parsed.netloc
+                or parsed.netloc.endswith(":") or "?" in value or "#" in value):
+            return None
+        port = parsed.port
+        if port is None and scheme in ("http", "https"):
+            port = 443 if scheme == "https" else 80
+        return scheme, parsed.hostname.lower().rstrip("."), port
+    except (TypeError, ValueError):
+        return None
+
+
+def cors_origin_allowed(origin, host, allowed_origins=(), request_scheme="http",
+                        allow_any=False):
+    """Allow same-origin calls, explicit origins, or an explicit insecure opt-in."""
+    if not isinstance(origin, str) or not origin:
+        return False
+    if allow_any:
+        return not any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in origin)
+    origin_key = _origin_tuple(origin)
+    if origin_key is None:
+        return False
+    if isinstance(allowed_origins, str):
+        allowed_origins = [allowed_origins]
+    allowed = {_origin_tuple(item) for item in (allowed_origins or ())}
+    if origin_key in allowed:
+        return True
+    if origin_key[0] not in ("http", "https"):
+        return False
+    host = str(host or "")
+    if (any(char in host for char in ("/", "\\", "?", "#", "@"))
+            or any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in host)):
+        return False
+    try:
+        host_parts = urllib.parse.urlsplit("//" + host)
+        request_scheme = str(request_scheme or "http").lower()
+        if (request_scheme not in ("http", "https") or not host_parts.hostname
+                or host_parts.username is not None or host_parts.password is not None
+                or host_parts.path or host_parts.query or host_parts.fragment
+                or host_parts.netloc.endswith(":")):
+            return False
+        host_port = host_parts.port or (443 if request_scheme == "https" else 80)
+        return origin_key == (
+            request_scheme, host_parts.hostname.lower().rstrip("."), host_port)
+    except (TypeError, ValueError):
+        return False
+
+
+def safe_language(value):
+    value = str(value or "en")
+    return value if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,15}", value) else "en"
 
 
 def probe_endpoint(base):
-    base = T.strip_url_suffix((base or "").rstrip("/"))
+    base = normalized_endpoint(base)
     if not base:
         return None
     try:
@@ -77,9 +368,13 @@ def probe_endpoint(base):
         return None
 
 
-def resolve_endpoint(args_url, ui_url=None):
-    """--url > UI-supplied > $KCPP_URL > koboldcpp_endpoint.json > localhost:5001 probe."""
-    for cand in (args_url, ui_url, os.environ.get("KCPP_URL")):
+def resolve_endpoint(args_url):
+    """Resolve only operator-controlled endpoint settings.
+
+    Browser request fields are deliberately not candidates: they must never be
+    able to make the server contact an arbitrary destination.
+    """
+    for cand in (args_url, os.environ.get("KCPP_URL")):
         if cand:
             fixed = probe_endpoint(cand)
             if fixed:
@@ -105,7 +400,10 @@ def resolve_endpoint(args_url, ui_url=None):
 
 def new_job(outdir):
     jid = uuid.uuid4().hex[:10]
-    job = {"id": jid, "state": "queued", "outdir": Path(outdir),
+    # Pin the job directory once as well; /api/file containment must not follow
+    # a replaced temporary-directory symlink on later requests.
+    outdir = Path(outdir).expanduser().resolve()
+    job = {"id": jid, "state": "queued", "outdir": outdir,
            "files": [], "log": [], "created": time.time(),
            "endpoint": None, "staff": None, "to": "en", "think": False,
            "dpi": 150, "render": True}
@@ -121,8 +419,12 @@ def job_log(job, msg):
     print(f"job {job['id']}: {msg}", flush=True)
 
 
-def run_translation_job(job, items, endpoint, staff):
-    """items: list of {src: Path, label: str, out_stem?: str}. Translates each; renders outputs."""
+def run_translation_job(job, items, endpoint, staff, finalize=True):
+    """items: list of {src: Path, label: str, out_stem?: str}. Translates each; renders outputs.
+
+    Library jobs defer ``finalize`` until their sidecars and index have been
+    written, so clients cannot observe ``done`` while post-processing is pending.
+    """
     job["state"] = "running"
     ok = failed = 0
     for i, item in enumerate(items, 1):
@@ -170,8 +472,9 @@ def run_translation_job(job, items, endpoint, staff):
         finally:
             if result:
                 T.cleanup_result(result)
-    job["state"] = "done" if failed == 0 else ("done-errors" if ok else "error")
-    job_log(job, f"finished: {ok} ok, {failed} failed")
+    if finalize:
+        job["state"] = "done" if failed == 0 else ("done-errors" if ok else "error")
+        job_log(job, f"finished: {ok} ok, {failed} failed")
 
 
 def run_library_job(job, keys, endpoint, staff):
@@ -180,32 +483,63 @@ def run_library_job(job, keys, endpoint, staff):
     scope "cover" (default): cover thumbnail + registered samples per item.
     scope "full": walk EVERY image under the item's folder — the whole title/series.
     """
-    cfg = load_config()
-    library_dir = Path(cfg.get("library_dir") or "")
-    index_path = Path(cfg.get("index_path") or (library_dir.parent / "index.json") if library_dir else "")
-    if not library_dir.is_dir() or not index_path.is_file():
+    cfg = job["config"] if "config" in job else (Handler.library_config or load_config())
+    if not isinstance(cfg, dict):
+        cfg = {}
+    library_dir = library_root(cfg, resolve=False)
+    index_value = cfg.get("index_path")
+    if "index_path" not in cfg and library_dir is not None:
+        # Direct callers that predate the frozen configuration retain the old
+        # default.  A frozen empty value is intentional and must not fall back.
+        index_value = library_dir.parent / "index.json"
+    index_path = configured_index_path({"index_path": index_value})
+    if library_dir is None or index_path is None or not index_path.is_file():
         job["state"], job["files"] = "error", []
-        job_log(job, "library not configured — set library_dir/index_path in Settings")
+        job_log(job, "library not configured — use --library-dir/--index-path or webui_config.json")
         return
-    index = json.loads(index_path.read_text(encoding="utf-8"))
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as e:
+        job["state"], job["files"] = "error", []
+        job_log(job, f"library index is not readable: {e}")
+        return
+    records = index.get("items", {}) if isinstance(index, dict) else {}
+    if not isinstance(records, dict):
+        records = {}
     scope = job.get("scope", "cover")
     items, item_names = [], {}  # out_stem -> library item name (for sidecar aggregation)
     for k in keys:
-        rec = index["items"].get(k)
-        if not rec:
+        if not isinstance(k, str):
+            continue
+        rec = records.get(k)
+        if not isinstance(rec, dict):
             continue
         # "Wholesome Picnic Day/thumb.jpg" -> "Wholesome Picnic Day"; flat "x.jpg" -> "x"
         p = Path(k)
+        if p.is_absolute() or ".." in p.parts:
+            continue
         item_name = p.parent.name if p.name.lower().startswith("thumb") else p.stem
-        thumb_abs = library_dir / rec.get("thumb", k)
-        if not thumb_abs.is_file():
+        if not item_name or item_name in (".", ".."):
+            continue
+        thumb_abs = contained_path(library_dir, rec.get("thumb", k))
+        if thumb_abs is None or not thumb_abs.is_file():
             job_log(job, f"missing thumbnail for {k}")
             continue
         if scope == "full" and p.parent != Path("."):
-            item_dir = library_dir / p.parent
-            imgs = sorted(q for q in item_dir.rglob("*")
-                          if q.is_file() and q.suffix.lower() in T.IMAGE_EXTS
-                          and not q.name.startswith("."))
+            item_dir = contained_path(library_dir, p.parent)
+            if item_dir is None:
+                continue
+            imgs = []
+            for q in item_dir.rglob("*"):
+                try:
+                    resolved = q.resolve()
+                    resolved.relative_to(item_dir)
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                if resolved.is_file() and resolved.suffix.lower() in T.IMAGE_EXTS \
+                        and not resolved.name.startswith("."):
+                    imgs.append(resolved)
+            imgs = sorted(imgs)
             if len(imgs) > MAX_PAGES_PER_ITEM:
                 job_log(job, f"{item_name}: {len(imgs)} pages found, capping at {MAX_PAGES_PER_ITEM}")
                 imgs = imgs[:MAX_PAGES_PER_ITEM]
@@ -215,52 +549,87 @@ def run_library_job(job, keys, endpoint, staff):
                 stem = f"{item_name}__{rel}"
                 item_names[stem] = item_name
                 items.append({"src": q, "label": f"{item_name}/{q.relative_to(item_dir).as_posix()}",
-                              "out_stem": stem})
+                              "out_stem": stem, "key": k})
         else:
-            for sample in (rec.get("samples") or []):
-                sp = library_dir / sample
-                if sp.is_file():
-                    stem = f"{item_name}__{Path(sample).stem}"
+            samples = rec.get("samples") or []
+            if not isinstance(samples, list):
+                samples = []
+            for sample in samples:
+                sp = contained_path(library_dir, sample)
+                if sp is not None and sp.is_file():
+                    stem = f"{item_name}__{sp.stem}"
                     item_names[stem] = item_name
-                    items.append({"src": sp, "label": f"{item_name}/{Path(sample).name}",
-                                  "out_stem": stem})
+                    items.append({"src": sp, "label": f"{item_name}/{sp.name}",
+                                  "out_stem": stem, "key": k})
             stem = f"{item_name}__cover"
             item_names[stem] = item_name
-            items.append({"src": thumb_abs, "label": f"{item_name}/cover", "out_stem": stem})
+            items.append({"src": thumb_abs, "label": f"{item_name}/cover",
+                          "out_stem": stem, "key": k})
     if not items:
         job["state"], job["files"] = "error", []
         job_log(job, "no translatable images found for the selection")
         return
-    run_translation_job(job, items, endpoint, staff)
-    # aggregate translations per library item and write sidecars next to the item images
-    per_item = {}
-    for f in job["files"]:
-        if f["state"] != "done":
-            continue
-        stem = next((it["out_stem"] for it in items
-                     if it["label"] == f["name"] and it.get("out_stem")), None)
-        jp = job["outdir"] / f"{stem}.json"
-        if not stem or not jp.is_file():
-            continue
-        src_json = json.loads(jp.read_text(encoding="utf-8"))
-        lines = []
-        for p in src_json.get("pages", []):
-            for s in p.get("segments", []):
-                if s.get("original"):
-                    lines.append(f"{s.get('original','')}\n  → {s.get('translation','')}")
-        per_item.setdefault(item_names.get(stem, stem), []).extend(lines)
-    written = 0
-    for item_name, lines in per_item.items():
-        dest = library_dir / f"{item_name}.{job['to']}.txt"
-        dest.write_text("\n\n".join(lines) + "\n", encoding="utf-8")
-        written += 1
-    # record translations in the index
-    for k in keys:
-        rec = index["items"].get(k)
-        if rec is not None:
-            rec.setdefault("translations", {})[job["to"]] = True
-    index_path.write_text(json.dumps(index, indent=1, ensure_ascii=False), encoding="utf-8")
-    job_log(job, f"library updated: {written} sidecar(s) written, index annotated")
+    run_translation_job(job, items, endpoint, staff, finalize=False)
+    try:
+        # Aggregate translations per library item and write sidecars next to
+        # the item images.  The job remains running until this work is done.
+        per_item = {}
+        successful_keys = {}
+        for f in job["files"]:
+            if f["state"] != "done":
+                continue
+            item = next((it for it in items
+                         if it["label"] == f["name"] and it.get("out_stem")), None)
+            if item is None:
+                continue
+            stem = item["out_stem"]
+            jp = job["outdir"] / f"{stem}.json"
+            if not jp.is_file():
+                continue
+            src_json = json.loads(jp.read_text(encoding="utf-8"))
+            lines = []
+            for p in src_json.get("pages", []):
+                for s in p.get("segments", []):
+                    if s.get("original"):
+                        lines.append(f"{s.get('original','')}\n  → {s.get('translation','')}")
+            item_name = item_names.get(stem, stem)
+            per_item.setdefault(item_name, []).extend(lines)
+            # A key is translated only if one of its own pages produced a
+            # sidecar.  Other requested keys must not inherit that state.
+            successful_keys.setdefault(item_name, set()).add(item.get("key"))
+        written = 0
+        written_keys = set()
+        for item_name, lines in per_item.items():
+            dest = contained_path(library_dir, f"{item_name}.{safe_language(job['to'])}.txt")
+            if dest is None:
+                continue
+            _atomic_write_text(dest, "\n\n".join(lines) + "\n")
+            written += 1
+            written_keys.update(k for k in successful_keys.get(item_name, set()) if k)
+        # Record only translations whose sidecar was actually written.  In
+        # particular, a wholly failed job must not annotate requested keys.
+        for k in keys:
+            if k not in written_keys:
+                continue
+            rec = records.get(k)
+            if isinstance(rec, dict):
+                translations = rec.get("translations")
+                if not isinstance(translations, dict):
+                    translations = {}
+                    rec["translations"] = translations
+                translations[safe_language(job["to"])] = True
+        if written_keys:
+            _atomic_write_text(index_path, json.dumps(index, indent=1, ensure_ascii=False))
+    except Exception as e:
+        job["state"] = "error"
+        job_log(job, f"library update failed: {e}")
+        return
+    job_log(job, f"library updated: {written} sidecar(s) written, "
+                 f"{len(written_keys)} index entrie(s) annotated")
+    ok = sum(f.get("state") == "done" for f in job["files"])
+    failed = len(job["files"]) - ok
+    job["state"] = "done" if failed == 0 else ("done-errors" if ok else "error")
+    job_log(job, f"finished: {ok} ok, {failed} failed")
 
 
 # --------------------------------------------------------------------------- #
@@ -270,14 +639,33 @@ def run_library_job(job, keys, endpoint, staff):
 class Handler(BaseHTTPRequestHandler):
     server_version = "MangaTranslatorStudio/1.0"
     args = None  # set in main()
+    # These are snapshots owned by the operator at startup, never request data.
+    library_config = {}
+    endpoint = None
+    staff_endpoint = None
+    allowed_endpoints = set()
+    allowed_staff = set()
+    allowed_origins = set()
 
     def log_message(self, fmt, *args):
         pass
 
     # ---- helpers ----
     def end_headers(self):
-        # CORS: echo the caller's origin (works for chrome-extension:// origins and pages)
-        self.send_header("access-control-allow-origin", self.headers.get("Origin") or "*")
+        origin = self.headers.get("Origin")
+        self.send_header("Vary", "Origin")
+        if origin:
+            request_scheme = "https" if isinstance(self.connection, ssl.SSLSocket) else "http"
+            allowed = cors_origin_allowed(
+                origin, self.headers.get("Host", ""),
+                getattr(self, "allowed_origins", set()), request_scheme,
+                allow_any=getattr(self.args, "allow_any_origin", False))
+            if allowed:
+                self.send_header("access-control-allow-origin", origin)
+                self.send_header("access-control-allow-credentials", "true")
+                self.send_header("access-control-allow-private-network", "true")
+        else:
+            self.send_header("access-control-allow-origin", "*")
         self.send_header("access-control-allow-methods", "GET, POST, OPTIONS")
         self.send_header("access-control-allow-headers",
                          "Content-Type, X-Translator-Token, Authorization")
@@ -292,6 +680,34 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("X-Translator-Token") == tok:
             return True
         return qs.get("token") == tok
+
+    def _query(self):
+        values = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+        return {key: items[-1] for key, items in values.items()}
+
+    def _url_allowed(self, value, allowed):
+        normalized = normalized_endpoint(value)
+        if normalized is None:
+            return False
+        return normalized in {normalized_endpoint(item) for item in allowed if item}
+
+    def _operator_endpoint(self):
+        # Fallback probing uses only CLI/environment/endpoint-file settings.
+        return self.endpoint or resolve_endpoint(self.args.url)
+
+    def _selected_endpoints(self, endpoint_value, staff_value):
+        endpoint = self._operator_endpoint()
+        if endpoint_value and not self._url_allowed(endpoint_value, self.allowed_endpoints):
+            raise ValueError("endpoint override is not approved by the operator")
+        if endpoint_value:
+            endpoint = normalized_endpoint(endpoint_value)
+        staff = self.staff_endpoint
+        if staff_value:
+            if not self._url_allowed(staff_value, self.allowed_staff):
+                raise ValueError("staff endpoint override is not approved by the operator")
+            staff = probe_endpoint(staff_value)
+        return endpoint, staff
 
     def _json(self, obj, code=200):
         b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -323,11 +739,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         a = self.args
         path = self.path.split("?")[0]
-        qs = {}
-        if "?" in self.path:
-            for kv in self.path.split("?")[1].split("&"):
-                k, _, v = kv.partition("=")
-                qs[k] = v
+        qs = self._query()
         if path.startswith("/api/") and not self._auth_ok(qs):
             self._json({"error": "unauthorized — send header X-Translator-Token (or ?token=)"}, 401)
             return
@@ -339,16 +751,19 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"result": "MangaTranslator", "version": "1.0.0",
                         "slot": "librarian" if a.librarian else "translator"})
         elif path == "/api/info":
-            ep = resolve_endpoint(a.url)
+            ep = self._operator_endpoint()
             info = {"mode": "librarian" if a.librarian else "translator",
                     "endpoint": ep, "render": T.__dict__.get("render_translated") is not None,
                     "pillow": _pillow_available()}
             if a.librarian:
-                cfg = load_config()
+                cfg = self.library_config
                 n = 0
                 try:
-                    idx = json.loads(Path(cfg.get("index_path")).read_text(encoding="utf-8"))
-                    n = len(idx.get("items", {}))
+                    index_path = configured_index_path(cfg)
+                    if index_path is not None:
+                        idx = json.loads(index_path.read_text(encoding="utf-8"))
+                        records = idx.get("items", {}) if isinstance(idx, dict) else {}
+                        n = len(records) if isinstance(records, dict) else 0
                 except Exception:
                     pass
                 info["library_items"] = n
@@ -366,22 +781,28 @@ class Handler(BaseHTTPRequestHandler):
                         "log": job["log"][-80:]})
         elif path == "/api/file":
             job = JOBS.get(qs.get("id", ""))
-            name = os.path.basename(qs.get("name", ""))
-            if not job or not name:
+            raw_name = urllib.parse.unquote(qs.get("name", "")).replace("\\", "/")
+            name = os.path.basename(raw_name)
+            if not job or not name or name in (".", ".."):
                 self._json({"error": "bad request"}, 400)
                 return
-            fp = job["outdir"] / name
-            if not fp.is_file():
+            fp = contained_path(job["outdir"], name)
+            if fp is None:
                 self._json({"error": "not found"}, 404)
                 return
-            ctype = "image/png" if fp.suffix == ".png" else "application/pdf" if fp.suffix == ".pdf" \
-                else "text/plain; charset=utf-8" if fp.suffix == ".txt" else \
-                "application/json" if fp.suffix == ".json" else "application/octet-stream"
-            self._file_bytes(fp.read_bytes(), ctype, inline=True)
+            try:
+                data = _read_nofollow_bytes(fp, root=job["outdir"])
+            except (OSError, ValueError):
+                self._json({"error": "not found"}, 404)
+                return
+            ctype = "image/png" if fp.suffix.lower() == ".png" else "application/pdf" if fp.suffix.lower() == ".pdf" \
+                else "text/plain; charset=utf-8" if fp.suffix.lower() == ".txt" else \
+                "application/json" if fp.suffix.lower() == ".json" else "application/octet-stream"
+            self._file_bytes(data, ctype, inline=True)
         elif path == "/api/library/search":
             # read-only search for nh-dw-2.0: ?q=<substring in title/key/tags>&tag=<exact tag>
             from urllib.parse import unquote
-            items = library_items().get("items", [])
+            items = library_items(self.library_config).get("items", [])
             q = unquote(qs.get("q", "")).lower().strip()
             tag = unquote(qs.get("tag", "")).lower().strip()
             nsfw = qs.get("nsfw", "")
@@ -398,19 +819,44 @@ class Handler(BaseHTTPRequestHandler):
             if not a.librarian:
                 self._json({"error": "not in librarian mode"}, 400)
                 return
-            self._json(library_items())
+            self._json(library_items(self.library_config))
         elif path == "/api/library/thumb":
-            from urllib.parse import unquote
-            cfg = load_config()
-            lib = Path(cfg.get("library_dir") or "")
-            key = unquote(qs.get("key", ""))
-            cand = (lib / key).resolve() if key else None
-            # containment check (not basename) so nested keys like
-            # "Series X/thumb.jpg" resolve while ../ traversal stays blocked
-            if cand is not None and cand.is_file() and lib.resolve() in cand.parents:
-                ctype = "image/jpeg" if cand.suffix.lower() in (".jpg", ".jpeg") else "image/png"
-                self._file_bytes(cand.read_bytes(), ctype, inline=True)
-                return
+            cfg = self.library_config
+            lib = library_root(cfg, resolve=False)
+            key = urllib.parse.unquote(qs.get("key", ""))
+            cand = None
+            if lib is not None and key:
+                try:
+                    index_path = configured_index_path(cfg)
+                    if index_path is None:
+                        raise ValueError("index path is not configured safely")
+                    index = json.loads(index_path.read_text(encoding="utf-8"))
+                    records = index.get("items", {}) if isinstance(index, dict) else {}
+                    if not isinstance(records, dict):
+                        records = {}
+                    rec = records.get(key)
+                    if rec is None:
+                        rec = next((r for r in records.values()
+                                    if isinstance(r, dict) and r.get("thumb") == key), None)
+                    if isinstance(rec, dict) and rec.get("kind", "thumb") == "thumb":
+                        cand = contained_path(lib, rec.get("thumb", key))
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    cand = None
+            # Only an indexed image below the immutable operator root is
+            # downloadable; arbitrary files beneath even a broad root are not.
+            if cand is not None and cand.suffix.lower() in {
+                    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}:
+                try:
+                    data = _read_nofollow_bytes(cand, root=lib)
+                except (OSError, ValueError):
+                    data = None
+                if data is not None:
+                    ctype = {
+                        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+                        ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp",
+                    }[cand.suffix.lower()]
+                    self._file_bytes(data, ctype, inline=True)
+                    return
             self._json({"error": "thumb not found"}, 404)
         else:
             self._json({"error": "not found"}, 404)
@@ -423,20 +869,51 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         a = self.args
         path = self.path.split("?")[0]
-        qs = {}
-        if "?" in self.path:
-            for kv in self.path.split("?")[1].split("&"):
-                k, _, v = kv.partition("=")
-                qs[k] = v
+        qs = self._query()
         if path.startswith("/api/") and not self._auth_ok(qs):
+            # The body has not been consumed; do not reuse this connection for
+            # a subsequent request.
+            self.close_connection = True
             self._json({"error": "unauthorized — send header X-Translator-Token (or ?token=)"}, 401)
             return
+        def body_error(code, message):
+            # An unread body must not be interpreted as the next request on a
+            # persistent connection.
+            self.close_connection = True
+            self._json({"error": message}, code)
+
+        content_lengths = self.headers.get_all("Content-Length", [])
+        transfer_encodings = self.headers.get_all("Transfer-Encoding", [])
+        if len(content_lengths) > 1 or len(transfer_encodings) > 1:
+            body_error(400, "duplicate Content-Length or Transfer-Encoding header")
+            return
+        if content_lengths and transfer_encodings:
+            body_error(400, "Content-Length and Transfer-Encoding cannot be combined")
+            return
+        if transfer_encodings:
+            body_error(400, "Transfer-Encoding is not supported")
+            return
+        length_text = content_lengths[0].strip() if content_lengths else "0"
+        if not re.fullmatch(r"[0-9]+", length_text):
+            body_error(400, "invalid Content-Length")
+            return
         try:
-            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            content_length = int(length_text)
+        except (TypeError, ValueError):
+            body_error(400, "invalid Content-Length")
+            return
+        if content_length > MAX_REQUEST_BYTES:
+            body_error(413, "request body too large")
+            return
+        try:
+            raw = self.rfile.read(content_length)
+            if len(raw) != content_length:
+                body_error(400, "incomplete request body")
+                return
             msg = BytesParser(policy=EMAIL_POLICY).parsebytes(
                 b"Content-Type: " + self.headers.get("Content-Type", "").encode() + b"\r\n\r\n" + raw)
-        except Exception as e:
-            self._json({"error": f"bad request body: {e}"}, 400)
+        except (TypeError, ValueError) as e:
+            body_error(400, f"bad request body: {e}")
             return
 
         fields, files = {}, []
@@ -457,26 +934,35 @@ class Handler(BaseHTTPRequestHandler):
             if not files:
                 self._json({"error": "no files uploaded"}, 400)
                 return
-            endpoint = resolve_endpoint(a.url, fields.get("endpoint"))
-            if not endpoint:
-                self._json({"error": "no working KoboldCpp endpoint — set it in Settings "
-                                     "(the 🔗 URL from the Colab banner)"}, 400)
+            try:
+                dpi = T.validate_dpi(fields.get("dpi") or 150)
+            except (TypeError, ValueError):
+                self._json({"error": f"dpi must be an integer from {T.MIN_DPI} to {T.MAX_DPI}"}, 400)
                 return
-            staff_raw = (fields.get("staff") or "").strip()
-            staff = probe_endpoint(staff_raw) if staff_raw else None
-            if staff_raw and not staff:
-                job_log_pre = None  # staff unreachable — proceed without it (logged below)
+            try:
+                endpoint, staff = self._selected_endpoints(
+                    fields.get("endpoint"), (fields.get("staff") or "").strip())
+            except ValueError as e:
+                self._json({"error": str(e)}, 403)
+                return
+            if not endpoint:
+                self._json({"error": "no working KoboldCpp endpoint — configure --url or the endpoint file"}, 400)
+                return
             job = new_job(tempfile.mkdtemp(prefix="mtjob_"))
             job.update({"endpoint": endpoint, "staff": staff,
-                        "to": fields.get("to") or "en",
+                        "config": self.library_config,
+                        "to": safe_language(fields.get("to")),
                         "think": fields.get("think") == "true",
-                        "dpi": int(fields.get("dpi") or 150),
+                        "dpi": dpi,
                         "render": fields.get("render", "true") == "true"})
             inbox = job["outdir"] / "in"
             inbox.mkdir(exist_ok=True)
             items = []
             for f in files:
-                safe = os.path.basename(f["name"])
+                safe = os.path.basename(str(f["name"]).replace("\\", "/"))
+                if not safe or safe in (".", ".."):
+                    self._json({"error": "invalid upload filename"}, 400)
+                    return
                 p = inbox / safe
                 p.write_bytes(f["data"])
                 items.append({"src": p, "label": safe,
@@ -503,17 +989,29 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self._json({"error": "bad json body"}, 400)
                 return
-            endpoint = resolve_endpoint(a.url, body.get("endpoint"))
+            if not isinstance(body, dict):
+                self._json({"error": "JSON body must be an object"}, 400)
+                return
+            staff_value = body.get("staff") or ""
+            keys_value = body.get("keys") or []
+            if not isinstance(staff_value, str) or not isinstance(keys_value, list):
+                self._json({"error": "staff must be a string and keys must be a list"}, 400)
+                return
+            try:
+                endpoint, staff = self._selected_endpoints(
+                    body.get("endpoint"), staff_value.strip())
+            except ValueError as e:
+                self._json({"error": str(e)}, 403)
+                return
             if not endpoint:
                 self._json({"error": "no working KoboldCpp endpoint"}, 400)
                 return
-            staff_raw = (body.get("staff") or "").strip()
-            staff = probe_endpoint(staff_raw) if staff_raw else None
-            keys = [str(k) for k in (body.get("keys") or [])][:200]  # index keys, not raw paths
+            keys = [str(k) for k in keys_value][:200]  # index keys, not raw paths
             scope = body.get("scope") if body.get("scope") in ("cover", "full") else "cover"
             job = new_job(tempfile.mkdtemp(prefix="mtlib_"))
             job.update({"endpoint": endpoint, "staff": staff,
-                        "to": body.get("to") or "en", "render": body.get("render") is True,
+                        "config": self.library_config,
+                        "to": safe_language(body.get("to")), "render": body.get("render") is True,
                         "scope": scope})
             threading.Thread(target=run_library_job, args=(job, keys, endpoint, staff),
                              daemon=True).start()
@@ -521,12 +1019,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"id": job["id"]})
 
         elif path == "/api/config":
-            cfg = load_config()
-            for k in ("library_dir", "index_path"):
-                if fields.get(k):
-                    cfg[k] = fields[k]
-            save_config(cfg)
-            self._json({"ok": True, "config": cfg})
+            # Library paths are security-sensitive and fixed at startup.  Use
+            # --library-dir/--index-path or webui_config.json, never a remote
+            # request, to change the trusted root.
+            self._json({"error": "library configuration is fixed at startup; "
+                                 "use --library-dir/--index-path or webui_config.json"}, 403)
 
         else:
             self._json({"error": "not found"}, 404)
@@ -540,13 +1037,20 @@ def _pillow_available():
         return False
 
 
-def library_items():
-    cfg = load_config()
+def library_items(cfg=None):
+    if cfg is None:
+        cfg = Handler.library_config or load_config()
     out = {"items": [], "library_dir": cfg.get("library_dir", "")}
     try:
-        idx = json.loads(Path(cfg.get("index_path")).read_text(encoding="utf-8"))
-        for k, rec in idx.get("items", {}).items():
-            if rec.get("kind", "thumb") != "thumb":
+        index_path = configured_index_path(cfg)
+        if index_path is None:
+            raise ValueError("index path is not configured safely")
+        idx = json.loads(index_path.read_text(encoding="utf-8"))
+        records = idx.get("items", {}) if isinstance(idx, dict) else {}
+        if not isinstance(records, dict):
+            records = {}
+        for k, rec in records.items():
+            if not isinstance(rec, dict) or rec.get("kind", "thumb") != "thumb":
                 continue
             out["items"].append({
                 "key": k,
@@ -648,10 +1152,10 @@ footer{border-top:1px solid var(--line);padding:14px;text-align:center;font-size
   <aside>
     <div class="panel">
       <h3>Endpoints</h3>
-      <div class="set"><label>Slot 1 — vision endpoint (KoboldCpp, blank = auto-detect)</label><input id="endpoint" type="text" placeholder="https://….trycloudflare.com"></div>
-      <div class="set"><label>Slot 2 — the Translator (optional dedicated translation model URL)</label><input id="staff" type="text" placeholder="http://localhost:5002 (Sakura / GalTransl)"></div>
+      <div class="set"><label>Slot 1 — vision endpoint (set with --url or endpoint file)</label><input id="endpoint" type="text" placeholder="operator-configured endpoint" readonly></div>
+      <div class="set"><label>Slot 2 — the Translator (set with --staff-url)</label><input id="staff" type="text" placeholder="operator-approved endpoint" readonly></div>
       <p class="note">Slot 1 reads pages (vision OCR). Slot 2, if set, does the translating — a text-only specialist like Sakura/GalTransl served anywhere.</p>
-      <div class="set"><label>Raster DPI (scanned PDFs)</label><input id="dpi" type="number" value="150" min="72" max="400"></div>
+      <div class="set"><label>Raster DPI (scanned PDFs)</label><input id="dpi" type="number" value="150" min="72" max="300"></div>
       <div class="set row"><input id="think" type="checkbox" style="accent-color:var(--acc)"><label style="margin:0">thinking mode (slower, denser pages)</label></div>
       <div class="set row"><input id="render" type="checkbox" checked style="accent-color:var(--acc)"><label style="margin:0">render output images / PDF (Pillow)</label></div>
       <div class="set row"><input id="fscan" type="checkbox" style="accent-color:var(--acc)"><label style="margin:0">force OCR scan (ignore PDF text layers)</label></div>
@@ -688,6 +1192,7 @@ const SLOT='/*SLOT*/';
 let queue=[],jobId=null,timer=null;
 // optional token auth: server started with --token → send header on every API call
 const tok=()=>localStorage.getItem('mt_token')||'';
+const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function afetch(u,opt){
   const r=await fetch(u,{...opt,headers:{...(opt&&opt.headers||{}),...(tok()?{'X-Translator-Token':tok()}:{})}});
   if(r.status===401){const t=prompt('Translator API token:');if(t){localStorage.setItem('mt_token',t);return afetch(u,opt)}}
@@ -697,7 +1202,7 @@ const fmt=n=>n>1048576?(n/1048576).toFixed(1)+' MB':n>1024?(n/1024).toFixed(0)+'
 afetch('/api/info').then(r=>r.json()).then(info=>{
   $('mode').textContent=info.mode;
   if(info.endpoint){$('ep').textContent='endpoint: '+info.endpoint.replace(/^https?:\/\//,'').slice(0,34);$('ep').classList.add('on');}
-  else $('ep').textContent='endpoint: NOT SET — paste URL in settings';
+  else $('ep').textContent='endpoint: NOT SET — configure --url or the endpoint file';
   if(!info.pillow){$('pillownote').textContent='Pillow not installed — rendered image/PDF output disabled (txt/json still work). pip install pillow';}
 });
 /*LIBJS*/
@@ -711,7 +1216,7 @@ drop.addEventListener('drop',e=>addFiles([...e.dataTransfer.files]));
 window.addEventListener('paste',e=>addFiles([...(e.clipboardData?.files||[])]));
 function addFiles(fs){for(const f of fs){if(!/\.(jpe?g|png|webp|bmp|gif|pdf)$/i.test(f.name)&&f.type!=='application/pdf'){continue}queue.push(f)}renderQueue()}
 function renderQueue(){$('qn').textContent=queue.length;$('run').disabled=!queue.length||!!jobId;
-  $('queue').innerHTML=queue.map(f=>`<li>${f.name}<span>${fmt(f.size)}</span></li>`).join('')}
+  $('queue').innerHTML=queue.map(f=>`<li>${esc(f.name)}<span>${fmt(f.size)}</span></li>`).join('')}
 $('clear').onclick=()=>{queue=[];renderQueue()};
 // ---- run ----
 $('run').onclick=()=>{
@@ -743,8 +1248,8 @@ function poll(){
     $('rn').textContent=s.files.length;
     $('results').innerHTML=s.files.map((f,i)=>`<li>
       <span class="st ${f.state==='done'?'ok':f.state==='error'?'err':'run'}">${f.state==='done'?'✓':f.state==='error'?'✗':'⟳'}</span>
-      <div class="nm">${f.name}<br><span style="color:#71717a">${f.state==='done'?f.pages+'p · '+f.segments+' seg':''}${f.error?'<br>'+f.error:''}</span></div>
-      ${f.state==='done'?f.outputs.map(o=>`<a class="dl" href="/api/file?id=${jobId}&name=${encodeURIComponent(o)}">${o.split('.').pop()}</a>`).join(' '):''}
+      <div class="nm">${esc(f.name)}<br><span style="color:#71717a">${f.state==='done'?f.pages+'p · '+f.segments+' seg':''}${f.error?'<br>'+esc(f.error):''}</span></div>
+      ${f.state==='done'?f.outputs.map(o=>`<a class="dl" href="/api/file?id=${jobId}&name=${encodeURIComponent(o)}">${esc(o.split('.').pop())}</a>`).join(' '):''}
     </li>`).join('');
     if(s.state==='done'||s.state==='done-errors'||s.state==='error'){
       clearInterval(timer);timer=null;reset();
@@ -757,10 +1262,10 @@ function poll(){
 
 LIB_SETTINGS = '''<div class="panel" style="margin-top:12px">
   <h3>Library config</h3>
-  <div class="set"><label>library_dir (folder with your manga)</label><input id="libdir" type="text" placeholder="/path/to/library"></div>
-  <div class="set"><label>index.json path</label><input id="libidx" type="text" placeholder="index.json"></div>
-  <button class="ghost" id="libsave" style="width:100%">Save & reload library</button>
-  <p class="note">Used by the Library tab — browse your indexed items and translate covers/pages into sidecar files.</p>
+  <div class="set"><label>library_dir (fixed at startup)</label><input id="libdir" type="text" placeholder="/path/to/library" readonly></div>
+  <div class="set"><label>index.json path (fixed at startup)</label><input id="libidx" type="text" placeholder="index.json" readonly></div>
+  <button class="ghost" id="libsave" style="width:100%" disabled>Configured at startup</button>
+  <p class="note">Set library_dir/index_path with --library-dir/--index-path or webui_config.json. Used by the Library tab to browse indexed items and write translation sidecars.</p>
 </div>'''
 
 LIB_JS = r"""
@@ -789,17 +1294,11 @@ $('libsearch') && ($('libsearch').oninput=()=>{
   renderLib(!q?libItems:libItems.filter(it=>q in (it.title.toLowerCase()+it.key.toLowerCase())||
     it.tags.some(t=>t.toLowerCase().includes(q))));
 });
-$('libsave').onclick=()=>{
-  const fd=new FormData();
-  fd.append('library_dir',$('libdir').value.trim());
-  fd.append('index_path',$('libidx').value.trim());
-  afetch('/api/config',{method:'POST',body:fd}).then(()=>loadLib());
-};
 function renderLib(items){
   $('licount').textContent=items.length;
-  $('lib').innerHTML=items.map(it=>`<div class="card" data-k="${it.key}">
+  $('lib').innerHTML=items.map(it=>`<div class="card" data-k="${esc(it.key)}">
     <img loading="lazy" src="/api/library/thumb?key=${encodeURIComponent(it.thumb)}" onerror="this.style.background='#3f3f46'">
-    <div class="t"><p>${it.title}</p><div class="tags">${it.tags.slice(0,6).join(' · ')}</div></div></div>`).join('');
+    <div class="t"><p>${esc(it.title)}</p><div class="tags">${esc(it.tags.slice(0,6).join(' · '))}</div></div></div>`).join('');
   document.querySelectorAll('.card').forEach(c=>c.onclick=()=>{
     c.classList.toggle('sel');
     sel.has(c.dataset.k)?sel.delete(c.dataset.k):sel.add(c.dataset.k);
@@ -833,8 +1332,8 @@ $('libgo').onclick=()=>{
         $('rn').textContent=s.files.length;
         $('results').innerHTML=s.files.map(f=>`<li>
           <span class="st ${f.state==='done'?'ok':f.state==='error'?'err':'run'}">${f.state==='done'?'✓':f.state==='error'?'✗':'⟳'}</span>
-          <div class="nm">${f.name}<br><span style="color:#71717a">${f.error||(f.state==='done'&&f.outputs?f.outputs.join(' '):'')}</span></div>
-          ${f.state==='done'?(f.outputs||[]).map(o=>`<a class="dl" href="/api/file?id=${jobId}&name=${encodeURIComponent(o)}">${o.split('.').pop()}</a>`).join(' '):''}</li>`).join('');
+          <div class="nm">${esc(f.name)}<br><span style="color:#71717a">${esc(f.error||(f.state==='done'&&f.outputs?f.outputs.join(' '):''))}</span></div>
+          ${f.state==='done'?(f.outputs||[]).map(o=>`<a class="dl" href="/api/file?id=${jobId}&name=${encodeURIComponent(o)}">${esc(o.split('.').pop())}</a>`).join(' '):''}</li>`).join('');
         if(s.state.startsWith('done')||s.state==='error'){
           clearInterval(timer);timer=null;
           $('libgo').disabled=false;$('libgo').textContent='Translate selected → sidecars';
@@ -857,18 +1356,39 @@ def main():
     ap.add_argument("--port", type=int, default=5002)
     ap.add_argument("--bind", default="0.0.0.0")
     ap.add_argument("--url", help="KoboldCpp endpoint (blank = auto-detect localhost:5001 / env / json)")
+    ap.add_argument("--staff-url", help="operator-approved second translation endpoint")
+    ap.add_argument("--library-dir", help="trusted library root (fixed for this server process)")
+    ap.add_argument("--index-path", help="trusted library index path (fixed for this server process)")
     ap.add_argument("--token", help="require X-Translator-Token header (or ?token=) on /api/* "
                                     "requests — recommended for public tunnels")
+    ap.add_argument("--cors-origin", action="append", default=[], metavar="ORIGIN",
+                    help="allow credentialed cross-origin browser access from ORIGIN "
+                         "(repeatable; same-origin is always allowed)")
+    ap.add_argument("--allow-any-origin", action="store_true",
+                    help="INSECURE: reflect any Origin header; use only for a trusted local setup")
     ap.add_argument("--librarian", action="store_true",
-                    help="enable the Library tab (needs library_dir + index.json via Settings)")
+                    help="enable the Library tab using the startup library configuration")
     a = ap.parse_args()
     Handler.args = a
+    cfg = load_config()
+    if not isinstance(cfg, dict):
+        cfg = {}
+    for key, value in (("library_dir", a.library_dir), ("index_path", a.index_path)):
+        if value is not None:
+            cfg[key] = value
+    Handler.library_config = freeze_library_config(cfg)
+    cfg = Handler.library_config
     ep = resolve_endpoint(a.url)
+    Handler.endpoint = ep
+    Handler.staff_endpoint = probe_endpoint(a.staff_url) if a.staff_url else None
+    Handler.allowed_endpoints = {normalized_endpoint(value) for value in (a.url, ep)
+                                 if normalized_endpoint(value)}
+    Handler.allowed_staff = {normalized_endpoint(a.staff_url)} if a.staff_url else set()
+    Handler.allowed_origins = set(a.cors_origin)
     print(f"Manga Translator on http://{a.bind}:{a.port}  slot={a.librarian and 'librarian' or 'translator'}", flush=True)
-    print(f"  koboldcpp endpoint: {ep or 'NOT FOUND — paste it in the UI settings'}", flush=True)
+    print(f"  koboldcpp endpoint: {ep or 'NOT FOUND — configure --url or the endpoint file'}", flush=True)
     if a.librarian:
-        cfg = load_config()
-        print(f"  library_dir: {cfg.get('library_dir', '(not configured — set in UI)')}", flush=True)
+        print(f"  library_dir: {cfg.get('library_dir', '(not configured — use --library-dir)')}", flush=True)
     ThreadingHTTPServer((a.bind, a.port), Handler).serve_forever()
 
 

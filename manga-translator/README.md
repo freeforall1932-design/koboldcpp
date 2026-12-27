@@ -23,22 +23,25 @@ target language (default English).
      get the translation files back. Works on Colab *and* locally. Two endpoint slots:
      slot 1 = vision (KoboldCpp), slot 2 = **the Translator** — an optional dedicated
      translation-model URL (Sakura/GalTransl) that does the translating.
-   - **Librarian** (`python3 webui.py --librarian`): adds the **Library** slot/tab backed by
-     `../library-app/index.json` — browse indexed items (thumbnail + tags), select items,
-     translate **cover+samples** or the **whole series** (toggle; capped at 400 pages/item);
-     translations are written back into the library as `<item>.<lang>.txt` sidecars + recorded
-     in `index.json`.
+   - **Librarian** (`python3 webui.py --librarian`): **search only** — browse indexed items
+     (thumbnail + tags) through the Library tab and refuse translation jobs. The separate
+     Translator slot can translate **cover+samples** or the **whole series** (capped at 400
+     pages/item), writing `<item>.<lang>.txt` sidecars and recording them in `index.json`.
 2. **CLI** — `python3 translate.py ./my_pages -o ./out --to en` (batch folders, scriptable).
 
 ## The two APIs (each slot has its own URL)
 
-**Cross-origin & health (both slots):**
-- Every response carries CORS headers (origin echoed, methods `GET/POST/OPTIONS`, headers
-  `Content-Type, X-Translator-Token, Authorization`) and `OPTIONS` preflight returns 204 —
-  so `chrome-extension://` origins and any web page can call the API directly, no proxy needed.
+**CORS & health (both slots):**
+- CORS allows same-origin browser calls by default. Use repeated `--cors-origin <origin>`
+  options for an extension or another explicitly trusted origin (including
+  `chrome-extension://...` origins); unlisted origins receive no allow-origin header.
+  `--allow-any-origin` is an explicitly insecure compatibility option and reflects any Origin;
+  use it only for a trusted local setup. `OPTIONS` preflight returns 204 with the applicable
+  headers. Requests without an Origin retain the existing `*` health/API response header.
 - `GET /api/extra/version` → instant health check (no endpoint probing):
   `{"result":"MangaTranslator","version":"1.0.0","slot":"translator|librarian"}`.
-  (`GET /api/info` is the richer variant but probes the KoboldCpp endpoint, so it can take seconds.)
+  (`GET /api/info` is the richer variant; it uses the startup endpoint when available and may
+  probe during fallback resolution, so it can take seconds.)
 - **Optional auth** (recommended for public tunnels): start with `--token <secret>` → all `/api/*`
   requests then require header `X-Translator-Token: <secret>` (or `?token=<secret>`); anything
   else gets **401**. The UI page prompts for the token once and stores it in localStorage.
@@ -68,9 +71,18 @@ tab (pick items → translate cover or whole series):
 | `GET /api/status?id=<id>` | — | `{"id","state":"queued\|running\|done\|done-errors\|error","to","files":[{"name","state":"running\|done\|error","pages","segments","error","outputs":[file names]}],"log":[...]}` |
 | `GET /api/file?id=<id>&name=<name>` | — | file bytes (inline; txt/json/png/pdf) |
 
+The optional `endpoint` and `staff` request fields are overrides only when they exactly match an
+operator-approved `--url`/`--staff-url` endpoint; arbitrary browser-supplied destinations are
+rejected with `403`. Outbound redirects do not forward a preserved request body or credentials
+to a different origin.
+
 Both slots read the same `webui_config.json` (library_dir/index_path) and KoboldCpp endpoint
-resolution; run them as two instances on different ports when you need both URLs at once
-(the Colab cell can do this — tick *AlsoStartLibrarian*).
+resolution. Library paths are fixed at startup with `--library-dir`/`--index-path` or that file;
+`POST /api/config` is refused rather than allowing a remote request to replace the trusted root.
+Run the slots as two instances on different ports when you need both URLs at once (the Colab
+cell can do this — tick *AlsoStartLibrarian*). For extension or web-app callers, set the
+Colab form's comma-separated `CorsOrigins` field; the launcher passes each value as an explicit
+`--cors-origin` to both slots. Blank keeps same-origin-only access.
 
 `translate.py` / `webui.py` = the engine; nh-dw-2.0 only ever needs the two URLs above.
 
@@ -154,15 +166,20 @@ translation specialists, adult-content tolerant by training domain).
 
 ## Offline test suite
 
-`python3 manga-translator/tests/test_webui.py` — 52 offline tests, no network, no model
+`python3 manga-translator/tests/test_webui.py` — 74 offline tests, no network, no model
 (plain `unittest`; mirrors `library-app/tests/test_librarian.py`). Two local mock servers
 stand in for the vision endpoint and the optional staff endpoint; temp-dir fixtures provide
 the library/index.json and uploaded images/PDFs (fake `pdftotext`/`pdftoppm` shims stand in
-for poppler). Covers: slot separation (librarian = search-only refusals), CORS/preflight,
-`--token` auth matrix, the instant `/api/extra/version` health route, raw-JSON AND multipart
-bodies on `/api/library/translate` (the nh-dw-2.0 issue-#62 contract), whole-series scope +
-sidecar writing, the upload → job → status → file-download flow, staff second pass, the
-think flag, and Pillow-missing fallbacks (rendered-output tests skip cleanly without Pillow).
+for poppler). Covers: slot separation (librarian = search-only refusals), same-origin and
+allowlisted CORS/preflight plus the explicit any-origin opt-in, `--token` auth matrix, the
+instant `/api/extra/version` health route, raw-JSON AND multipart bodies on
+`/api/library/translate` (the nh-dw-2.0 issue-#62 contract), malformed request framing,
+cross-origin redirect payload rejection, whole-series scope + sidecar writing, the upload →
+job → status → file-download flow, staff second pass, the think flag, and Pillow-missing
+fallbacks (rendered-output tests skip cleanly without Pillow), DPI bounds, and explicit
+index/endpoint validation. A real-`pdftoppm` smoke test runs when Pillow and Poppler are
+installed, and skips otherwise. `.github/workflows/python-security.yml` runs this suite across
+Python 3.11–3.13 with Pillow and Poppler, alongside the Librarian and core/agent suites.
 Run it after any change to `webui.py` / `translate.py` — the ephemeral `/tmp` mock rig from
 early rounds is fully superseded for webui (the librarian side has its own committed suite).
 
