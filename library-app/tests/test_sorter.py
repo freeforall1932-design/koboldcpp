@@ -1744,6 +1744,46 @@ class TestMediaSlot(SorterTest):
         self.assertEqual(status, 400)
         self.assertIn("outside", json.loads(body)["error"])
 
+    def test_the_page_is_a_file_the_slot_reads(self):
+        page = sorter.REVIEW_PAGE
+        self.assertTrue(page.is_file(), page)
+        self.assertEqual(page.parent.name, "web")
+        port = self.start(self.dir)
+        status, _headers, body = self.call(port, "/")
+        self.assertEqual(status, 200)
+        self.assertEqual(body.decode(), sorter.review_page_html())
+        # editing the file is picked up without a restart (the slot re-reads on mtime)
+        marker = "<!-- edited by the test -->"
+        copy = self.dir / "web" / "review.html"
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_text(page.read_text())
+        with unittest.mock.patch.object(sorter, "REVIEW_PAGE", copy):
+            _status, _headers, body = self.call(port, "/review")
+            self.assertNotIn(marker, body.decode())
+            copy.write_text(copy.read_text().replace("</body>", marker + "</body>"))
+            os.utime(copy, (time.time() + 5, time.time() + 5))
+            _status, _headers, body = self.call(port, "/review")
+            self.assertIn(marker, body.decode())
+
+    def test_packed_category_field_is_read_not_dropped(self):
+        # Mihon writes repeated varints today; a packed field 17 must not look like "none"
+        packed = sorter.pb_varint(3) + sorter.pb_varint(7)
+        manga = (sorter.pb_encode([(2, 2, b"m/1"), (3, 2, b"Packed"), (17, 2, packed)]))
+        parsed = sorter.MihonManga(sorter.pb_fields(manga))
+        self.assertEqual(parsed.categories, [3, 7])
+        rewritten = sorter.MihonManga(
+            sorter.pb_fields(parsed.with_categories(parsed.categories).encode()))
+        self.assertEqual(rewritten.categories, [3, 7])
+        self.assertFalse(any(fno == 17 and wt == 2 for fno, wt, _v in rewritten.fields))
+
+    def test_a_missing_page_is_a_clear_error(self):
+        port = self.start(self.dir)
+        missing = self.dir / "web" / "nope.html"
+        with unittest.mock.patch.object(sorter, "REVIEW_PAGE", missing):
+            status, _headers, body = self.call(port, "/")
+        self.assertEqual(status, 500)
+        self.assertIn("review page missing", json.loads(body)["error"])
+
     def test_review_page_is_served(self):
         port = self.start(self.dir)
         status, headers, body = self.call(port, "/")

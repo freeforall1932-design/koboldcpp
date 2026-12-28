@@ -3,6 +3,15 @@
 Newest first. The reasoning behind each round lives in `WORKLOG.md`; this file is for skimming and
 for "when did that change?".
 
+## Round 13 — the page becomes a file, the codec stops guessing
+- `web/review.html` replaces the 24 KB string literal in `sorter.py`; the slot re-reads it on mtime,
+  `tools/check_review_page.py` validates ids + script syntax (node when present) in CI, and the Colab
+  cell now downloads it with the modules (the download-list check enforces that).
+- Mihon categories are read from both repeated varints and a packed field 17, then always written
+  back as varints — no more silent membership loss if Mihon changes encoding.
+- `read_journal(limit=None)` means "all lines" instead of passing a byte count as a line count.
+- Tests 116.
+
 ## Round 12 — page answers the server, Colab cell, docs split
 - The server's staged list wins even when empty (a stale browser copy can no longer resurrect
   committed items), and the page says where a restored selection came from.

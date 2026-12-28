@@ -91,20 +91,22 @@ def main() -> int:
     for cell in sorter_cells:
         source = "".join(cell.get("source") or [])
         fallback = listed_files(source, ("FALLBACK_FILES", "SORTER_FILES")) or []
-        actual = sorted(path.name for path in (ROOT / "library-app").glob("*.py"))
         checked += 1
-        missing = sorted(set(fallback) - set(actual))
+        base = ROOT / "library-app"
+        # paths in the list are relative to library-app/ (the page lives in web/)
+        missing = sorted(name for name in fallback if not (base / name).is_file())
         if missing:
             problems.append(
-                "the sorter Colab cell falls back to files that do not exist: "
+                "the sorter Colab cell downloads files that do not exist under library-app/: "
                 + ", ".join(missing))
-        # the slot cannot start without these two, whatever the API returns
-        required = {"sorter.py", "librarian.py"} & set(actual)
-        absent = sorted(required - set(fallback))
+        # the slot cannot start without these, whatever the contents API returns
+        required = [name for name in ("sorter.py", "librarian.py", "web/review.html")
+                    if (base / name).is_file()]
+        absent = [name for name in required if name not in fallback]
         if absent:
             problems.append(
                 "the sorter Colab cell's fallback list is missing "
-                + ", ".join(absent) + " — a rate-limited run would not start the slot")
+                + ", ".join(absent) + " — a rate-limited run would serve a broken slot")
     if not checked:
         print("check_colab_packages: no download lists found — did the notebook change shape?")
         return 1

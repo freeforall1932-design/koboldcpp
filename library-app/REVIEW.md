@@ -109,7 +109,7 @@ destination. The tool is otherwise careful about atomic writes.
 **Fix:** copy the picture to `dest.part`, move the sidecar first, `os.replace` the picture into
 place, then patch the sidecar — or verify the size/digest after a copy-and-delete.
 
-### 9. `replay_staged` passes a byte count as a line count
+### 9. `replay_staged` passes a byte count as a line count — **fixed** (`limit=None` = all)
 `sorter.py` — `replay_staged` (~4386): `read_journal(root, limit=JOURNAL_MAX_BYTES)`.
 
 It works (the slice is larger than any real file), but it reads as a bug and will stop working the
@@ -147,7 +147,7 @@ commit, while only `<bucket>/_ambiguous/` matters.
 **Fix:** iterate `root.iterdir()` and look in `<child>/_ambiguous` / `<child>/<dim>/_ambiguous`, or
 keep a tiny index in `review-session.json` (paths + mtime) and refresh incrementally.
 
-### 13. The review page is a 19 KB string literal inside `sorter.py`
+### 13. The review page is a 19 KB string literal inside `sorter.py` — **fixed** (`web/review.html` + `tools/check_review_page.py`)
 `sorter.py` — `REVIEW_HTML` (~2920–3150).
 
 It cannot be linted, syntax-checked, diffed or reviewed like code; escaping is correct but hand-made
@@ -235,7 +235,7 @@ inherit the mixin, neither inherits the other.
 - `manga-picture-upscale`: `jobs_dir` cleanup after a failed job (the `rmtree` is in a `finally` —
   assert it).
 
-### 22. Mihon codec: one silent-loss path
+### 22. Mihon codec: one silent-loss path — **fixed** (packed field 17 is decoded, re-emitted as varints)
 `sorter.py` — `MihonManga.categories` (~337) keeps only `isinstance(v, int)` varints for field 17.
 
 Mihon writes repeated varints today, so this is correct now; if it ever writes a packed

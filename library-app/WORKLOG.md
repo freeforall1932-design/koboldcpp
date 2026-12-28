@@ -829,3 +829,24 @@ refused, `--allow-anonymous` warns, loopback detection).
 
 Tests: 112 -> **113**.
 
+## The page is a file, and the codec no longer guesses
+
+- **`web/review.html`**: `REVIEW_HTML` was a 24 KB string inside `sorter.py` — impossible to lint,
+  syntax-check, or diff like the code it is. It is now a real file served by `review_page_html()`,
+  which re-reads on mtime (edit it and press reload, no restart). The slot warns at startup when the
+  file is missing, `GET /` answers with a clear 500 rather than a stack trace, and
+  `tools/check_review_page.py` (in CI) verifies the doctype, the closing tag, one `<script>`, every
+  id the script looks up, that no token is baked in, and — when Node is present — `node --check` on
+  the script block. All four failure modes were verified by breaking them on purpose.
+- **The Colab cell follows the page**: it now fetches `web/review.html` too, and
+  `check_colab_packages.py` fails if the fallback list loses it, so a rate-limited run cannot serve a
+  slot with no page.
+- **Mihon packed categories** (#22): `MihonManga.categories` reads field 17 whether Mihon writes one
+  varint per category or a packed length-delimited blob, and `with_categories` always re-emits
+  varints. Previously a packed encoding looked like "no categories" and a rewrite dropped every
+  membership; refusing would have been safe but a decoding fix is strictly better.
+- **`read_journal(limit=None)`** (#9) means "the whole log" instead of passing `JOURNAL_MAX_BYTES`
+  as a line count from `replay_staged`.
+
+Tests: 113 -> **116**.
+

@@ -299,7 +299,9 @@ which taxonomy to resolve against (default: the built-in one of the same kind).
 
 #### Two-pane review (bucket to bucket), same shape for both modes
 
-`python3 sorter.py serve` also serves a self-contained review page at **`http://host:5013/`**:
+`python3 sorter.py serve` also serves a self-contained review page at **`http://host:5013/`**
+(`library-app/web/review.html` — plain HTML/CSS/JS, no build step; `tools/check_review_page.py`
+checks its ids and script in CI, and the Colab cell downloads it with the modules):
 
 ```
 +-- pending --------------------------------+   +-- destinations ---------------------+

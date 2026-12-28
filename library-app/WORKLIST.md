@@ -127,6 +127,9 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
   or name the right bucket; `--on-reject next|ask|reject`, `--yes`/`--no`/`--answers`/`--dry-run`/
   `--limit`. Shortlist computed at sort time (`candidates` in the report and the slot), so "no"
   costs zero model calls.
+- [x] **The review page is a file**: `web/review.html` served with an mtime cache, checked in CI
+  (`tools/check_review_page.py`: ids, script syntax, no baked token), shipped by the Colab cell.
+  Packed Mihon category fields are decoded instead of dropped.
 - [x] **Page truth + a Colab cell for the sorter**: the server's staged list wins even when empty,
   `on_reject` (runner-up vs `_rejected`) is a real choice, `colab.ipynb` starts the sorter on 5013
   with `--media-root`/`--session-dir` and only tunnels with a token, and
