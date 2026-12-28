@@ -3,6 +3,26 @@
 Newest first. The reasoning behind each round lives in `WORKLOG.md`; this file is for skimming and
 for "when did that change?".
 
+## Round 20 — the plan becomes a gate, and the docs stop lying
+- `WORKLIST.md` opens with **"The plan now"**: the settled decisions (rules-first, the 598-line
+  façade, the CLI in `cli.py`, packaging-as-metadata, two endpoints, no llama.cpp patch), then
+  **Phase 0** (one real-device pass, with the seven numbers it has to produce and a bar for each),
+  **Phase 1** (the quality loop in cost order: prompts → rules → escalation model → detectors,
+  the last only if the misses are geometry-shaped) and **Phase 2** (deferred items mapped to
+  *triggers*, not dates: Molmo 3 ↔ llama.cpp #34191 merging, a detector sidecar ↔ Phase 1's
+  condition, 30B/32B ↔ a 24 GB GPU, multi-view identity ↔ that sidecar existing).
+- §T and §U collapse into a pointer at it: there is exactly one plan in the file now, and the
+  round-by-round record stays untouched below.
+- `HANDOFF.md` gets a **historical** banner. It still claimed PR #4, `arena/a9d15bb6-koboldcpp`,
+  `a94c793` and "46/46 tests" as the current state, i.e. it would have misled the next session
+  more than it helped; what it uniquely records (PRs #1–#4, the upstream-sync runbook) is still
+  there.
+- Stale facts fixed: the stage-1 checkbox said "Remaining: `media.py`, `mihon.py`, `slot.py`"
+  (round 17 finished them), the "model upgrade path" item is now `--second-url` rather than a
+  Colab preset, and the README roadmap claimed "105 offline tests".
+- `NHDW_WIRING.md` gains the `second_opinion` capability row and `health.second_endpoint`, so the
+  extension team's capability table stays complete (both are informational — nothing to gate on).
+
 ## Round 19 — a second endpoint for the hard 5% (`--second-url`)
 - `--second-url` / `--second-api-key` (on `media`, `mihon` and `serve`): the bulk pass always uses
   `--url`, and only the escalation pass — second opinion, and the slot's re-ask / `/api/sort/mihon`

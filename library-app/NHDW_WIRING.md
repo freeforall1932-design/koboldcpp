@@ -73,6 +73,7 @@ async function health(entry) {
 | sorter `review_answers` | `/api/sort/review` works | the yes/no review queue |
 | sorter `media_review` | the slot was started with `--media-root` | the folder two-pane review (browser on the operator host) |
 | sorter `media_folder_sort` | always `false` — a phone cannot hand over a local folder | keep media *folder sorting* in the CLI; only *review* is HTTP |
+| sorter `second_opinion` | the slot was started with `--second-url`: escalations and "Re-ask model" go to a different endpoint than the bulk pass | nothing to gate — informational; `health.second_endpoint` names it |
 | upscale `still_image_upscale`, `strip_slicing`, `upload_download` | upscaling is available | "Upscale page" |
 | upscale `learned_models_runnable` | an operator command is configured | offer *learned* model names; otherwise offer lanczos only and say it is a resize |
 

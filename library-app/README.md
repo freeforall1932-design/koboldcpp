@@ -619,10 +619,11 @@ and the slot forwarding the flags).
       — validate recall on ~200 labelled pairs before swapping the snowflake text tower.
 - [ ] First real-Colab interop run: index a real nh-dw-2.0 data root, confirm `library.html`
       accepts the visual-tags sidecar, validate `.pack` reading once nh-dw-2.0 Phase 8 lands.
-- [x] **Sorter** (`sorter.py`): rule-first bucketing for Mihon backups (categories + ComicInfo.xml,
-      add-only, validated rewrite) and for arbitrary picture folders (2D/3D/real, character vs
-      object vs screenshot vs chart), with model fallback, suggestion confirm/auto, resume, and
-      105 offline tests.
+- [x] **Sorter** (`sorter.py` → `library_sorter/`): rule-first bucketing for Mihon backups
+      (categories + ComicInfo.xml, add-only, validated rewrite) and for arbitrary picture folders
+      (2D/3D/real, character vs object vs screenshot vs chart), with model fallback, suggestion
+      confirm/auto, resume, a two-pane review loop with a journal, an HTTP slot, and 153 offline
+      tests. The escalation pass can run on a second endpoint (`--second-url`).
 - [ ] Sorter: validate a rewritten `.tachibk` on a real phone restore (Mihon + a TachiyomiSY
       fork) — schema is confirmed in source, but a round-trip through the app is the final word.
 - [ ] Sorter: expose the media taxonomy per-bucket `tags` in the sidecar so the nh-dw-2.0 UI can

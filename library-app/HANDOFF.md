@@ -1,7 +1,16 @@
-# SESSION HANDOFF — read this first
+# SESSION HANDOFF (historical) — the PR #4 era, kept for archaeology
 
-Handoff document for the koboldcpp fork + library-app project. If you (or a fresh agent session)
-are picking this up, everything important is here.
+> **Do not treat this file as current.** It was written when the sorter was a 4.9 k-line script on
+> `arena/a9d15bb6-koboldcpp` (PR #4, base `a94c793`), before the review rounds, the package split,
+> the two-endpoint split and the manifest. Its §2 "current state" table is wrong in almost every
+> row: branch, PR number, test counts, file layout.
+>
+> **Current state:** [`WORKLIST.md`](WORKLIST.md) §S (suites, what is open), its leading
+> "The plan now" section (the phases and their gates), and [`WORKLOG.md`](WORKLOG.md) (why each
+> round happened). This file is still useful for one thing: the cross-repo history of PRs #1–#4 and
+> the upstream-sync/collab-specific notes in §1b, which nothing else records.
+
+Handoff document for the koboldcpp fork + library-app project, as of PR #4.
 
 ---
 

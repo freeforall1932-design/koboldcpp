@@ -1,11 +1,84 @@
 # WORKLIST — remaining tasks, review checklist, known limitations
 
-> **Where the build stands:** every *code* item the ask needed is in and tested. What is left is
-> (a) the real-device pass — first real Colab run, prompt tuning on the actual model, one real
-> library slice (section A, P0: nobody has run this against a real model or a real photo library
-> yet), and (b) the follow-ups in section T. This part is the short version; the rest of the file is
-> the long-form checklist from the first review pass. Round-by-round history: `CHANGELOG.md` (one
-> line each) and `WORKLOG.md` (the reasoning). Findings: `REVIEW.md`.
+> **Where the build stands:** every *code* item the ask needed is in and tested — 153 sorter tests,
+> a package instead of a 4.9 k-line script, a tested manifest, and one model-call path that can
+> span two endpoints. **The review list is empty (#1–#24).** What is left is the real-device pass:
+> the first real Colab run, prompt tuning on the actual model, one real library slice, one phone
+> restore. Nobody has run this against a real model or a real photo library yet, which is why
+> "The plan now" below is a measurement gate rather than a build order.
+>
+> Round-by-round history: `CHANGELOG.md` (one line each) and `WORKLOG.md` (the reasoning).
+> Findings: `REVIEW.md`. Sections S–U are the round-by-round record and the long-form checklist;
+> read this section first.
+
+## The plan now (round 20) — read this before S–U
+
+The ask is delivered and the review list is closed, so the plan stopped being a build order. It is
+now **one measurement gate, then a decision tree**. Sections S–U below are the record of how it got
+here and stay as written; this is what "next" means.
+
+### Settled — do not re-litigate
+
+| Decision | Why it is settled |
+|---|---|
+| rules → model → default; ambiguity is never auto-resolved | one unclassifiable item can never stop a run; `<bucket>/_ambiguous/` + one yes/no question is the contract |
+| `sorter.py` is a 598-line façade over twelve modules | review #14, both stages; pinned by `TestLayering`, `--help` byte-identical |
+| the parser lives in `library_sorter/cli.py`, the entry point stays `sorter.py` | the Colab cell runs `python3 sorter.py serve` |
+| packaging is metadata + a test, not a distribution | Colab downloads files; `pyproject.toml` is for a dev machine and CI |
+| one call path, two endpoints (`--url` / `--second-url`) | the bulk pass and the escalation have different budgets |
+| no llama.cpp patch in this fork | a vision arch is `tools/mtmd/models/<family>.cpp` (76 of them) and upstream owns it |
+| images only, no OCR, no extension in this repo | the UI is nh-dw-2.0's `library.html` |
+
+### Phase 0 — the gate: one real-device pass (nothing else ships before it)
+
+Run it once, in one Colab session, and write the numbers into `WORKLOG.md`. Everything after this
+is chosen from those numbers.
+
+| Measure | Where it comes from | Bar |
+|---|---|---|
+| ≥100 real pictures, ≥50 real Mihon entries | `--mode auto`, dry run first | the run completes unattended |
+| per-bucket miss rate | read ~40 report rows by hand | recorded, not estimated |
+| review volume (share of items flagged) | `needs_review` count | ≤20% of items |
+| the flagged items' *default* is right | the pane's "Use defaults" path | ≥80% of them |
+| escalation share | `source` ending in `+2nd` | ≤20% — above that the first pass is the problem, not the model |
+| one restored `.tachibk` | Mihon + a TachiyomiSY fork on a phone | restores, categories intact |
+| wall clock + tokens per 100 items, VRAM headroom | the slot's log, `nvidia-smi` | fits a T4 with room to spare |
+
+### Phase 1 — the quality loop, cheapest first (each step chosen by Phase 0)
+
+1. **Prompts** (`media_prompt`, `SECOND_OPINION_PROMPT`, `SORT_PERSONA`): free, and the confusion
+   matrix says exactly which pair of labels is being mixed up.
+2. **`rules.json`**: free, and the only layer the user owns. A bucket that keeps missing is usually
+   two buckets wearing one name.
+3. **The escalation model** (`--second-url`): Q4 files, Q6/Q8/30B argues. A config change now, not
+   a code change.
+4. **A detector sidecar**: only if the misses are *geometry-shaped* — wrong count, wrong focus, a
+   novel object — and Phase 0 shows a meaningful share of escalations failing for that reason. It
+   arrives behind `--second-url` (or as an `object:`/`count:` rule namespace) and never in the
+   primary path.
+
+### Phase 2 — deferred, each with a trigger instead of a date
+
+| Item | Trigger |
+|---|---|
+| **Molmo 3** (grounding, masks, occlusion, presence probability) | llama.cpp [ggml-org/llama.cpp#34191](https://github.com/ggml-org/llama.cpp/issues/34191) merges — the port works but needs a rebase onto the restructured `tools/mtmd/`; this fork then rebases and Molmo shows up as a second endpoint |
+| **Detector sidecar** (Grounding DINO / SAM 2 / DINOv3 features) | Phase 1 step 4's condition; CPU-viable for the ambiguous set, no llama.cpp work |
+| **30B-A3B / 32B dense abliterated** | a 24 GB GPU exists → `--second-url` points at it, zero code |
+| **Multi-view identity** (same object, two angles) | the detector sidecar exists — it needs instance embeddings |
+| **Qwen3-VL-Embedding-2B** for `find --recall` | ~200 labelled pairs exist to validate it (assessment §9) |
+
+### Definition of done for the sorter
+
+- a full library sorts without a single hand-placed file — rules + model + review covers 100%;
+- every guessed item is traceable to the evidence that decided it (`sort-report.jsonl`, sidecars);
+- a crash at any point resumes without re-asking (journal + manifest + session file);
+- the pane never lies about where a "no" lands (one `RuleSet` on both sides);
+- Phase 0's numbers are in `WORKLOG.md`, and Phase 1's first two steps were chosen from them.
+
+### Not in this repo, by design
+
+A patched llama.cpp (upstream owns vision architectures), a Chrome extension (nh-dw-2.0 owns the UI),
+OCR, video, and any cloud API. Everything here is stdlib + one optional Pillow.
 
 ## S. State after round 19
 
@@ -48,35 +121,19 @@ Round 18 (#15) added the manifest; round 17 (#14 stage 2) closed the split.
 
 ## T. Remaining — what is actually left
 
-Code items first (the real-device pass is section A, P0 — it needs a Colab session and a photo
-library, not a patch; it is the highest-value thing on the whole list and the only one that can
-falsify the prompts and the model choice).
+**One item: the real-device pass.** All of #1–#24 are closed (with #16 guarded rather than removed:
+the Colab cell still lists files, but a CI check keeps the list equal to the package), the package
+is split, the manifest is tested, and the model calls are splittable across two endpoints.
 
-| # | Item | Size | Why it matters |
-|---|---|---|---|
-| **device** | the real-device pass (section A, P0) | L | the only item that can falsify the prompts and the model choice, and nobody has run this against a real model or a real library yet. |
-
-Closed since the review was written: **all of #1–#24** (with #16 guarded rather than removed: the
-Colab cell still lists files, but a CI check keeps the list equal to the package). Open: the
-real-device pass, and nothing else.
+| Item | Size | Why it is the only thing left |
+|---|---|---|
+| the real-device pass — see **Phase 0** in "The plan now" above | L | it is the only step that can falsify the prompts, the taxonomy and the model choice; every offline suite we own is green, so more code cannot reduce the uncertainty |
 
 ## U. Round 20 — the plan
 
-**There is no code item left on the review list.** #1–#24 are closed, the package is split, the
-manifest is tested, the model calls are splittable across two endpoints, and the suites are
-153 / 63 / 40. What remains is the **real-device pass** (section A, P0), and it is not something a
-patch can do:
-
-1. One Colab session with the `Library Vision 8B (Library)` preset, the launch cell as shipped.
-2. `sorter.py media --limit 20 --dry-run` over a real picture folder; read the report rows and fix
-   the prompt that is wrong, not the code around it.
-3. `sorter.py mihon --limit 20 --dry-run` on a real `.tachibk`, then one confirmed run and a phone
-   restore of the rewritten backup (Mihon + a TachiyomiSY fork) — the schema is confirmed in source,
-   the round-trip is the final word.
-4. The `_ambiguous/` review loop on that real output: the pane, "Next bucket", `Finish`, and a
-   browser-refresh mid-review to prove the resume.
-5. Write down the miss rate per bucket. That number is the deliverable; everything else here is
-   scaffolding.
+Superseded by **"The plan now"** at the top of this file: the five steps that used to live here are
+Phase 0's checklist, and everything after Phase 0 is chosen from the numbers that pass produces.
+Kept as a stub so the section letters other docs link to still resolve.
 
 ## A. Remaining tasks (priority order)
 
@@ -236,10 +293,12 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
 - [x] **Resume record + a Finish that cannot silently answer nothing** (review #23/#24, found by the
   round-14 smoke test): the session's `committed` list stores the destination a "no" landed in, and
   answer rows that name no key are a 400 instead of a no-op Finish.
-- [x] **A package behind the façade (review #14, stage 1)**: `library_sorter/{common,protobuf,rules,
-  journal}.py` own 1,502 lines of leaf code, `sorter.py` (4,908 → 3,479) keeps the CLI, the model
-  calls, the flows and the slot and re-exports every moved name; `TestLayering` pins the contract and
-  the Colab cell downloads the package. Remaining: `media.py`, `mihon.py`, `slot.py`.
+- [x] **A package behind the façade (review #14, stages 1–2, done)**: `sorter.py` went 4,908 →
+  **598 lines**; everything it held is now twelve modules in `library_sorter/` (5,242 lines) —
+  `common`, `protobuf`, `rules`, `journal`, `model`, `suggest`, `review`, `media`, `mihon`, `slot`,
+  `cli`. The façade keeps the `sys.path` bootstrap, 165 re-exports and `python3 sorter.py serve`;
+  `TestLayering` (5 tests) pins that no module imports it back, `--help` is byte-identical, and the
+  Colab cell downloads the package.
 - [x] **Combined nh-dw briefing** — `NHDW_WIRING.md` covers the sorter slot **and** the upscaler
   slot in one document (ports 5013/5012, capability gating, one verification checklist) so the
   extension session wires both at once.
@@ -250,10 +309,11 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
   sorted independently; nothing links them. The real fix is an instance embedding (DINOv3-class
   or Molmo 3 cross-view correspondence) run as a separate process — the same shape as the
   Qwen3-VL-Embedding "Phase 2" item below.
-- [ ] **Model upgrade path**: 30B-A3B / 32B abliterated Qwen3-VL are loadable in this tree
-  (`qwen3vlmoe`, `qwen3vl`) but need ~24 GB VRAM — add a Colab preset once a paid GPU is the
-  target; and revisit **Molmo 3** (native occlusion-aware pointing, presence probability,
-  segmentation) when `tools/mtmd/` carries the upstream patch.
+- [x] **Model upgrade path, as far as code goes**: `--second-url` splits the escalation pass onto a
+  different server, so 30B-A3B / 32B abliterated (`qwen3vlmoe`, `qwen3vl`, both loadable in this
+  tree, both needing ~24 GB) no longer need to fit the *bulk* run — they need a GPU that can host
+  them for 5–10% of items. Still open, and not a code task: a paid-GPU Colab preset for that server.
+  **Molmo 3** stays gated on upstream (llama.cpp #34191), see the new "plan now" section.
 - [ ] **Default taxonomy**: no NSFW buckets by default (rules shipped are tame); add an optional
   `--preset nsfw` taxonomy once the user's taste is known.
 - [ ] **Video/extras**: out of scope for now (images only).

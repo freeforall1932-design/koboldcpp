@@ -1182,3 +1182,40 @@ the three commands that call a model, and one the live smoke produced: a slot st
 `--second-url` refused the re-ask, because the route still demanded a primary endpoint. Two mutations
 were checked: routing the escalation back to `base` fails three tests, and making the slot's re-ask
 ignore the second endpoint fails another.
+
+## The plan becomes a gate (round 20)
+
+Everything on the review list is closed, every offline suite is green, and the last two rounds added
+a manifest and a second endpoint — so the document that said "here is the build order" was answering
+a question nobody has any more. The honest state is: **one unmeasured thing is left**, and every
+option we have been discussing (bigger quants, a 30B, Molmo, detectors) is a *response* to that
+measurement, not a next step. So `WORKLIST.md` now opens with that instead of a checklist.
+
+**Why a gate and not a task list.** We can argue about Q4 vs Q6, Molmo vs Qwen, detectors vs prompts
+for another ten rounds, and none of it is decidable offline: the only facts that pick between them
+are the confusion matrix, the review volume and the escalation share from a real library slice. So
+Phase 0 lists the seven numbers to record — per-bucket miss rate, review share (bar: ≤20%), how often
+the default is right (≥80%), escalation share (≤20%), restore success, time/tokens per 100 items,
+VRAM headroom — and Phase 1 is ordered by cost with each step *chosen by* those numbers: prompts
+(free) → rules (free, user-owned) → the escalation model (a flag now) → a detector sidecar (only if
+the misses are geometry-shaped).
+
+**Triggers instead of dates.** Phase 2 is a table of deferrals, each with the event that unfreezes
+it: Molmo 3 when llama.cpp #34191 merges (it is open, the port works, it needs a rebase onto the
+restructured `tools/mtmd/`), a detector sidecar when Phase 1's condition holds, 30B/32B when a 24 GB
+GPU exists, multi-view identity when that sidecar exists, Qwen3-VL-Embedding when ~200 labelled pairs
+exist to validate it. Nothing in that table needs arguing about now, which is the point.
+
+**Two documents were actively wrong.** `HANDOFF.md` still announced itself as "read this first" with
+a current-state table from the PR #4 era — the branch, the base commit, the test counts, the file
+layout, all of it superseded. It now opens with a historical banner and a pointer to §S; what it
+uniquely holds (the PR #1–#4 history, the upstream-sync runbook) survives. And the stage-1 checkbox
+in `WORKLIST.md` still said "Remaining: `media.py`, `mihon.py`, `slot.py`" two rounds after those
+moved.
+
+**One thing the revision deliberately does not do:** rewrite §A. The long-form checklist is where the
+reasoning behind each decision lives, and a plan that quietly rewrites its own history is how you end
+up unable to answer "why is this like this". §A stays; the new section sits above it and says what is
+current.
+
+No code changed this round, so the suites are unchanged: 153 / 63 / 40, 216 under one discover.
