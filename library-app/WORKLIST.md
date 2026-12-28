@@ -1,6 +1,6 @@
 # WORKLIST — remaining tasks, review checklist, known limitations
 
-> **Where the build stands:** every *code* item the ask needed is in and tested — 153 sorter tests,
+> **Where the build stands:** every *code* item the ask needed is in and tested — 162 sorter tests,
 > a package instead of a 4.9 k-line script, a tested manifest, and one model-call path that can
 > span two endpoints. **The review list is empty (#1–#24).** What is left is the real-device pass:
 > the first real Colab run, prompt tuning on the actual model, one real library slice, one phone
@@ -26,6 +26,7 @@ here and stay as written; this is what "next" means.
 | the parser lives in `library_sorter/cli.py`, the entry point stays `sorter.py` | the Colab cell runs `python3 sorter.py serve` |
 | packaging is metadata + a test, not a distribution | Colab downloads files; `pyproject.toml` is for a dev machine and CI |
 | one call path, two endpoints (`--url` / `--second-url`) | the bulk pass and the escalation have different budgets |
+| **two presets, one per job** — `Library Sort 8B` (16k ctx) / `Library Find 8B` (32k ctx), same Q6_K + mmproj | the sorter sends one 1024 px picture and gets ~200 tokens, the librarian sends five ≤448 px ones and writes descriptions: one context size wastes a T4 either way, and the quant stays Q6_K in both — no quality traded |
 | no llama.cpp patch in this fork | a vision arch is `tools/mtmd/models/<family>.cpp` (76 of them) and upstream owns it |
 | images only, no OCR, no extension in this repo | the UI is nh-dw-2.0's `library.html` |
 
@@ -67,22 +68,29 @@ a worksheet that estimates them is how an assumption gets mistaken for a measure
    two buckets wearing one name.
 3. **The escalation model** (`--second-url`): Q4 files, Q6/Q8/30B argues. A config change now, not
    a code change.
-4. **A detector sidecar**: only if the misses are *geometry-shaped* — wrong count, wrong focus, a
-   novel object — and Phase 0 shows a meaningful share of escalations failing for that reason. It
-   arrives behind `--second-url` (or as an `object:`/`count:` rule namespace) and never in the
-   primary path. It belongs to this job — the **sorting** job — and only to it: it answers questions
-   about what is *inside* a picture (crop box, subject/face/text region, duplicate-or-same-character
-   evidence) to improve a bucket and its confidence. It is not a search tool: `librarian find` and the
-   `--second-url` shortlist answer "which of my things is this", and neither needs a detector.
+4. **A sorting sidecar** (not a "detector" — it is named for the job it does): only if the misses
+   are *geometry-shaped* — wrong count, wrong focus, a novel object — and Phase 0 shows a meaningful
+   share of escalations failing for that reason. It answers questions about what is *inside* a
+   picture (crop box, subject/face/text region, duplicate-or-same-character evidence) to improve a
+   bucket and its confidence. It is not a search feature: `librarian find` and the `--second-url`
+   shortlist answer "which of my things is this", and neither needs it. Its cost is real but
+   optional — **0 GB of the primary endpoint's VRAM** (it is a separate process, CPU-viable), RAM
+   equal to whichever model you point it at, and **off by default**: the sorter runs rules + model +
+   review with no sidecar, reaches for one only when it is configured, and a missing one degrades to
+   "keep the first reading" exactly like a dead `--second-url`. `MODEL.md` has the arithmetic.
+   When it lands it gets **its own flag, off by default** (never implied by `--url` or
+   `--second-url`), with the rules-file form (`object:`/`count:` terms) as the per-bucket switch —
+   so "do I want geometry help on *this* bucket" is a file edit, and running without one stays the
+   default path it is today.
 
 ### Phase 2 — deferred, each with a trigger instead of a date
 
 | Item | Trigger |
 |---|---|
 | **Molmo 3** (grounding, masks, occlusion, presence probability) | llama.cpp [ggml-org/llama.cpp#34191](https://github.com/ggml-org/llama.cpp/issues/34191) merges — the port works but needs a rebase onto the restructured `tools/mtmd/`; this fork then rebases and Molmo shows up as a second endpoint |
-| **Detector sidecar** (Grounding DINO / SAM 2 / DINOv3 features) | Phase 1 step 4's condition; CPU-viable for the ambiguous set, no llama.cpp work |
-| **30B-A3B / 32B dense abliterated** | a 24 GB GPU exists → `--second-url` points at it, zero code |
-| **Multi-view identity** (same object, two angles) | the detector sidecar exists — it needs instance embeddings |
+| **Sorting sidecar** (Grounding DINO / SAM 2 / DINOv3 features) | Phase 1 step 4's condition; CPU-viable for the ambiguous set, no llama.cpp work |
+| **30B-A3B / 32B dense abliterated** | a **24 GB** GPU exists → `--second-url` points at it, zero code. Not a T4 item: at Q3_K_M the 30B is ≈16.3 GB with its mmproj and a 4k window, and a ~2-bit 30B loses the `items[]` schema before it gains accuracy. A pruned/1-bit ("bonsai") 30B would be a different model to re-validate, not this one shrunk — see `MODEL.md` |
+| **Multi-view identity** (same object, two angles) | the sorting sidecar exists — it needs instance embeddings |
 | **Qwen3-VL-Embedding-2B** for `find --recall` | ~200 labelled pairs exist to validate it (assessment §9) |
 
 ### Definition of done for the sorter
@@ -111,7 +119,7 @@ Latest round: `--second-url`/`--second-api-key` split the model calls — the bu
 `--url`, the escalation pass (second opinion, re-ask, the slot's `/api/sort/mihon`) can run on a
 different server, with origin-bound credentials and a warn-only probe (`check_second`). It is the
 seam that makes "Q4 files the library, Q6 argues about the hard 5%" possible without a bigger GPU,
-and it is what Molmo-3-on-a-patched-fork or a detector sidecar would plug into. `MODEL.md` has the
+and it is what Molmo-3-on-a-patched-fork or a sorting sidecar would plug into. `MODEL.md` has the
 budget arithmetic (context → quant → second endpoint, in that order).
 Round 18 (#15) added the manifest; round 17 (#14 stage 2) closed the split.
 

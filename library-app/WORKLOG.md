@@ -1170,7 +1170,7 @@ exactly that: a dead second endpoint still produces a sorted library, one flagge
 
 Put the cheap model on the bulk pass and the good one behind `--second-url`: the escalation can be a
 Q8/f16 build, a 30B/32B on a paid GPU, a CPU-only model, or a patched fork nobody wants in the main
-path. That is also why this round came before any Molmo/detector work: those arrive as *a URL*, not
+path. That is also why this round came before any Molmo/sorting-sidecar work: those arrive as *a URL*, not
 as changes to the primary path, and now there is somewhere to put them. `MODEL.md` carries the
 arithmetic and the order to spend bytes in (context first, then quant, then a second endpoint; never
 quantise the mmproj — vision degrades first).
@@ -1188,21 +1188,21 @@ ignore the second endpoint fails another.
 Everything on the review list is closed, every offline suite is green, and the last two rounds added
 a manifest and a second endpoint — so the document that said "here is the build order" was answering
 a question nobody has any more. The honest state is: **one unmeasured thing is left**, and every
-option we have been discussing (bigger quants, a 30B, Molmo, detectors) is a *response* to that
+option we have been discussing (bigger quants, a 30B, Molmo, a sorting sidecar) is a *response* to that
 measurement, not a next step. So `WORKLIST.md` now opens with that instead of a checklist.
 
-**Why a gate and not a task list.** We can argue about Q4 vs Q6, Molmo vs Qwen, detectors vs prompts
+**Why a gate and not a task list.** We can argue about Q4 vs Q6, Molmo vs Qwen, sidecar vs prompts
 for another ten rounds, and none of it is decidable offline: the only facts that pick between them
 are the confusion matrix, the review volume and the escalation share from a real library slice. So
 Phase 0 lists the seven numbers to record — per-bucket miss rate, review share (bar: ≤20%), how often
 the default is right (≥80%), escalation share (≤20%), restore success, time/tokens per 100 items,
 VRAM headroom — and Phase 1 is ordered by cost with each step *chosen by* those numbers: prompts
-(free) → rules (free, user-owned) → the escalation model (a flag now) → a detector sidecar (only if
+(free) → rules (free, user-owned) → the escalation model (a flag now) → a sorting sidecar (only if
 the misses are geometry-shaped).
 
 **Triggers instead of dates.** Phase 2 is a table of deferrals, each with the event that unfreezes
 it: Molmo 3 when llama.cpp #34191 merges (it is open, the port works, it needs a rebase onto the
-restructured `tools/mtmd/`), a detector sidecar when Phase 1's condition holds, 30B/32B when a 24 GB
+restructured `tools/mtmd/`), a sorting sidecar when Phase 1's condition holds, 30B/32B when a 24 GB
 GPU exists, multi-view identity when that sidecar exists, Qwen3-VL-Embedding when ~200 labelled pairs
 exist to validate it. Nothing in that table needs arguing about now, which is the point.
 
@@ -1267,8 +1267,9 @@ i.e. it points Phase 1's cheap prompt/rules step at a named confusion instead of
 that fixture `--strict` exits 1, which is the behaviour a Colab cell needs to gate on.
 `12 items in 9.0 min → 1.3/min` comes from the manifest timestamps, coffee breaks included.
 
-**The detector question, answered.** The obvious follow-up to Phase 1 step 4 is "does the detector
-search Mihon, or does it do the sorting?" — the sorting. A detector sidecar answers questions about
+**The sorting-sidecar question, answered** (it was called a "detector sidecar" at the time, and round
+22 renamed it for the job rather than the technique). The obvious follow-up to Phase 1 step 4 is "does it
+search Mihon, or does it do the sorting?" — the sorting. A sorting sidecar answers questions about
 the *image itself* (where the crop box is, which region is the subject/face/text, whether two
 pictures are the same object), which improves a bucket and its confidence for `media`. Nothing about
 it touches Mihon `find`: that path is `librarian find` over the catalog, plus the `--second-url`
@@ -1285,3 +1286,64 @@ same session that produced the folder, which is where the folder actually lives.
 Suites this round: **162 / 63 / 40** (2 skipped), **225** under one `discover`, `check_review_page`
 and `check_colab_packages` green, pyflakes clean including the new `tools/` directory. Phase 0 itself
 still needs the Colab session and a real library — this round only made it cheap to score.
+
+## Named for the job, and one preset per job (round 22)
+
+Two small things that were making the plan harder to read than it is.
+
+**The name.** "Detector sidecar" described the *technique* and hid the *purpose*, and the purpose is
+the whole point: the sorter sorts files into buckets by tag, and a sidecar only ever helps that by
+answering questions about what is inside a picture. Called a detector, it sounded like a search
+feature — which is exactly the question that came back ("is this for Mihon or for sorting?"). So it
+is a **sorting sidecar** now, in the plan and in every doc that mentions it. "Detection" stays where
+it is literally true (Grounding DINO is an object detector; SAM produces masks) — renaming *those*
+would be lying in the other direction.
+
+**The presets.** One `Library Vision 8B (Library)` preset served both jobs, which forced one context
+size onto two opposite requests: `sorter.py media` sends **one 1024 px picture** and wants ~200
+tokens back, while `librarian.py index/find` sends **up to five ≤448 px pictures** and writes long
+descriptions. 32k for the sorter wastes ≈2.4 GB of a T4; 16k for the librarian truncates the batch.
+The lazy fix is to quantise down until both fit, and that is precisely the trade nobody wants — so
+the split is by *window*, not by *quality*:
+
+| Preset | Job | Ctx | T4 |
+|---|---|---|---|
+| `Library Sort 8B (Library)` | `media` / `mihon` | 16384 | ≈9.9 GB (Q6_K 6.7 + mmproj 0.75 + KV ≈2.4) |
+| `Library Find 8B (Library)` | `index` / `find` | 32768 | ≈12.3 GB |
+
+Same Q6_K weights, same mmproj-Q8_0, same abliterated model in both — the only thing that changes
+is how much window you pay for. It also puts the *first* lever from `MODEL.md`'s "what to cut first"
+into the notebook instead of into a paragraph people skim: row one of that list was always "drop ctx
+to 16k if you are one-image-at-a-time", and now one dropdown entry does it.
+
+**The drift this creates, and the check for it.** A preset name lives in four places — the dropdown
+list, the `if Template ==` branch, `MODEL.md`, and every doc that says "pick this one". Renaming one
+of them and not the others is how a user selects a preset that loads nothing, or loads a model with
+no mmproj and therefore no image input at all. `tools/check_colab_packages.py` already guarded the
+*sitter's* Colab download lists against exactly this class of rot, so it now guards the presets too:
+offered by the dropdown, complete (`Model` + `CustomMmproj` + `CustomCtxSize`), documented in
+`MODEL.md`, and no branch that nobody can select. CI runs it, so the failure lands in a pull request
+rather than in a user's Colab session.
+
+**Why the 30B question got arithmetic instead of an opinion.** "A 30B is a bit much" is right, and
+it deserved numbers rather than agreement: at Q3_K_M the 30B-A3B is ≈14.8 GB *plus* ≈0.9 GB mmproj
+*plus* a 4k window ≈ 16.3 GB against a 15 GB T4; the 32B dense is worse (≈17.7 GB). Q2 weights would
+nominally fit and would lose the `items[]` schema first — the model would come back with the wrong
+number of answers, which costs re-asks and review items, i.e. it is slower *and* worse. And the
+"bonsai" route (prune / 1-bit re-parameterise it) is not this model at a smaller size: it is another
+model, with another mmproj question and another confusion matrix to earn. So the honest line is 8B on
+a T4, 30B when someone has a 24 GB card, and `--second-url` is the seam that makes the second case
+zero code.
+
+**What the sidecar costs, written down.** Same round, because "does it eat RAM" is a fair question to
+ask before anything is built: 0 GB of the primary endpoint's VRAM (it is a separate process and can
+live on the CPU), RAM equal to whichever model it points at (sub-GB to a few GB for the
+grounding/segmentation class), **off by default**, and a missing or dead sidecar degrades to "keep
+the first reading", which is already the escalation path's contract. It also stays firmly a *sorting*
+feature: `librarian find` and the `--second-url` shortlist answer "which of my things is this" and
+need none of it.
+
+Suites unchanged this round (no library code path changed): **162 / 63 / 40** (2 skipped), **225**
+under one discover; `colab.ipynb` is still valid JSON, `check_colab_packages` now reports
+"4 download list(s) match the packages, 2 library preset(s) complete and documented", and pyflakes is
+clean.

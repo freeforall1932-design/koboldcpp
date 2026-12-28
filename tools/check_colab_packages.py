@@ -13,6 +13,11 @@ This checks every such list against the package on disk:
 The sorter cell asks the GitHub contents API for every module instead of keeping a list,
 with a small fallback list for when the API is rate-limited; that fallback is checked too.
 
+The launch cell's preset dropdown is checked the same way: every `(Library)` preset must have a
+branch that actually sets a model, an mmproj and a context size, every branch must be selectable,
+and every preset must be documented in `library-app/MODEL.md` — a renamed preset that survives in
+one of those four places is how "pick Library Sort" turns into a server with no image input.
+
 Run: python tools/check_colab_packages.py
 Exit code 1 lists every mismatch.
 """
@@ -54,6 +59,65 @@ def package_files(directory: str, module: str) -> list[str]:
         return []
     return sorted(path.name for path in base.iterdir()
                   if path.is_file() and path.suffix in ASSET_SUFFIXES)
+
+
+def preset_names(source: str) -> list[str]:
+    """The dropdown's options, from `Template = "..." # @param ["a", "b", ...]`."""
+    found = re.search(r"Template\s*=\s*\"[^\"]*\"\s*#\s*@param\s*\[([^\]]*)\]", source)
+    if not found:
+        return []
+    return re.findall(r'"([^"]+)"', found.group(1))
+
+
+def preset_branches(source: str) -> dict[str, str]:
+    """`if Template == "X":` -> the body of that branch (up to the next branch)."""
+    starts = [match for match in re.finditer(r'if Template == "([^"]+)":', source)]
+    bodies = {}
+    for index, match in enumerate(starts):
+        end = starts[index + 1].start() if index + 1 < len(starts) else len(source)
+        bodies[match.group(1)] = source[match.start():end]
+    return bodies
+
+
+def check_presets(cells: list[dict], problems: list[str]) -> int:
+    """Every `(Library)` preset: selectable, complete, and documented. Returns how many."""
+    launch = [c for c in cells
+              if c.get("cell_type") == "code"
+              and "Template == " in "".join(c.get("source") or [])
+              and "@param" in "".join(c.get("source") or [])]
+    if not launch:
+        problems.append("the launch cell with the Template dropdown is gone — preset check skipped")
+        return 0
+    source = "".join(launch[0].get("source") or [])
+    options = preset_names(source)
+    branches = preset_branches(source)
+    model_doc = ROOT / "library-app" / "MODEL.md"
+    documented = model_doc.read_text(encoding="utf-8") if model_doc.is_file() else ""
+    library_presets = [name for name in options if "(Library)" in name]
+    if not library_presets:
+        problems.append("the dropdown has no (Library) preset any more — the library apps have"
+                        " nothing to load")
+        return 0
+    for name in library_presets:
+        body = branches.get(name)
+        if body is None:
+            problems.append(f"preset {name!r} is in the dropdown but has no `if Template ==` branch"
+                            " — selecting it loads nothing")
+            continue
+        for field, why in (("Model =", "no model URL"),
+                           ("CustomMmproj =", "no mmproj, so there is no image input"),
+                           ("CustomCtxSize =", "no context size, so the preset silently takes"
+                                               " the notebook default")):
+            if field not in body:
+                problems.append(f"preset {name!r} sets {why}")
+        if name not in documented:
+            problems.append(f"preset {name!r} is not mentioned in library-app/MODEL.md — the docs"
+                            " and the notebook disagree about what to pick")
+    for name in branches:
+        if name not in options:
+            problems.append(f"there is a branch for {name!r} that the dropdown never offers"
+                            " — dead preset, or a renamed option")
+    return len(library_presets)
 
 
 def main() -> int:
@@ -110,6 +174,7 @@ def main() -> int:
             problems.append(
                 "the sorter Colab cell's fallback list is missing "
                 + ", ".join(absent) + " — a rate-limited run would serve a broken slot")
+    presets = check_presets(cells, problems)
     if not checked:
         print("check_colab_packages: no download lists found — did the notebook change shape?")
         return 1
@@ -118,7 +183,8 @@ def main() -> int:
         for problem in problems:
             print("  - " + problem)
         return 1
-    print(f"check_colab_packages: {checked} download list(s) match the packages")
+    print(f"check_colab_packages: {checked} download list(s) match the packages, "
+          f"{presets} library preset(s) complete and documented")
     return 0
 
 

@@ -7,7 +7,19 @@ memory description. Must not refuse on ecchi/nudity content.
 > Everything below loads **only** a text+vision LLM (+ mmproj). No stable-diffusion, music, speech,
 > TTS or embeddings models — the preset intentionally strips those, as requested.
 
-## Primary pick — `Library Vision 8B (Library)` Colab preset
+## Primary pick — two presets, one per job (`Library Sort 8B` / `Library Find 8B`)
+
+One model, two context budgets. The librarian and the sorter ask different questions of the same
+weights, so the notebook ships both instead of one compromise:
+
+| Preset | Job | Weights | Ctx | T4 budget (15 GB) |
+|---|---|---|---|---|
+| **`Library Sort 8B (Library)`** | `sorter.py media` / `mihon` — one picture per request, ~200 output tokens | Q6_K + mmproj-Q8_0 | **16384** | 6.7 + 0.75 + ≈2.4 = **≈9.9 GB**, ~5 GB spare |
+| **`Library Find 8B (Library)`** | `librarian.py index` / `find` — up to five ≤448 px pictures plus long descriptions | Q6_K + mmproj-Q8_0 | **32768** | 6.7 + 0.75 + ≈4.8 = **≈12.3 GB**, fits with the embedder co-loaded |
+
+Neither trades quant quality: the difference is the window, because sorting does not need one and
+indexing does. Picking the wrong one is not fatal — one is slower and one leaves less headroom —
+but picking *one* for both jobs is how a T4 ends up a gigabyte short mid-run.
 
 **prithivMLmods/Qwen3-VL-8B-Instruct-abliterated-v2** (GGUF, `qwen3vl` arch + mmproj):
 
@@ -18,17 +30,20 @@ memory description. Must not refuse on ecchi/nudity content.
 - **Thinking:** the Qwen3-VL-Instruct chat template supports thinking mode; Qwen models also accept
   the `/no_think` soft-switch — `librarian.py` uses `/no_think` for fast bulk scanning and
   `--think` when you want deep reasoning per image.
-- **Fits a free Colab T4 (15 GB)**: Q6_K ≈ 6.7 GB + mmproj-Q8_0 ≈ 0.75 GB + 32k ctx KV ≈ 4.8 GB.
+- **Fits a free Colab T4 (15 GB)**: Q6_K ≈ 6.7 GB + mmproj-Q8_0 ≈ 0.75 GB, plus ≈2.4 GB for
+  `Library Sort`'s 16k window (≈9.9 GB total) or ≈4.8 GB for `Library Find`'s 32k (≈12.3 GB).
 
-The Colab preset (`colab.ipynb`, repo root) ships exactly these files:
+Both presets (`colab.ipynb`, repo root) point at exactly these files:
 
 | File | URL |
 |---|---|
 | Main model (Q6_K) | `https://huggingface.co/prithivMLmods/Qwen3-VL-8B-Instruct-abliterated-v2-GGUF/resolve/main/Qwen3-VL-8B-Instruct-abliterated-v2.Q6_K.gguf` |
 | Vision mmproj (Q8_0) | `https://huggingface.co/prithivMLmods/Qwen3-VL-8B-Instruct-abliterated-v2-GGUF/resolve/main/Qwen3-VL-8B-Instruct-abliterated-v2.mmproj-Q8_0.gguf` |
 
-Context is set to **32768** by the preset. If the T4 ever feels tight, drop the preset's model URL to
-`Q4_K_M` (~5 GB) — vision quality loss is small. On a beefier GPU use `Q8_0` (~8.7 GB) + mmproj-f16.
+`Library Find` sets **32768**, `Library Sort` sets **16384**. If the T4 ever feels tight during a
+media run, drop the *Sort* preset's model URL to `Q4_K_M` (~5 GB) — vision quality loss on an 8-way
+bucket is small, and the ambiguity/review loop bounds what a worse call costs. On a beefier GPU use
+`Q8_0` (~8.7 GB) + mmproj-f16 in both.
 
 ## Alternatives (swap by editing the preset URLs)
 
@@ -41,8 +56,11 @@ Context is set to **32768** by the preset. If the T4 ever feels tight, drop the 
 
 ## Changing the model
 
-1. Easiest: edit the three URLs inside the `Library Vision 8B (Library)` branch of `colab.ipynb`
-   (model, mmproj, context size). Keep the **mmproj** — without it there is no image input at all.
+1. Easiest: edit the URLs inside the `Library Sort 8B (Library)` / `Library Find 8B (Library)`
+   branches of `colab.ipynb` (model, mmproj, context size) — edit both if you change the model.
+   Keep the **mmproj** — without it there is no image input at all.
+   `tools/check_colab_packages.py` fails if a `(Library)` preset is missing a model, an mmproj, a
+   context size, or its mention in this file, so a half-edited preset cannot ship.
 2. Or check **LoadTextModel** manually in the notebook and paste any GGUF URL + mmproj URL
    (this overrides the template dropdown).
 
@@ -57,10 +75,11 @@ Context is set to **32768** by the preset. If the T4 ever feels tight, drop the 
 - Keep prompts as *indexing/description* tasks (what `librarian.py` does) — descriptive metadata
   extraction is the use case these abliterated vision models are least likely to derail on.
 
-## Both tools share one preset — and both need it abliterated
+## Both tools share one model — and both need it abliterated
 
-`librarian.py` (index + find) and `sorter.py` (`mihon` + `media`) speak to the **same**
-KoboldCpp endpoint and the same `Library Vision 8B (Library)` preset. Nothing extra to load:
+`librarian.py` (index + find) and `sorter.py` (`mihon` + `media`) speak to the **same** weights
+and the same KoboldCpp endpoint; only the preset you launch differs (`Library Find` vs
+`Library Sort`, above). Nothing extra to load:
 
 | Flow | What the model is asked | Why abliteration matters |
 |---|---|---|
@@ -78,7 +97,8 @@ library, where discovering 400 bad rows afterwards costs more than the check.
 sorter sends full pictures (or `--resize` for ≤448 px JPEGs when Pillow is installed). Full-size
 image prefill is the expensive part, so:
 
-- T4 / 15 GB: keep `Q6_K` + `mmproj-Q8_0` + 32k ctx for *both* flows, or drop to `Q4_K_M`
+- T4 / 15 GB: `Library Sort` is the media preset (Q6_K + `mmproj-Q8_0` + 16k, ≈9.9 GB);
+  `Library Find` is the index/find preset (same files, 32k, ≈12.3 GB). Drop *Sort* to `Q4_K_M`
   (≈5.0 GB) when a media run is large — subject/content labels survive that quant well.
 - Sorting is a *classification* task, not a captioning one: `--think` is usually wasted tokens
   here (and slower). Keep temperature at the tool's default (0.1).
@@ -107,7 +127,8 @@ stays fast on the quant that fits.
 Order I would actually spend the bytes:
 
 1. **Drop ctx to 16k** if the run is one-image-at-a-time (`--batch 1`). Free, reversible, no
-   re-download, and it is the largest single win on a T4.
+   re-download, and it is the largest single win on a T4 — which is exactly why `Library Sort`
+   ships at 16384 and `Library Find` keeps 32768: the split is the first lever, already pulled.
 2. **Drop to Q4_K_M** for large media runs. Sorting is classification: subject/content/dimension
    survive Q4 fine, and the ambiguity + review loop bounds the cost of a worse call to "one more
    item to look at", never "a wrong commit".
@@ -154,11 +175,35 @@ That single fact rules several "best model" candidates in or out before benchmar
 | 1 | **Huihui-Qwen3-VL-30B-A3B-Instruct-abliterated** (`qwen3vlmoe`, MoE: 30B total / ~3B active) | **Yes** — arch is registered; imatrix GGUFs exist (Q4_K_M ≈ 18.7 GB, IQ4_XS ≈ 16.5 GB, Q3_K_M ≈ 14.8 GB) | Same family as the current pick, same prompt/schema, noticeably better spatial + 3D reasoning at roughly 8B-class speed because only ~3B params fire per token | needs ~24 GB VRAM (or a paid Colab GPU); abliterated text tower, image tower untouched |
 | 2 | **Huihui / prithivMLmods Qwen3-VL-32B abliterated** (`qwen3vl`) | **Yes** — mmproj-Q8_0 is ≈0.9 GB, Q4_K_M ≈ 19.9 GB, Q3_K_M ≈ 16.1 GB | Best dense quality in the family (Qwen3-VL-32B leads the 3D-grounding tables vs both 8B and 30B-A3B) | dense, so slower per image than the MoE; 24 GB card at Q4 |
 | 3 | **Molmo 3 (4B / 8B)** by Ai2 | **No, not today** | This is the model built for exactly this problem: native 2D/3D pointing, **segmentation masks**, depth + surface normals, cross-view point matching *including recognising when a point is occluded*, and a per-query **presence likelihood** you can threshold | GGUFs exist but need a **patched** llama.cpp — upstream support is still an open proposal ([llama.cpp #34191](https://github.com/ggml-org/llama.cpp/issues/34191)), so KoboldCpp cannot load the mmproj (`unknown projector type: molmo3`) |
-| 4 | **Specialist ensemble**: Grounding DINO / SAM 3 for boxes+masks, DINOv3 features for instance matching and novelty, VLM only for naming and reasoning | **No** — KoboldCpp exposes chat + text embeddings, not detection or image embeddings | The actual accuracy jump for "novel object, awkward angle": geometry models do not need to have seen the object, they segment what is there. (Published 3D-grounding numbers show specialists crushing general VLMs: e.g. N3D-VLM-7B 0.48 3D-IoU vs Qwen3-VL-30B-A3B 0.27 on RefCOCO-style sets.) | a second runtime/process; the same shape as the planned Qwen3-VL-Embedding "Phase 2" item |
+| 4 | **A sorting sidecar** (the specialist ensemble: Grounding DINO / SAM 3 for boxes+masks, DINOv3 features for instance matching and novelty, the VLM left to name and reason) — a helper for the *sorting* job, not a search feature | **No** — KoboldCpp exposes chat + text embeddings, not detection or image embeddings | The actual accuracy jump for "novel object, awkward angle": geometry models do not need to have seen the object, they segment what is there. (Published 3D-grounding numbers show specialists crushing general VLMs: e.g. N3D-VLM-7B 0.48 3D-IoU vs Qwen3-VL-30B-A3B 0.27 on RefCOCO-style sets.) | a second runtime/process; the same shape as the planned Qwen3-VL-Embedding "Phase 2" item |
+
+### Why a 30B is not a "just quantise it harder" upgrade for a T4
+
+The tempting reading of row 1 is "30B at Q3_K_M is 14.8 GB, a T4 has 15 GB, so it fits". It does
+not, and the arithmetic is worth writing down once:
+
+| Line | 30B-A3B, smallest sane quant | 32B dense, smallest sane quant |
+|---|---|---|
+| Weights, Q3_K_M | ≈14.8 GB | ≈16.1 GB |
+| Image projector, Q8_0 | +0.9 GB | +0.9 GB |
+| A 4k-token window (a 1024 px picture plus its answer) | +≈0.6 GB | +≈0.7 GB |
+| **Total** | **≈16.3 GB** | **≈17.7 GB** |
+| Free T4 | **15 GB** | **15 GB** |
+
+So on a T4 the 30B would need ~2-bit weights with no KV room, and Q2 on a 30B is not "a bit worse
+than Q4" — it is the JSON schema and the `items[]` arity going first, i.e. the re-asks that cost
+more than the model saves. Pruning or 1-bit/ternary re-parameterisation (the "bonsai" trick) does
+not dodge this either: it produces a *different* model with a *different* quality question, there is
+no vision-tower version of it for the mmproj to pair with, and it would have to be re-validated
+against the same confusion matrix Phase 0 produces. That is a research task, not a preset.
+
+Conclusion: **8B on a T4, 30B only when the machine is 24 GB.** The 30B/32B rows stay in the table
+as *what a bigger GPU buys*, not as something to squeeze into this one.
 
 ### Where the current 8B still wins
 
-- Fits a **free T4** (Q6_K 6.73 GB + mmproj 0.75 GB + 32k ctx) — none of the 30B/32B options do.
+- Fits a **free T4**: Q6_K 6.73 GB + mmproj 0.75 GB + 16k ctx ≈ **9.9 GB** (`Library Sort`) or
+  + 32k ctx ≈ **12.3 GB** (`Library Find`) — none of the 30B/32B options do.
 - Already abliterated for captioning, so ecchi/explicit covers do not derail a run.
 - Sort decisions are coarse (character vs object vs manga page vs stock chart). The gap
   between 8B and 30B-A3B shows up in *fine* judgement — an occluded object's identity, the
@@ -181,10 +226,34 @@ answer as the answer, which is what `sorter.py` now does:
 5. **rules stay in charge** — labels come from the model, placement from `rules.json`, so
    fixing a bucket never costs another model call.
 
-Order of operations I would actually recommend: keep the abliterated 8B on a T4 → move to
-**30B-A3B abliterated** when you have a 24 GB card → adopt **Molmo 3** once KoboldCpp's
-llama.cpp carries the patch (watch the upstream PR) → add a **grounding/segmentation specialist**
-only if you start caring about *which pixels* are the object, not which bucket it goes in.
+### A sorting sidecar: what it costs, and why it is off by default
+
+The sidecar in Phase 1 step 4 is a *separate process*, which is the whole trick: it never competes
+with the VLM for VRAM.
+
+- **VRAM on the primary endpoint: 0.** It lives on its own endpoint (the `--second-url` shape) or on
+  the CPU. Nothing about it changes the sorter's main loop.
+- **RAM when enabled: the size of the model you pick.** Models in the grounding/segmentation class
+  are 0.1–1 B parameters — sub-gigabyte to a few GB — and the CPU path costs seconds per image,
+  which is acceptable because it only ever sees the 5–10% the escalation pass is already arguing
+  about.
+- **Off by default, switched on per run.** Nothing in the sorting path requires it: the sorter runs
+  rules + VLM + review with no sidecar, and only reaches for the sidecar when one is configured.
+  A missing or broken sidecar degrades to "keep the first reading", exactly like a dead
+  `--second-url` endpoint does today.
+- **Not a search feature.** It answers what is *inside* a picture (where the crop box is, which
+  region is the subject, whether two pictures are the same object) so a bucket and its confidence
+  get better. `librarian find` and the `--second-url` shortlist answer "which of my things is
+  this", and need none of it.
+
+That is why the plan defers it behind a condition instead of a date: the cost is real but optional,
+and only Phase 0's numbers can say whether the misses are the kind a geometry model fixes.
+
+Order of operations I would actually recommend: keep the abliterated 8B on a T4 (the two presets
+above) → move to **30B-A3B abliterated** when you have a 24 GB card, never by quantising it into
+15 GB → adopt **Molmo 3** once KoboldCpp's llama.cpp carries the patch (watch the upstream PR) →
+add a **sorting sidecar** only if you start caring about *which pixels* are the object, not which
+bucket it goes in.
 
 Sources: [Ai2 Molmo 3 announcement](https://huggingface.co/blog/allenai/molmo3),
 [Molmo3-8B model card](https://huggingface.co/allenai/Molmo3-8B),

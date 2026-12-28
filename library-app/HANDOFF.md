@@ -9,6 +9,11 @@
 > "The plan now" section (the phases and their gates), and [`WORKLOG.md`](WORKLOG.md) (why each
 > round happened). This file is still useful for one thing: the cross-repo history of PRs #1–#4 and
 > the upstream-sync/collab-specific notes in §1b, which nothing else records.
+>
+> **One datum expired since:** the `Library Vision 8B (Library)` preset this file describes is now
+> two presets, `Library Find 8B (Library)` (32k ctx) and `Library Sort 8B (Library)` (16k ctx) —
+> same Q6_K weights + mmproj, one per job. The rerun recipe below still applies verbatim, with the
+> old name replaced by either.
 
 Handoff document for the koboldcpp fork + library-app project, as of PR #4.
 

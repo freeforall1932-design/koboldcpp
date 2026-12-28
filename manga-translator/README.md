@@ -88,7 +88,7 @@ Colab form's comma-separated `CorsOrigins` field; the launcher passes each value
 
 ## The Colab flow (template → link → files in → files out)
 
-1. Open `colab.ipynb` → pick **`Library Vision 8B (Library)`** → run the launch cell (🔗 link).
+1. Open `colab.ipynb` → pick **`Library Find 8B (Library)`** → run the launch cell (🔗 link).
 2. Run the last cell: **🌐 (Optional) Start the Translator Web UI** — it downloads
    `webui.py` + `translate.py` to the VM, starts it on port 5002, opens a second cloudflare
    tunnel, and prints a **`🔗 TRANSLATOR WEB UI`** link.
@@ -103,7 +103,7 @@ the translator PR merges, or to the arena branch name before that.)
 
 ```bash
 # 1. start the model (same Colab preset as the library tool — no extra setup):
-#    open colab.ipynb -> "Library Vision 8B (Library)" -> play -> copy the endpoint URL
+#    open colab.ipynb -> "Library Find 8B (Library)" -> play -> copy the endpoint URL
 # 2. translate a whole folder:
 python3 translate.py ./my_pages -o ./out --to en
 # 3. read ./out/*.txt (human-readable) and ./out/*.json (structured)

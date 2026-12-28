@@ -69,7 +69,8 @@ def require_vision(base, needed=True):
         return None
     if info.get("vision") is False:
         die("this endpoint has no vision model loaded (capabilities report vision=false). "
-            "Load a preset with an mmproj — e.g. 'Library Vision 8B (Library)' in colab.ipynb "
+            "Load a preset with an mmproj — 'Library Sort 8B (Library)' or "
+            "'Library Find 8B (Library)' in colab.ipynb "
             "— or run with --mode offline to sort from metadata only.")
     return info
 

@@ -3,7 +3,35 @@
 Newest first. The reasoning behind each round lives in `WORKLOG.md`; this file is for skimming and
 for "when did that change?".
 
-## Round 21 — the Phase 0 gate gets a worksheet (and the detector question gets an answer)
+## Round 22 — the sidecar is named for the job, and the presets split per job
+- The Phase 1 item is a **sorting sidecar** now, everywhere (WORKLIST, MODEL, CHANGELOG, WORKLOG,
+  REVIEW): it is named for the job it serves — sorting pictures into buckets by tag — not for the
+  technique it uses. "Detection" survives only where it means literal boxes and masks (a Grounding
+  DINO checkpoint really is an object detector).
+- One preset becomes **two, one per job**: `Library Sort 8B (Library)` (16384 ctx) and
+  `Library Find 8B (Library)` (32768 ctx) — the *same* Qwen3-VL-8B-Instruct-abliterated-v2 Q6_K +
+  mmproj-Q8_0 in both, so nothing is traded on quant quality, only the window is: sorting sends one
+  1024 px picture and gets ~200 tokens back, index/find sends up to five ≤448 px pictures and writes
+  descriptions. On a T4 that is ≈9.9 GB versus ≈12.3 GB, and neither leaves the model short.
+- `tools/check_colab_packages.py` grew a preset check, because a renamed preset drifts in four
+  places at once: every `(Library)` preset must be offered by the dropdown, must set `Model`,
+  `CustomMmproj` *and* `CustomCtxSize`, and must be mentioned in `library-app/MODEL.md`; a branch
+  the dropdown never offers is flagged as dead. Output is now "…, 2 library preset(s) complete and
+  documented".
+- `MODEL.md` gains the arithmetic that settles the 30B question: at Q3_K_M the 30B-A3B is ≈16.3 GB
+  with its mmproj and a 4k window, the 32B dense ≈17.7 GB — neither fits a 15 GB T4, and a ~2-bit
+  30B loses the `items[]` schema before it gains accuracy. Pruning / 1-bit re-parameterisation is a
+  *different* model to re-validate, not this one shrunk, so 30B stays a 24 GB-GPU item.
+- `MODEL.md` also answers the cost/switch question: a sorting sidecar costs **0 GB of the primary
+  endpoint's VRAM** (separate process, CPU-viable), RAM equal to whichever model it points at, is
+  **off by default**, and a missing one degrades to "keep the first reading" — like a dead
+  `--second-url`.
+- Every doc that named the old preset was updated (README quickstart + roadmap, `NHDW_HANDOFF.md`
+  table, `manga-translator` README/MODEL, `librarian.py`'s docstring, `model.py`'s vision=false
+  hint); `HANDOFF.md` is historical and got a one-line "this datum expired" note instead of a
+  rewrite.
+
+## Round 21 — the Phase 0 gate gets a worksheet (and the sidecar question gets an answer)
 - `tools/phase0_report.py`: one command over the folder `media` already wrote
   (`--out ~/Pictures/sorted`) that prints the seven Phase 0 numbers with their bars — items and
   per-bucket shares, **who decided** (rule / model / default), review volume (≤20%), **default-hit
@@ -32,17 +60,17 @@ for "when did that change?".
 - Docs: README gets the command, the table of what each number means and where it comes from, and the
   blanks caveat; its test counts (216 / 153) were stale and are now 225 / 162. `WORKLIST.md` Phase 0
   points every row at the command and a passing `--strict` is now part of "definition of done".
-- Scope clarified in `WORKLIST.md` Phase 1: the detector sidecar belongs to the **sorting** job (what
+- Scope clarified in `WORKLIST.md` Phase 1: the sidecar belongs to the **sorting** job (what
   is *in* a picture → better bucket + confidence), not to `librarian find` / Mihon search — that path
-  is the escalation shortlist and needs no detector.
+  is the escalation shortlist and needs none of it.
 
 ## Round 20 — the plan becomes a gate, and the docs stop lying
 - `WORKLIST.md` opens with **"The plan now"**: the settled decisions (rules-first, the 598-line
   façade, the CLI in `cli.py`, packaging-as-metadata, two endpoints, no llama.cpp patch), then
   **Phase 0** (one real-device pass, with the seven numbers it has to produce and a bar for each),
-  **Phase 1** (the quality loop in cost order: prompts → rules → escalation model → detectors,
+  **Phase 1** (the quality loop in cost order: prompts → rules → escalation model → a sidecar,
   the last only if the misses are geometry-shaped) and **Phase 2** (deferred items mapped to
-  *triggers*, not dates: Molmo 3 ↔ llama.cpp #34191 merging, a detector sidecar ↔ Phase 1's
+  *triggers*, not dates: Molmo 3 ↔ llama.cpp #34191 merging, a sorting sidecar ↔ Phase 1's
   condition, 30B/32B ↔ a 24 GB GPU, multi-view identity ↔ that sidecar existing).
 - §T and §U collapse into a pointer at it: there is exactly one plan in the file now, and the
   round-by-round record stays untouched below.

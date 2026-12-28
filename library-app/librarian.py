@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """librarian.py — Vision indexer & lost-title finder (headless sidecar for nh-dw-2.0).
 
-Talks to a KoboldCpp server (vision LLM + mmproj, e.g. the "Library Vision 8B (Library)"
-or default "Gemma4 E4B Uncensored (General)" Colab preset) over its OpenAI-compatible API.
+Talks to a KoboldCpp server (vision LLM + mmproj, e.g. the "Library Find 8B (Library)",
+"Library Sort 8B (Library)" or default "Gemma4 E4B Uncensored (General)" Colab preset) over
+its OpenAI-compatible API.
 Standard library only — no pip dependencies (Pillow, if installed, enables <=448px JPEG
 resizing for batched find scans and the fast RGB color-layout pre-check).
 

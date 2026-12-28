@@ -16,7 +16,8 @@ delegated Task mode · embeddings co-loadable.
 
 | Role | Colab preset (`colab.ipynb`) | Model files | Why it fits | Approx VRAM / preset ctx |
 |---|---|---|---|---|
-| **Primary — index / find** | `Library Vision 8B (Library)` | Qwen3-VL-8B-Instruct-abliterated-v2 **Q6_K** + **mmproj-Q8_0** | Abliterated v2 (refusals removed) built for uncensored visual captioning; strong attribute reasoning; `/no_think` for bulk, `--think` for depth | 6.7 + 0.75 + KV ≈ **12.5 GB @ 32k** (~10 GB @ 16k) |
+| **Primary — index / find** | `Library Find 8B (Library)` | Qwen3-VL-8B-Instruct-abliterated-v2 **Q6_K** + **mmproj-Q8_0** | Abliterated v2 (refusals removed) built for uncensored visual captioning; strong attribute reasoning; `/no_think` for bulk, `--think` for depth | 6.7 + 0.75 + KV ≈ **12.5 GB @ 32k** (~10 GB @ 16k) |
+| **Primary — sort / file** | `Library Sort 8B (Library)` | same two files | Same weights, 16k ctx: one 1024 px picture per request and ~200 output tokens, so the window is not the cost | ≈ **9.9 GB @ 16k** |
 | **Default — general chat** | `Gemma4 E4B Uncensored (General)` *(first/default in dropdown)* | HauhauCS Gemma-4-E4B Q5_K_M + gemma-4 mmproj-BF16 | Uncensored generalist with mmproj vision; fine for chat + casual describe, weaker fine-grained attribute extraction than the 8B pick | smaller; preset ctx **40960** |
 | **Budget alternative VLM** | edit preset URLs | HauhauCS Qwen3.5-4B-Uncensored-Aggressive + mmproj | 0/465 refusals, Q4_K_M ≈ 2.6 GB — biggest T4 headroom | ~4 GB + KV |
 | **Avoid for explicit work** | `Qwen3 VL 8B (Vision)` | unsloth Qwen3-VL-8B Q6_K + mmproj | Strong vision but standard alignment → **refusals on nudity** | similar to primary |
@@ -60,7 +61,7 @@ all N) → optional vector recall (one embeddings call; ranking local) → reran
 | 8192 | ~1.1 GB | ~9 GB | enough for indexing; tight for Task tool loops |
 
 **Recommendation:** run indexing/finding sessions at `CustomCtxSize = "16384"` (edit the
-`Library Vision 8B (Library)` branch); keep **32768** when using delegated Task/`--jinja` tool
+`Library Find 8B (Library)` / `Library Sort 8B (Library)` branches); keep **32768** when using delegated Task/`--jinja` tool
 loops or long `chat` sessions. The preset ships 32768 because Task mode needs it.
 
 ## 2b. Two new slots the extension must wire (one session, both features)

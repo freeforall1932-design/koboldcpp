@@ -85,8 +85,10 @@ credentials are bound to the selected origin and are not forwarded by cross-orig
 
 1. **Start the model on Colab** — open `colab.ipynb` (repo root), GPU runtime. Defaults are
    ready to go: Template **`Gemma4 E4B Uncensored (General)`** (kept as the default dropdown
-   value), or pick **`Library Vision 8B (Library)`** (Qwen3-VL-8B-Instruct-abliterated-v2.Q6_K
-   + mmproj-Q8_0) for indexing; `CoLoadEmbeddings` is on by default. Set `ApiPassword` if the
+   value), or pick one of the two library presets — **`Library Find 8B (Library)`** for
+   `index`/`find` (Qwen3-VL-8B-Instruct-abliterated-v2.Q6_K + mmproj-Q8_0, 32k ctx) or
+   **`Library Sort 8B (Library)`** for `media`/`mihon` (same files, 16k ctx, ~5 GB more headroom
+   on a T4); `CoLoadEmbeddings` is on by default. Set `ApiPassword` if the
    endpoint should be protected. Press play and wait for the 🔗 **PUBLIC ENDPOINT URL** banner —
    `endpoint_status` flips to `ready` only when the local `/api/extra/version` probe reports
    `llm`, and the reprint shows capability pills + `KCPP_ENDPOINT_JSON:` (api_key masked).
@@ -651,8 +653,9 @@ filled-in audit file being picked up without `--labels`).
 
 ## Roadmap
 
-- [x] Model selection + Colab preset (`Library Vision 8B (Library)`), hardened launch cell
-      (readiness poller, capability JSON, `CoLoadEmbeddings`, `--jinja`, `ApiPassword`)
+- [x] Model selection + Colab presets (one per job: `Library Find 8B` / `Library Sort 8B`, both
+      Qwen3-VL-8B-abliterated-v2 Q6_K + mmproj), hardened launch cell (readiness poller, capability
+      JSON, `CoLoadEmbeddings`, `--jinja`, `ApiPassword`)
 - [x] CLI indexer + lost-title finder reading/writing nh-dw-2.0 schemas (`librarian.py`)
 - [x] Offline test suite (`tests/test_librarian.py`)
 - [x] UI = **nh-dw-2.0's `library.html`** (other repo — nothing to build here)

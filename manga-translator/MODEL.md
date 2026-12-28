@@ -6,7 +6,7 @@ furigana, SFX), translate faithfully — including ecchi/explicit content — wi
 ## Default — reuse the existing Colab preset (no notebook changes!)
 
 **`prithivMLmods/Qwen3-VL-8B-Instruct-abliterated-v2`** — the *same* model as the
-`Library Vision 8B (Library)` Colab preset (see `../library-app/MODEL.md`). One preset serves
+`Library Find 8B (Library)` Colab preset (see `../library-app/MODEL.md`). One preset serves
 both tools; nothing new to maintain in `colab.ipynb`.
 
 Why it's the right default for CJK:
