@@ -1082,3 +1082,51 @@ the four pending pictures, `POST /api/sort/mihon` returning a 238-byte restorabl
 
 **Left:** #15 (`pyproject.toml`, metadata only) and the real-device pass. There is no structural work
 left on the list, which means the next round is about the model, not the code.
+
+## A manifest nobody executes rots (review #15)
+
+The last item on the review list, and the smallest: `library-app` had no `pyproject.toml`, no
+`requirements.txt`, a test suite that bootstrapped `sys.path` by hand, and one optional dependency
+(Pillow) that was imported in a `try:` block and documented nowhere. It is now a file — stdlib-only
+`dependencies`, `images = ["Pillow>=10"]` as the single extra, `library-sorter` and
+`library-librarian` as real console scripts, `py-modules = ["sorter", "librarian"]` plus
+`packages = ["library_sorter"]`, which is exactly the tree after round 17. `pip install -e
+'library-app[images]'` works, `library-sorter --help` prints the same seven command groups as
+`python3 sorter.py --help`, and `import sorter` no longer needs the cwd to be `library-app`.
+
+**The interesting part is not the TOML, it is what keeps it true.** A manifest is a set of claims
+about a directory that nothing checks, so it drifts the moment a module is renamed — and the failure
+mode is nasty: `pip install` keeps succeeding, the package keeps importing, and one entry point
+silently points at a function that moved. `TestPackaging` (5 tests) reads the file the way `pip`
+would and fails on drift:
+
+| Check | What it catches |
+|---|---|
+| the extra exists and names Pillow | someone "fixes" an import by making Pillow required, or drops the extra |
+| every `module:attr` in `[project.scripts]` imports and is callable | a renamed `main`, a moved command |
+| declared `py-modules`/`packages` == modules and packages on disk (minus `tests`) | a new top-level module that would not be installed, a deleted one still claimed |
+| the README documents `pip install` and `[images]` | the extra becoming folklore |
+| `web/review.html` is at `sorter.REVIEW_PAGE` and is not claimed as package data | the page moving, or the manifest lying about shipping it |
+
+Breaking a script target and dropping `librarian` from `py-modules` makes two of them fail — checked
+that way before writing the docs. CI goes one step further than a test can: it runs
+`pip install -e library-app` and both console scripts in the 3.11/3.12/3.13 matrix, which is the only
+check that exercises the build backend instead of parsing its input.
+
+**Two deliberate non-fixes, written into the file rather than papered over.** The Colab cell
+downloads files with the contents API because it runs from a bare checkout of whatever branch the
+user picked — installing cannot replace that, so the notebook keeps downloading and
+`tests/*.py` keeps its one-line `sys.path` bootstrap (`python3 library-app/tests/test_sorter.py`
+must work with nothing installed, which is how CI and every bug report run it). And a wheel would
+not carry `web/review.html`, which sits beside the modules because `sorter.py` is the entry point,
+so the file says "editable install" out loud instead of pretending the package is wheel-complete.
+`requires-python` is `>=3.11` for a mundane reason — `TestPackaging` parses the manifest with
+`tomllib` — and the CI matrix starts there anyway.
+
+`tests/__init__.py` was the one thing needed to make `python -m unittest discover` work at all
+(`discover` refuses a start directory it cannot import), so the newcomer command in the README is
+now `python -m unittest discover -s library-app/tests -t library-app`: 204 tests, no install, no
+flags, both suites.
+
+Tests: 136 -> **141**. Nothing else in the tree changed, and the review list is now empty for the
+first time: #1–#24 are all closed, so the only thing left is the real-device pass.

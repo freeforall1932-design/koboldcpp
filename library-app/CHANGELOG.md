@@ -3,8 +3,22 @@
 Newest first. The reasoning behind each round lives in `WORKLOG.md`; this file is for skimming and
 for "when did that change?".
 
-## Round 17 — the sorter is a package (review #14, stage 2: the flows and the CLI)
-- `sorter.py` 3,571 -> **598 lines**: the media flow, the Mihon flow, the HTTP slot and the CLI moved
+## Round 18 — a manifest, and a test that will not let it rot (review #15)
+- `library-app/pyproject.toml`: stdlib-only `dependencies`, the one extra `images = ["Pillow>=10"]`,
+  console scripts `library-sorter` / `library-librarian`, and the installable surface
+  (`sorter.py`, `librarian.py`, `library_sorter/`). `pip install -e 'library-app[images]'` works,
+  both entry points run, and `import sorter` no longer needs the directory to be the cwd.
+- `TestPackaging` (5 tests) executes the file instead of trusting it: the extra names Pillow, every
+  `module:attr` script target imports and is callable, the declared modules equal what is on disk,
+  the README documents the install, and the review page stays where the slot reads it. Breaking a
+  script target or dropping `librarian` from the manifest fails the suite locally.
+- CI installs the package and runs both console scripts after pyflakes — the only step that proves
+  the build backend works, since the offline tests read the file rather than build it.
+- `tests/__init__.py` so `python -m unittest discover -s tests -t .` runs both suites (204 tests);
+  the per-file `sys.path` bootstrap stays, because Colab never installs anything.
+- Tests 136 -> 141.
+
+## Round 17 — the sorter is a package (review #14, stage 2: the flows and the CLI)- `sorter.py` 3,571 -> **598 lines**: the media flow, the Mihon flow, the HTTP slot and the CLI moved
   to `library_sorter/{media,mihon,slot,cli}.py`, with `model.py`, `suggest.py` and `review.py` for
   the pieces they share. The package is 12 files / **5,242 lines**; the facade is now the `sys.path`
   bootstrap, the re-export block and `python3 sorter.py serve`.

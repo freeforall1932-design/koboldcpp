@@ -3,6 +3,10 @@ index.json
 config.json
 koboldcpp_endpoint.json
 __pycache__/
+# packaging (pyproject.toml): `pip install -e .` leaves these behind
+*.egg-info/
+build/
+dist/
 # sorter.py outputs and caches (never commit a library sort result)
 *.tachibk
 *.proto.gz

@@ -242,12 +242,35 @@ commit (the long description moved to `cli.py`'s docstring unchanged), the page 
 were re-checked live, and the façade keeps 163 names for the 136 tests that never learn where they
 live.
 
-### 15. No dependency manifest for `library-app`
-No `pyproject.toml` or `requirements.txt`; tests bootstrap with `sys.path.insert(0, parents[1])`;
-Pillow is imported optionally and undocumented (`sorter.py` ~755, `librarian.py` ~590).
+### 15. No dependency manifest for `library-app` — **fixed** (`pyproject.toml` + `TestPackaging`)
+No `pyproject.toml` or `requirements.txt`; tests bootstrapped with `sys.path.insert(0, parents[1])`;
+Pillow was imported optionally and documented nowhere.
 
-**Fix:** a `pyproject.toml` with `[project.optional-dependencies] images = ["Pillow>=10"]`, console
-scripts, and `python -m unittest discover` instead of a path hack.
+`library-app/pyproject.toml` now declares: stdlib-only `dependencies = []`, the one extra
+`images = ["Pillow>=10"]`, the two console scripts (`library-sorter` → `sorter:main`,
+`library-librarian` → `librarian:main`), and the installable surface
+(`py-modules = ["sorter", "librarian"]`, `packages = ["library_sorter"]`).
+
+**A manifest nobody executes rots, so it is tested.** `TestPackaging` (5 tests) reads the file the
+same way `pip` would and fails on drift: the extra must exist and name Pillow, every `module:attr`
+in `[project.scripts]` must import and be callable, the declared modules/packages must equal what is
+on disk (so a renamed or added top-level module cannot go unlisted), the README must document the
+install, and the review page must stay where the slot reads it. CI additionally installs the
+package (`pip install -e library-app`) and runs both entry points, which is the only check that
+proves the build backend and the scripts actually work; breaking a script target or dropping a
+module from the manifest fails the tests locally first.
+
+**What this does not fix, by design.** The Colab cell downloads files with the contents API — it
+runs from a bare checkout of whichever branch the user picked — so installing cannot replace that
+flow, and `tests/*.py` keeps its one-line `sys.path` bootstrap so `python3 library-app/tests/test_sorter.py`
+still works with nothing installed. An editable install serves `web/review.html` from the source
+tree; a plain wheel would not carry it, which is a layout question (the page lives beside the
+modules, not inside the package), stated in the file rather than papered over. `requires-python` is
+`>=3.11` because `TestPackaging` parses the manifest with `tomllib`, and the CI matrix starts at 3.11.
+
+`python -m unittest discover` also works now that `tests/__init__.py` exists (`discover` refuses a
+non-importable start directory): from `library-app/`, `python -m unittest discover -s tests -t .`
+runs both suites — 204 tests — and it is what the README tells a newcomer to run.
 
 ### 16. Colab downloads packages from a hardcoded file list — **guarded** (`tools/check_colab_packages.py` in CI)
 `colab.ipynb` — cells 9, 11 and 13 carry `PKG_FILES = [...]`; cell 8 fetches `webui.py` and

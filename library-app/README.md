@@ -530,11 +530,35 @@ KV cache scales with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs 
 `--jinja` Task mode. Full model menu + the contract for nh-dw-2.0:
 **`library-app/NHDW_HANDOFF.md`**.
 
+## Install and tests — `pyproject.toml`
+
+Nothing needs installing to *use* this from Colab: the notebook downloads the files with the
+contents API (see `tools/check_colab_packages.py`), so a checkout is the primary way to run it.
+A developer machine can install the directory instead:
+
+```bash
+pip install -e 'library-app[images]'   # Pillow is the only optional dependency
+library-sorter --help                  # sorter.py  (mihon / media / serve / review / suggest)
+library-librarian --help               # librarian.py (index / find / embed / tags / describe)
+```
+
+`images` is the only extra. Both tools are standard library only; without Pillow the sorter falls
+back to its file-header probe and the librarian to whatever the sidecars already say, so nothing
+breaks and nothing is silent — `check_model` still reports what it has. `python -m pyflakes` and
+the suites need no install at all:
+
+```bash
+python -m unittest discover -s library-app/tests -t library-app   # both suites, 204 tests
+```
+
+`TestPackaging` reads `pyproject.toml` and fails if it drifts: a script pointing at a function that
+moved, a module missing from the manifest, or the README forgetting the extra.
+
 ## Tests
 
 ```bash
 python3 library-app/tests/test_librarian.py   # 63 tests
-python3 library-app/tests/test_sorter.py     # 136 tests
+python3 library-app/tests/test_sorter.py      # 141 tests
 ```
 
 63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
@@ -550,7 +574,7 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
 containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
 7 image-dependent tests skip cleanly without it.
 
-`test_sorter.py` (136 tests, same mock-server approach) covers the protobuf codec (wire order and
+`test_sorter.py` (141 tests, same mock-server approach) covers the protobuf codec (wire order and
 unknown fields), gzip/zip/raw backup containers, category creation + membership merge +
 `favorite` defaulting, report/cache output, `--out == --backup` refusal, dangling-order
 tolerance, the rules engine (priority, tie-break, `all`/`none`, namespaces, `re:` terms, word
@@ -567,7 +591,9 @@ the `_ambiguous/` + `Needs review` yes/no review loop (media and Mihon) includin
 `next`/`ask`/`reject` fall-through and bucket-by-name answers, and the `serve` HTTP slot
 (health, auth, sort, dry-run, classify, review), and the layering of the split
 (all 163 `__all__` re-exports resolve, the façade and `library_sorter/` share the same objects, no
-moved definition is duplicated, and importing all eleven modules never drags in the entry point).
+moved definition is duplicated, and importing all eleven modules never drags in the entry point),
+and the packaging manifest (`pyproject.toml` parses, every console script resolves, the declared
+modules equal the directory, the README documents the extra).
 
 ## Roadmap
 

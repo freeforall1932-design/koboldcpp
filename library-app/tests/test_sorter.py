@@ -23,6 +23,7 @@ import sys
 import importlib.util
 import tempfile
 import threading
+import tomllib
 import time
 import urllib.error
 import urllib.request
@@ -2583,6 +2584,60 @@ class TestJournalResilience(SlotHTTPMixin, SorterTest):
         self.assertEqual(len(stages), 6, "a click was dropped from the log")
         logged = {change["id"] for event in stages for change in event["changes"]}
         self.assertEqual(logged, {f"p{n}.png" for n in range(6)})
+
+
+class TestPackaging(unittest.TestCase):
+    """`pyproject.toml` is a claim about this directory; these check it is still true.
+
+    A manifest that nobody reads rots: a renamed module, a script pointing at a function that moved,
+    an extra nobody installs. Everything here is offline and reads the same file `pip` would.
+    """
+
+    APP = Path(__file__).resolve().parents[1]
+
+    def manifest(self):
+        return tomllib.loads((self.APP / "pyproject.toml").read_text())
+
+    def test_the_one_optional_dependency_is_declared(self):
+        project = self.manifest()["project"]
+        self.assertEqual(project["dependencies"], [], "the tools are stdlib only")
+        images = project["optional-dependencies"]["images"]
+        self.assertTrue(any(extra.lower().startswith("pillow") for extra in images),
+                        f"Pillow must be an extra, not a silent import: {images}")
+
+    def test_every_console_script_resolves(self):
+        for name, target in self.manifest()["project"]["scripts"].items():
+            module_name, _, attribute = target.partition(":")
+            self.assertTrue(module_name and attribute, f"{name} = {target!r} is not module:attr")
+            module = importlib.import_module(module_name)
+            entry = getattr(module, attribute, None)
+            self.assertTrue(callable(entry), f"{name} -> {target} is not callable")
+
+    def test_the_declared_modules_are_the_modules_on_disk(self):
+        tool = self.manifest()["tool"]["setuptools"]
+        declared = set(tool["py-modules"]) | set(tool["packages"])
+        on_disk = {path.stem for path in self.APP.glob("*.py")}
+        on_disk |= {path.name for path in self.APP.iterdir()
+                    if path.is_dir() and (path / "__init__.py").is_file()}
+        # `tests` is a package so `python -m unittest discover` works, but it is not shipped
+        on_disk -= {"tests"}
+        self.assertEqual(sorted(declared), sorted(on_disk),
+                         "pyproject.toml and the directory disagree about what gets installed")
+        for name in tool["packages"]:
+            self.assertTrue((self.APP / name / "__init__.py").is_file(), name)
+
+    def test_the_readme_documents_the_install(self):
+        readme = (self.APP / "README.md").read_text()
+        self.assertIn("pip install", readme, "the extra is only useful if it is written down")
+        self.assertIn("[images]", readme)
+        self.assertIn("python -m unittest discover", readme)
+
+    def test_the_review_page_stays_where_the_slot_reads_it(self):
+        """A wheel would not carry `web/`, so editable installs are what the README promises."""
+        self.assertTrue((self.APP / "web" / "review.html").is_file())
+        self.assertEqual(sorter.REVIEW_PAGE, self.APP / "web" / "review.html")
+        page = self.manifest()["project"]
+        self.assertNotIn("web", json.dumps(page), "the page is not package data and must not be claimed as one")
 
 
 class TestLayering(unittest.TestCase):

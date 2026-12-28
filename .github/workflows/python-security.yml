@@ -72,6 +72,12 @@ jobs:
             library-app/library_sorter/*.py \
             library-app/tests/test_sorter.py library-app/tests/test_librarian.py
 
+      - name: Packaging manifest installs, and both entry points run
+        run: |
+          python -m pip install --quiet -e library-app
+          library-sorter --help > /dev/null
+          library-librarian --help > /dev/null
+
       - name: Manga translator offline suite with real Poppler coverage
         run: python manga-translator/tests/test_webui.py
 
