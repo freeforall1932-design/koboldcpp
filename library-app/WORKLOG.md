@@ -1397,3 +1397,40 @@ which is why this costs a paragraph and a table rather than a rewrite.
 
 Suites unchanged (**162 / 63 / 40**, **225** under one discover), `colab.ipynb` valid JSON,
 `check_colab_packages` still reports 4 download lists + 2 complete presets, pyflakes clean.
+
+## The default is a decision, so the default is the job (round 24)
+
+Every round of docs so far said the same thing in different words — this repo exists to sort a
+library — and then the first thing a Colab session did was load `Gemma4 E4B Uncensored (General)`,
+a general-chat model with no relevance to `sorter.py` or `librarian.py`. Anyone following the
+quickstart had to change the dropdown before the first run meant anything, and anyone who did not
+change it got a server with a model that would happily chat about a picture instead of bucketing it.
+A default that every documented path overrides is not a default; it is a step.
+
+So `Template` now opens on **`Library Sort 8B (Library)`**. Reasons, in order:
+
+1. **The sorting job is the headline.** `WORKLIST.md` gates everything on sorting measurements, the
+   Phase 0 worksheet scores sorting runs, `--second-url` exists to improve sorting calls. The default
+   should be the model that does the thing the repo is for.
+2. **It is the most headroom for the money.** 16k ctx, ≈9.9 GB of a 15 GB T4 — the run that a first
+   timer is most likely to do (a few hundred pictures) has ~5 GB of slack, which is exactly where
+   review-pane + embeddings + a browser tab live.
+3. **The alternative is one click away, and the docs say so.** `Library Find 8B` is second for
+   `index`/`find` and `--jinja` Task mode; the general Gemma is third and untouched.
+
+Two follow-throughs, because a default is a claim like any other:
+
+- **The branches moved to the front of the `if`-chain**, so the cell reads in the same order as the
+  dropdown. Purely cosmetic, but this file is read by humans before it is run by Colab.
+- **CI pins the default.** `tools/check_colab_packages.py` now reads `Template`'s *assigned value*
+  (not the first list entry — the first version of this check got that wrong and passed a notebook
+  whose dropdown had been restored to Gemma; the negative test caught it) and fails if it is not a
+  `(Library)` preset. Its output names the default, so the CI log is a one-line answer to "what does
+  a fresh session load?".
+
+The general lesson, which is the same one as the preset split: **whatever the first click does is
+the product.** The prose-heavy docs were describing a repo whose first click loaded something else.
+
+Suites unchanged (**162 / 63 / 40**, **225** under one discover); `colab.ipynb` valid JSON;
+`check_colab_packages` reports "4 download list(s) match the packages, 2 library preset(s) complete
+and documented (default: Library Sort 8B (Library))"; pyflakes clean.

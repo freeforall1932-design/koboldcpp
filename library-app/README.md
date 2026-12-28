@@ -83,12 +83,13 @@ credentials are bound to the selected origin and are not forwarded by cross-orig
 
 ## Quickstart
 
-1. **Start the model on Colab** — open `colab.ipynb` (repo root), GPU runtime. Defaults are
-   ready to go: Template **`Gemma4 E4B Uncensored (General)`** (kept as the default dropdown
-   value), or pick one of the two library presets — **`Library Find 8B (Library)`** for
-   `index`/`find` (Qwen3-VL-8B-Instruct-abliterated-v2.Q6_K + mmproj-Q8_0, 32k ctx) or
-   **`Library Sort 8B (Library)`** for `media`/`mihon` (same files, 16k ctx, ~5 GB more headroom
-   on a T4); `CoLoadEmbeddings` is on by default. Set `ApiPassword` if the
+1. **Start the model on Colab** — open `colab.ipynb` (repo root), GPU runtime. **The dropdown
+   already points at the job**: `Template` opens on **`Library Sort 8B (Library)`**
+   (Qwen3-VL-8B-Instruct-abliterated-v2.Q6_K + mmproj-Q8_0, 16k ctx, ≈9.9 GB on a T4), so press
+   play and you have a sorting model. Switch to **`Library Find 8B (Library)`** — the second
+   entry, same files, 32k ctx — for `index`/`find` and `--jinja` Task mode; the general
+   **`Gemma4 E4B Uncensored (General)`** is third if you want a chat model instead.
+   `CoLoadEmbeddings` is on by default. Set `ApiPassword` if the
    endpoint should be protected. Press play and wait for the 🔗 **PUBLIC ENDPOINT URL** banner —
    `endpoint_status` flips to `ready` only when the local `/api/extra/version` probe reports
    `llm`, and the reprint shows capability pills + `KCPP_ENDPOINT_JSON:` (api_key masked).

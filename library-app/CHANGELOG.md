@@ -3,6 +3,23 @@
 Newest first. The reasoning behind each round lives in `WORKLOG.md`; this file is for skimming and
 for "when did that change?".
 
+## Round 24 — the notebook opens on the job, not on a chat model
+- The launch cell's `Template` dropdown now **defaults to `Library Sort 8B (Library)`**, which is what
+  a fresh Colab session press-plays. It used to open on `Gemma4 E4B Uncensored (General)`: this fork
+  exists to sort a library, so the default was a guaranteed-wrong first run — right model for nothing
+  this repo does. `Library Find 8B (Library)` is second (switch for `index`/`find` and `--jinja` Task
+  mode), the general Gemma is third and unchanged for anyone who wants a chat model.
+- The two library branches moved to the **front** of the preset `if`-chain so the cell reads in the
+  same order as the dropdown, and the notebook's markdown says which one to pick for which command.
+- `tools/check_colab_packages.py` now pins the default: `Template`'s assigned value must be a
+  `(Library)` preset, or CI fails — a default is exactly the kind of thing a well-meaning edit flips
+  back while the docs keep claiming otherwise. Its output names it too ("…, 2 library preset(s)
+  complete and documented (default: Library Sort 8B (Library))"), and the check was verified by
+  flipping the default to Gemma locally and watching it exit 1.
+- Docs follow: README's quickstart opens with "the dropdown already points at the job", `MODEL.md`
+  says why the sorting preset is the default, `librarian.py`'s docstring stopped calling Gemma the
+  default, and `WORKLIST.md` records the default as a settled decision with the CI pin.
+
 ## Round 23 — a too-strong claim corrected: offload, not "it doesn't fit"
 - Round 22 said a 30B on a T4 "does not fit". That was a statement about **full GPU residency**, and
   as written it was wrong: `--gpulayers` (`-ngl`) defaults to **-1 = autofit**, so KoboldCpp fills

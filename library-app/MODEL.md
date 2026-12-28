@@ -10,7 +10,9 @@ memory description. Must not refuse on ecchi/nudity content.
 ## Primary pick — two presets, one per job (`Library Sort 8B` / `Library Find 8B`)
 
 One model, two context budgets. The librarian and the sorter ask different questions of the same
-weights, so the notebook ships both instead of one compromise:
+weights, so the notebook ships both instead of one compromise — and **opens on `Library Sort`**: this
+fork exists for the sorting job, so the default preset is the one that does it. A general-chat model
+being the default meant every first run was the wrong run for this repo.
 
 | Preset | Job | Weights | Ctx | T4 budget (15 GB) |
 |---|---|---|---|---|

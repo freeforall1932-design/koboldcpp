@@ -27,6 +27,7 @@ here and stay as written; this is what "next" means.
 | packaging is metadata + a test, not a distribution | Colab downloads files; `pyproject.toml` is for a dev machine and CI |
 | one call path, two endpoints (`--url` / `--second-url`) | the bulk pass and the escalation have different budgets |
 | **two presets, one per job** — `Library Sort 8B` (16k ctx) / `Library Find 8B` (32k ctx), same Q6_K + mmproj | the sorter sends one 1024 px picture and gets ~200 tokens, the librarian sends five ≤448 px ones and writes descriptions: one context size wastes a T4 either way, and the quant stays Q6_K in both — no quality traded |
+| **the notebook's default is the sorting preset** | this fork exists for the job, so `Template` opens on `Library Sort 8B (Library)`; `Library Find` is second, the general `Gemma4 E4B` third. Pinned by `tools/check_colab_packages.py` — a general-chat default fails CI |
 | **capacity is not the constraint, prefill time is** | `--gpulayers` defaults to autofit, so a model that does not fit VRAM still loads by spilling layers to system RAM (a T4 ≈ 15 GB VRAM + ~12 GB RAM). Sorting is image-prefill-bound, so the spill costs seconds per picture: a bigger model belongs on `--second-url`, never in the bulk pass |
 | no llama.cpp patch in this fork | a vision arch is `tools/mtmd/models/<family>.cpp` (76 of them) and upstream owns it |
 | images only, no OCR, no extension in this repo | the UI is nh-dw-2.0's `library.html` |

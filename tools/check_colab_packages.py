@@ -15,8 +15,9 @@ with a small fallback list for when the API is rate-limited; that fallback is ch
 
 The launch cell's preset dropdown is checked the same way: every `(Library)` preset must have a
 branch that actually sets a model, an mmproj and a context size, every branch must be selectable,
-and every preset must be documented in `library-app/MODEL.md` — a renamed preset that survives in
-one of those four places is how "pick Library Sort" turns into a server with no image input.
+every preset must be documented in `library-app/MODEL.md`, and the **first** entry — the default a
+fresh session loads — must be one of them. A renamed preset that survives in one of those four
+places is how "pick Library Sort" turns into a server with no image input.
 
 Run: python tools/check_colab_packages.py
 Exit code 1 lists every mismatch.
@@ -69,6 +70,12 @@ def preset_names(source: str) -> list[str]:
     return re.findall(r'"([^"]+)"', found.group(1))
 
 
+def preset_default(source: str) -> str:
+    """The preset the cell loads if nobody touches the dropdown: `Template = "X" # @param [...]`."""
+    found = re.search(r"Template\s*=\s*\"([^\"]+)\"\s*#\s*@param", source)
+    return found.group(1) if found else ""
+
+
 def preset_branches(source: str) -> dict[str, str]:
     """`if Template == "X":` -> the body of that branch (up to the next branch)."""
     starts = [match for match in re.finditer(r'if Template == "([^"]+)":', source)]
@@ -79,15 +86,15 @@ def preset_branches(source: str) -> dict[str, str]:
     return bodies
 
 
-def check_presets(cells: list[dict], problems: list[str]) -> int:
-    """Every `(Library)` preset: selectable, complete, and documented. Returns how many."""
+def check_presets(cells: list[dict], problems: list[str]) -> tuple[int, str]:
+    """Every `(Library)` preset: selectable, complete, documented. Returns (how many, default)."""
     launch = [c for c in cells
               if c.get("cell_type") == "code"
               and "Template == " in "".join(c.get("source") or [])
               and "@param" in "".join(c.get("source") or [])]
     if not launch:
         problems.append("the launch cell with the Template dropdown is gone — preset check skipped")
-        return 0
+        return 0, ""
     source = "".join(launch[0].get("source") or [])
     options = preset_names(source)
     branches = preset_branches(source)
@@ -97,7 +104,13 @@ def check_presets(cells: list[dict], problems: list[str]) -> int:
     if not library_presets:
         problems.append("the dropdown has no (Library) preset any more — the library apps have"
                         " nothing to load")
-        return 0
+        return 0, ""
+    # The assigned value is what a fresh session loads without touching anything, and this fork
+    # exists for the library jobs: a general-chat model there means every first run is a wrong run.
+    default = preset_default(source)
+    if default not in library_presets:
+        problems.append(f"the default preset {default!r} is not a (Library) preset — a fresh Colab"
+                        " session press-plays whatever `Template` is set to")
     for name in library_presets:
         body = branches.get(name)
         if body is None:
@@ -117,7 +130,7 @@ def check_presets(cells: list[dict], problems: list[str]) -> int:
         if name not in options:
             problems.append(f"there is a branch for {name!r} that the dropdown never offers"
                             " — dead preset, or a renamed option")
-    return len(library_presets)
+    return len(library_presets), default
 
 
 def main() -> int:
@@ -174,7 +187,7 @@ def main() -> int:
             problems.append(
                 "the sorter Colab cell's fallback list is missing "
                 + ", ".join(absent) + " — a rate-limited run would serve a broken slot")
-    presets = check_presets(cells, problems)
+    presets, default_preset = check_presets(cells, problems)
     if not checked:
         print("check_colab_packages: no download lists found — did the notebook change shape?")
         return 1
@@ -184,7 +197,8 @@ def main() -> int:
             print("  - " + problem)
         return 1
     print(f"check_colab_packages: {checked} download list(s) match the packages, "
-          f"{presets} library preset(s) complete and documented")
+          f"{presets} library preset(s) complete and documented "
+          f"(default: {default_preset})")
     return 0
 
 
