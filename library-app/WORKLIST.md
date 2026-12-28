@@ -155,6 +155,13 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
 - [x] **nh-dw HTTP slot** (`sorter.py serve`, port 5013, `LibrarySorter` identity): health,
   `/api/rules`, `/api/sort/mihon` (bytes or dry-run JSON), `/api/classify`, `/api/sort/review`
   (idempotent when nothing is parked). Same token/CORS/error shape as `manga-picture-upscale-slot`.
+- [x] **Resume record + a Finish that cannot silently answer nothing** (review #23/#24, found by the
+  round-14 smoke test): the session's `committed` list stores the destination a "no" landed in, and
+  answer rows that name no key are a 400 instead of a no-op Finish.
+- [x] **A package behind the façade (review #14, stage 1)**: `library_sorter/{common,protobuf,rules,
+  journal}.py` own 1,502 lines of leaf code, `sorter.py` (4,908 → 3,479) keeps the CLI, the model
+  calls, the flows and the slot and re-exports every moved name; `TestLayering` pins the contract and
+  the Colab cell downloads the package. Remaining: `media.py`, `mihon.py`, `slot.py`.
 - [x] **Combined nh-dw briefing** — `NHDW_WIRING.md` covers the sorter slot **and** the upscaler
   slot in one document (ports 5013/5012, capability gating, one verification checklist) so the
   extension session wires both at once.

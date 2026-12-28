@@ -37,8 +37,6 @@ MODEL.md): refusals on ecchi/explicit covers would break a bulk run, so
 import argparse
 import contextlib
 import difflib
-import errno
-import gzip
 import hashlib
 import io
 import json
@@ -47,670 +45,221 @@ import re
 import shutil
 import struct
 import sys
-import threading
 import time
 import traceback
 import urllib.parse
 import urllib.request
-import zipfile
 import xml.etree.ElementTree as ET
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 import librarian  # noqa: E402  (shared endpoint/SSE/vision/atomic-write plumbing)
 
+# The sorter is layered now: these leaf modules used to live in this file. They are
+# imported back by name so `sorter.pb_fields`, `sorter.RuleSet`, … keep working for
+# callers and tests, and so the flows below read exactly as before.
+
+from library_sorter.common import (  # noqa: E402
+    REPORT_NAME as REPORT_NAME,
+    MANIFEST_NAME as MANIFEST_NAME,
+    REVIEW_DIR as REVIEW_DIR,
+    REJECT_DIR as REJECT_DIR,
+    REVIEW_MANIFEST as REVIEW_MANIFEST,
+    REVIEW_CATEGORY as REVIEW_CATEGORY,
+    COMICINFO_NAME as COMICINFO_NAME,
+    IMAGE_EXTS as IMAGE_EXTS,
+    EXTRA_EXTS as EXTRA_EXTS,
+    RETRY_SLEEP as RETRY_SLEEP,
+    MODEL_MODES as MODEL_MODES,
+    NAMESPACES as NAMESPACES,
+    ModelError as ModelError,
+    SlotError as SlotError,
+    warn as warn,
+    info as info,
+    now_iso as now_iso,
+    chunked as chunked,
+    atomic_write_bytes as atomic_write_bytes,
+    sha256_file as sha256_file,
+    norm_text as norm_text,
+    slugify as slugify,
+    _probability as _probability,
+    SlugRegistry as SlugRegistry,
+    unique_destination as unique_destination,
+    is_loopback as is_loopback,
+    _sidecar_of as _sidecar_of,
+    _move_file as _move_file,
+    _move_with_sidecar as _move_with_sidecar,
+    _patch_sidecar as _patch_sidecar,
+    urlparse_module as urlparse_module,
+    parse_qs as parse_qs,
+)
+from library_sorter.protobuf import (  # noqa: E402
+    _pb_read_varint as _pb_read_varint,
+    pb_varint as pb_varint,
+    pb_fields as pb_fields,
+    pb_encode as pb_encode,
+    pb_get as pb_get,
+    pb_all as pb_all,
+    pb_text as pb_text,
+    pb_int as pb_int,
+    _looks_like_backup_proto as _looks_like_backup_proto,
+    unwrap_backup as unwrap_backup,
+    wrap_backup as wrap_backup,
+    MihonCategory as MihonCategory,
+    MihonManga as MihonManga,
+    MihonBackup as MihonBackup,
+    load_backup as load_backup,
+)
+from library_sorter.rules import (  # noqa: E402
+    _LABEL_SYNONYMS as _LABEL_SYNONYMS,
+    _LABEL_LOOKUP as _LABEL_LOOKUP,
+    SORT_PERSONA as SORT_PERSONA,
+    MEDIA_PROMPT as MEDIA_PROMPT,
+    SECOND_OPINION_PROMPT as SECOND_OPINION_PROMPT,
+    MIHON_PROMPT as MIHON_PROMPT,
+    Haystack as Haystack,
+    _term_hit as _term_hit,
+    _terms as _terms,
+    Bucket as Bucket,
+    RuleSet as RuleSet,
+    load_rules as load_rules,
+    default_rules as default_rules,
+    _bucket_menu as _bucket_menu,
+    media_prompt as media_prompt,
+    mihon_prompt as mihon_prompt,
+    canon_label as canon_label,
+    media_haystack as media_haystack,
+    mihon_haystack as mihon_haystack,
+    make_decision as make_decision,
+    review_question as review_question,
+    _reply_ambiguous as _reply_ambiguous,
+    resolve_bucket as resolve_bucket,
+    rules_fingerprint as rules_fingerprint,
+    looks_ambiguous as looks_ambiguous,
+    candidate_buckets as candidate_buckets,
+    default_bucket as default_bucket,
+)
+from library_sorter.journal import (  # noqa: E402
+    REVIEW_SESSION as REVIEW_SESSION,
+    REVIEW_JOURNAL as REVIEW_JOURNAL,
+    JOURNAL_ROTATED as JOURNAL_ROTATED,
+    JOURNAL_MAX_BYTES as JOURNAL_MAX_BYTES,
+    _session_path as _session_path,
+    read_session as read_session,
+    write_session as write_session,
+    _journal_path as _journal_path,
+    journal_append as journal_append,
+    read_journal as read_journal,
+    _entry_id as _entry_id,
+    staged_changes as staged_changes,
+    replay_staged as replay_staged,
+    _SESSION_LOCK as _SESSION_LOCK,
+)
+
+# Everything the leaf modules own is part of this module's public surface; `__all__`
+# keeps that explicit for linters and for `from sorter import *`.
+__all__ = [
+    # library_sorter.common
+    "REPORT_NAME",
+    "MANIFEST_NAME",
+    "REVIEW_DIR",
+    "REJECT_DIR",
+    "REVIEW_MANIFEST",
+    "REVIEW_CATEGORY",
+    "COMICINFO_NAME",
+    "IMAGE_EXTS",
+    "EXTRA_EXTS",
+    "RETRY_SLEEP",
+    "MODEL_MODES",
+    "NAMESPACES",
+    "ModelError",
+    "SlotError",
+    "warn",
+    "info",
+    "now_iso",
+    "chunked",
+    "atomic_write_bytes",
+    "sha256_file",
+    "norm_text",
+    "slugify",
+    "_probability",
+    "SlugRegistry",
+    "unique_destination",
+    "is_loopback",
+    "_sidecar_of",
+    "_move_file",
+    "_move_with_sidecar",
+    "_patch_sidecar",
+    "urlparse_module",
+    "parse_qs",
+    # library_sorter.protobuf
+    "_pb_read_varint",
+    "pb_varint",
+    "pb_fields",
+    "pb_encode",
+    "pb_get",
+    "pb_all",
+    "pb_text",
+    "pb_int",
+    "_looks_like_backup_proto",
+    "unwrap_backup",
+    "wrap_backup",
+    "MihonCategory",
+    "MihonManga",
+    "MihonBackup",
+    "load_backup",
+    # library_sorter.rules
+    "_LABEL_SYNONYMS",
+    "_LABEL_LOOKUP",
+    "SORT_PERSONA",
+    "MEDIA_PROMPT",
+    "SECOND_OPINION_PROMPT",
+    "MIHON_PROMPT",
+    "Haystack",
+    "_term_hit",
+    "_terms",
+    "Bucket",
+    "RuleSet",
+    "load_rules",
+    "default_rules",
+    "_bucket_menu",
+    "media_prompt",
+    "mihon_prompt",
+    "canon_label",
+    "media_haystack",
+    "mihon_haystack",
+    "make_decision",
+    "review_question",
+    "_reply_ambiguous",
+    "resolve_bucket",
+    "rules_fingerprint",
+    "looks_ambiguous",
+    "candidate_buckets",
+    "default_bucket",
+    # library_sorter.journal
+    "REVIEW_SESSION",
+    "REVIEW_JOURNAL",
+    "JOURNAL_ROTATED",
+    "JOURNAL_MAX_BYTES",
+    "_session_path",
+    "read_session",
+    "write_session",
+    "_journal_path",
+    "journal_append",
+    "read_journal",
+    "_entry_id",
+    "staged_changes",
+    "replay_staged",
+    "_SESSION_LOCK",
+]
+
 die = librarian.die
 norm_tag = librarian._norm_tag
 
 SORTER_VERSION = "1"
-REPORT_NAME = "sort-report.jsonl"
-MANIFEST_NAME = "sort-manifest.jsonl"
-#: Sub-folder inside a bucket that holds "probably yes, confirm" pictures.  Ambiguous
-#: items stay *in their bucket* (the user's call: keep it, but in its own group) so the
-#: follow-up pass is a plain yes/no question per file.
-REVIEW_DIR = "_ambiguous"
-#: Where a rejected picture goes when the reviewer answers "no".
-REJECT_DIR = "_rejected"
-REVIEW_MANIFEST = "review-answers.jsonl"
-#: Mihon category that collects every entry whose bucket is a guess.
-REVIEW_CATEGORY = "Needs review"
-COMICINFO_NAME = "ComicInfo.xml"
-# Formats the KoboldCpp vision front-end can actually decode. Anything else is
-# only picked up when the operator asks for it explicitly via --ext, because a
-# wrong extension here means a 400 from the server mid-run, not a sorted file.
-IMAGE_EXTS = set(librarian.IMAGE_EXTS)
-EXTRA_EXTS = {".avif", ".jxl", ".tif", ".tiff", ".heic"}
-RETRY_SLEEP = 2.0
-MODEL_MODES = ("offline", "metadata", "auto", "thumbnail")
-
-
-# --------------------------------------------------------------------------- #
-# tiny protobuf codec (write/read, unknown fields preserved byte-for-byte)
-# --------------------------------------------------------------------------- #
-
-def _pb_read_varint(buf, i):
-    shift = 0
-    value = 0
-    n = len(buf)
-    while True:
-        if i >= n:
-            raise ValueError("truncated varint")
-        b = buf[i]
-        i += 1
-        value |= (b & 0x7F) << shift
-        if not b & 0x80:
-            return value, i
-        shift += 7
-        if shift > 63:
-            raise ValueError("varint too long")
-
-
-def pb_varint(value):
-    if value < 0:
-        raise ValueError("negative varint")
-    out = bytearray()
-    while True:
-        b = value & 0x7F
-        value >>= 7
-        out.append(b | (0x80 if value else 0))
-        if not value:
-            return bytes(out)
-
-
-def pb_fields(data):
-    """Decode one message into [(field_no, wire_type, value)] in wire order.
-
-    Varints decode to int, length-delimited/fixed decode to bytes. Order and every
-    unknown field is kept so a re-encode is lossless for fields we do not touch.
-    """
-    fields = []
-    i, n = 0, len(data)
-    while i < n:
-        key, i = _pb_read_varint(data, i)
-        fno, wt = key >> 3, key & 7
-        if fno == 0:
-            raise ValueError("field number 0 is invalid")
-        if wt == 0:
-            value, i = _pb_read_varint(data, i)
-        elif wt == 1:
-            if i + 8 > n:
-                raise ValueError("truncated fixed64")
-            value = bytes(data[i:i + 8])
-            i += 8
-        elif wt == 2:
-            length, i = _pb_read_varint(data, i)
-            if i + length > n:
-                raise ValueError("truncated length-delimited field")
-            value = bytes(data[i:i + length])
-            i += length
-        elif wt == 5:
-            if i + 4 > n:
-                raise ValueError("truncated fixed32")
-            value = bytes(data[i:i + 4])
-            i += 4
-        else:
-            raise ValueError(f"unsupported wire type {wt}")
-        fields.append((fno, wt, value))
-    return fields
-
-
-def pb_encode(fields):
-    out = bytearray()
-    for fno, wt, value in fields:
-        out += pb_varint((fno << 3) | wt)
-        if wt == 0:
-            out += pb_varint(int(value))
-        elif wt == 2:
-            if isinstance(value, str):
-                data = value.encode("utf-8")
-            elif isinstance(value, int):
-                data = pb_varint(value)
-            else:
-                data = bytes(value)
-            out += pb_varint(len(data))
-            out += data
-        elif wt in (1, 5):
-            raw = bytes(value)
-            if len(raw) != (8 if wt == 1 else 4):
-                raise ValueError("bad fixed-width payload")
-            out += raw
-        else:
-            raise ValueError(f"unsupported wire type {wt}")
-    return bytes(out)
-
-
-def pb_get(fields, no, default=None):
-    for fno, _wt, value in fields:
-        if fno == no:
-            return value
-    return default
-
-
-def pb_all(fields, no):
-    return [value for fno, _wt, value in fields if fno == no]
-
-
-def pb_text(fields, no):
-    value = pb_get(fields, no)
-    if isinstance(value, bytes):
-        try:
-            return value.decode("utf-8")
-        except UnicodeDecodeError:
-            return value.decode("utf-8", "replace")
-    return None
-
-
-def pb_int(fields, no, default=0):
-    value = pb_get(fields, no)
-    return value if isinstance(value, int) else default
-
-
-# --------------------------------------------------------------------------- #
-# Mihon / Tachiyomi backup container + model
-# --------------------------------------------------------------------------- #
-
-def _looks_like_backup_proto(data):
-    try:
-        fields = pb_fields(data)
-    except Exception:
-        return False
-    if not fields:
-        return False
-    # A Backup is a flat stream of field 1 (manga) / 2 (categories) messages.
-    return any(fno == 1 and wt == 2 for fno, wt, _v in fields)
-
-
-def unwrap_backup(blob):
-    """Return (protobuf_bytes, container) for gzip / zip / raw backup bytes."""
-    if blob[:2] == b"\x1f\x8b":
-        try:
-            proto = gzip.decompress(blob)
-        except OSError as exc:
-            raise ValueError(f"gzip container is damaged: {exc}") from exc
-        if not _looks_like_backup_proto(proto):
-            raise ValueError("gunzipped data is not a Mihon backup")
-        return proto, "gzip"
-    if blob[:2] == b"PK":
-        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                try:
-                    data = zf.read(info)
-                except Exception:
-                    continue
-                try:
-                    cand = gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data
-                except OSError:
-                    continue
-                if _looks_like_backup_proto(cand):
-                    return cand, "zip"
-        raise ValueError("zip container holds no Mihon backup")
-    if _looks_like_backup_proto(blob):
-        return blob, "proto"
-    raise ValueError("not a Mihon/Tachiyomi backup (expected gzip, zip or protobuf)")
-
-
-def wrap_backup(proto, container="gzip"):
-    if container == "proto":
-        return proto
-    if container == "zip":
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("backup.proto", gzip.compress(proto, 6, mtime=0))
-        return buf.getvalue()
-    return gzip.compress(proto, 6, mtime=0)
-
-
-class MihonCategory:
-    """BackupCategory { name = 1, order = 2, flags = 100 }."""
-
-    __slots__ = ("name", "order", "flags")
-
-    def __init__(self, name, order, flags=0):
-        self.name = name
-        self.order = int(order)
-        self.flags = int(flags or 0)
-
-    @classmethod
-    def parse(cls, payload):
-        fields = pb_fields(payload)
-        return cls(pb_text(fields, 1) or "", pb_int(fields, 2, 0), pb_int(fields, 100, 0))
-
-    def encode(self):
-        fields = [(1, 2, self.name), (2, 0, self.order)]
-        if self.flags:
-            fields.append((100, 0, self.flags))
-        return pb_encode(fields)
-
-
-class MihonManga:
-    """The subset of BackupManga the sorter reads, plus a lossless re-encode."""
-
-    def __init__(self, fields):
-        self.fields = list(fields)
-
-    # -- read ------------------------------------------------------------- #
-    @property
-    def source(self):
-        return pb_int(self.fields, 1, 0)
-
-    @property
-    def url(self):
-        return pb_text(self.fields, 2) or ""
-
-    @property
-    def title(self):
-        return pb_text(self.fields, 3) or ""
-
-    @property
-    def artist(self):
-        return pb_text(self.fields, 4) or ""
-
-    @property
-    def author(self):
-        return pb_text(self.fields, 5) or ""
-
-    @property
-    def description(self):
-        return pb_text(self.fields, 6) or ""
-
-    @property
-    def genres(self):
-        out = []
-        for value in pb_all(self.fields, 7):
-            if isinstance(value, bytes):
-                out.append(value.decode("utf-8", "replace"))
-        return [g.strip() for g in out if g.strip()]
-
-    @property
-    def thumbnail_url(self):
-        return pb_text(self.fields, 9) or ""
-
-    @property
-    def favorite(self):
-        # kotlinx omits default scalars: an absent `favorite` (100) means true.
-        value = pb_get(self.fields, 100)
-        return True if value is None else bool(value)
-
-    @property
-    def categories(self):
-        """Category orders, whether Mihon wrote them one varint at a time or packed.
-
-        Mihon writes repeated varints today. A packed (length-delimited) field 17 would
-        otherwise look like "no categories" and be dropped by ``with_categories``, so both
-        encodings are read here and always re-emitted as repeated varints.
-        """
-        orders = []
-        for fno, wt, value in self.fields:
-            if fno != 17:
-                continue
-            if wt == 0 and isinstance(value, int):
-                orders.append(value)
-            elif wt == 2 and isinstance(value, (bytes, bytearray)):
-                index, blob = 0, bytes(value)
-                while index < len(blob):
-                    order, index = _pb_read_varint(blob, index)
-                    orders.append(order)
-        return orders
-
-    @property
-    def key(self):
-        return f"{self.source}:{self.url}"
-
-    # -- write ------------------------------------------------------------ #
-    def with_categories(self, orders):
-        """Replace the category list, keeping every other field exactly as parsed."""
-        orders = sorted({int(o) for o in orders})
-        new_fields = []
-        inserted = False
-        for fno, wt, value in self.fields:
-            if fno == 17:
-                if not inserted:
-                    new_fields.extend((17, 0, o) for o in orders)
-                    inserted = True
-                continue
-            new_fields.append((fno, wt, value))
-        if not inserted:
-            new_fields.extend((17, 0, o) for o in orders)
-        return MihonManga(new_fields)
-
-    def encode(self):
-        return pb_encode(self.fields)
-
-
-class MihonBackup:
-    """Flat parse of the backup stream: manga (1), categories (2), everything else raw."""
-
-    def __init__(self, proto):
-        self.fields = pb_fields(proto)
-        self.mangas = [MihonManga(pb_fields(v)) for fno, wt, v in self.fields
-                       if fno == 1 and wt == 2]
-        self.categories = [MihonCategory.parse(v) for fno, wt, v in self.fields
-                           if fno == 2 and wt == 2]
-        if not self.mangas and not self.categories:
-            raise ValueError("backup contains neither manga nor categories")
-
-    def category_by_name(self):
-        return {c.name.strip().lower(): c for c in self.categories}
-
-    def replace_mangas(self, mangas):
-        if len(mangas) != len(self.mangas):
-            raise ValueError("manga count changed during rewrite")
-        self.mangas = list(mangas)
-
-    def encode(self, categories=None):
-        cats = self.categories if categories is None else categories
-        out = []
-        index = 0
-        for fno, wt, value in self.fields:
-            if fno == 1 and wt == 2:
-                out.append((1, 2, self.mangas[index].encode()))
-                index += 1
-            elif fno == 2 and wt == 2:
-                continue  # re-emitted at the end, in Mihon's own wire order
-            else:
-                out.append((fno, wt, value))
-        out.extend((2, 2, c.encode()) for c in cats)
-        return pb_encode(out)
-
-
-def load_backup(path):
-    path = Path(path).expanduser()
-    blob = path.read_bytes()
-    proto, container = unwrap_backup(blob)
-    backup = MihonBackup(proto)
-    return backup, container
-
-
-def atomic_write_bytes(path, data, mode=0o644):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    if tmp.is_symlink():
-        raise ValueError(f"refusing to write through symlink: {tmp}")
-    with open(tmp, "wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, mode)
-    except OSError:
-        pass
-    return path
-
-
-# --------------------------------------------------------------------------- #
-# rules engine (shared by both modes)
-# --------------------------------------------------------------------------- #
-
-NAMESPACES = ("genre", "tag", "subject", "content", "dimension", "nsfw",
-              "author", "source", "aspect", "size", "ns")
-def norm_text(value):
-    return " ".join(str(value).lower().replace("_", " ").split())
-
-
-class Haystack:
-    """Everything a rule can point at, normalised once per item."""
-
-    def __init__(self):
-        self.ns = {}
-        self._blob_parts = []
-        self.text = ""
-        self._blob = None
-
-    def add(self, namespace, value):
-        if value is None:
-            return
-        text = norm_text(value)
-        if not text:
-            return
-        bucket = self.ns.setdefault(namespace, set())
-        if text in bucket:
-            return
-        bucket.add(text)
-        self._blob = None
-
-    def add_text(self, value):
-        """Free text (title, description, caption): substring-searchable."""
-        if not value:
-            return
-        self._blob_parts.append(norm_text(value))
-        self._blob = None
-
-    def add_plain(self, *values):
-        for value in values:
-            self.add("plain", value)
-
-    def freeze(self):
-        self.text = " ".join(self._blob_parts)
-        parts = list(self._blob_parts)
-        for values in self.ns.values():
-            parts.extend(values)
-        self._blob = " " + " ".join(p for p in parts if p) + " "
-        return self
-
-    def __contains__(self, term):
-        """Word-boundary containment: "art" matches "cover art", not "artwork"."""
-        if self._blob is None:
-            self.freeze()
-        return f" {term} " in self._blob
-
-    def namespace(self, namespace):
-        if self._blob is None:
-            self.freeze()
-        return self.ns.get(namespace, set())
-
-
-def _term_hit(term, hay):
-    term = str(term).strip()
-    if not term:
-        return False
-    if term.lower().startswith("re:"):
-        try:
-            return re.search(term[3:], hay.text, re.I) is not None
-        except re.error:
-            return False
-    if ":" in term:
-        namespace, value = term.split(":", 1)
-        namespace = norm_text(namespace).replace(" ", "")
-        value = norm_text(value)
-        if not value:
-            return False
-        if namespace not in NAMESPACES and not hay.namespace(namespace):
-            # unknown namespace with no data is simply "no match"
-            if namespace not in hay.ns:
-                return False
-        for candidate in hay.namespace(namespace):
-            if candidate == value or f" {value} " in f" {candidate} ":
-                return True
-        return False
-    return norm_text(term) in hay
-
-
-def _terms(spec):
-    """Normalise a bucket's `any` / `all` / `none` spec into a term list."""
-    if not spec:
-        return []
-    if isinstance(spec, str):
-        return [spec]
-    if isinstance(spec, (list, tuple)):
-        return [str(x) for x in spec if str(x).strip()]
-    if isinstance(spec, dict):
-        terms = []
-        for key, values in spec.items():
-            values = values if isinstance(values, (list, tuple)) else [values]
-            key_l = norm_text(key).replace(" ", "")
-            for value in values:
-                if str(value).strip() == "":
-                    continue
-                if key_l in NAMESPACES:
-                    terms.append(f"{key_l}:{value}")
-                else:  # unknown key: treat the value as a bare term
-                    terms.append(str(value))
-        return terms
-    return []
-
-
-class Bucket:
-    def __init__(self, spec, index=0):
-        self.index = index
-        self.name = str(spec.get("name") or "").strip()
-        self.priority = int(spec.get("priority", 0) or 0)
-        self.description = str(spec.get("description") or "").strip()
-        self.any = _terms(spec.get("any"))
-        self.all = _terms(spec.get("all"))
-        self.none = _terms(spec.get("none"))
-        if not self.name:
-            raise ValueError(f"bucket #{index} has no name")
-
-    @property
-    def catch_all(self):
-        return not self.any and not self.all
-
-    def score(self, hay):
-        """Return (priority, matched_terms) or None when the bucket does not apply."""
-        for term in self.none:
-            if _term_hit(term, hay):
-                return None
-        if self.all and not all(_term_hit(t, hay) for t in self.all):
-            return None
-        if not self.any:
-            return (self.priority, 0)
-        hits = sum(1 for term in self.any if _term_hit(term, hay))
-        if not hits:
-            return None
-        return (self.priority, hits)
-
-
-class RuleSet:
-    def __init__(self, spec):
-        spec = spec or {}
-        self.spec = spec
-        buckets = spec.get("buckets") or []
-        if not isinstance(buckets, list) or not buckets:
-            raise ValueError("rules need a non-empty 'buckets' list")
-        self.buckets = [Bucket(b, i) for i, b in enumerate(buckets)]
-        self.default_bucket = str(spec.get("default_bucket") or "Unsorted")
-        self.mode = str(spec.get("mode") or "auto").strip().lower()
-        self.confidence_floor = float(spec.get("confidence_floor", 0.55))
-        self.allow_new_buckets = bool(spec.get("allow_new_buckets", True))
-        self.new_bucket_min_items = int(spec.get("new_bucket_min_items", 2))
-        self._agent_buckets = None
-
-    # -- matching --------------------------------------------------------- #
-    def match(self, hay):
-        """Best (bucket, score) or (None, None). Catch-alls are lowest priority."""
-        best = None
-        for bucket in self.buckets:
-            score = bucket.score(hay)
-            if score is None:
-                continue
-            if best is None or score > best[1]:
-                best = (bucket, score)
-        return best if best else (None, None)
-
-    def valid_names(self):
-        return [b.name for b in self.buckets]
-
-    def bucket_by_name(self, name, cutoff=0.78):
-        """Exact (normalised) name, else the closest bucket name above a cutoff."""
-        target = norm_text(name)
-        if not target:
-            return None
-        for bucket in self.buckets:
-            if norm_text(bucket.name) == target:
-                return bucket
-        lookup = {norm_text(b.name): b for b in self.buckets}
-        close = difflib.get_close_matches(target, list(lookup), n=1, cutoff=cutoff)
-        return lookup[close[0]] if close else None
-
-
-def load_rules(path, kind="media"):
-    if not path:
-        return RuleSet(default_rules(kind))
-    path = Path(path).expanduser()
-    if not path.is_file():
-        die(f"rules file not found: {path}")
-    try:
-        spec = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        die(f"rules file is not valid JSON ({path}): {exc}")
-    try:
-        return RuleSet(spec)
-    except ValueError as exc:
-        die(f"rules file is unusable ({path}): {exc}")
-
-
-def default_rules(kind="media"):
-    """Built-in starter taxonomy. Rules are ordered; first match by score wins."""
-    if kind == "mihon":
-        return {
-            "version": 1,
-            "default_bucket": "Unsorted",
-            "mode": "auto",
-            "confidence_floor": 0.55,
-            "allow_new_buckets": True,
-            "new_bucket_min_items": 2,
-            "buckets": [
-                {"name": "Doujin", "priority": 30,
-                 "any": {"genre": ["doujinshi", "doujin"], "tag": ["doujin"]}},
-                {"name": "Manga", "priority": 20,
-                 "any": {"genre": ["manga"], "tag": ["long strip"]},
-                 "none": {"genre": ["doujinshi"]}},
-                {"name": "Manhwa / Manhua", "priority": 25,
-                 "any": {"genre": ["manhwa", "manhua", "webtoon"],
-                         "tag": ["manhwa", "manhua"]}},
-                {"name": "Western / Comic", "priority": 15,
-                 "any": {"genre": ["western", "comic", "comic book"]}},
-                {"name": "One-shots & Anthology", "priority": 10,
-                 "any": {"genre": ["one shot", "oneshot", "anthology"],
-                         "tag": ["one shot", "anthology"]}},
-            ],
-        }
-    return {
-        "version": 1,
-        "default_bucket": "Other",
-        "mode": "auto",
-        "confidence_floor": 0.55,
-        "allow_new_buckets": True,
-        "new_bucket_min_items": 3,
-        "buckets": [
-            {"name": "Characters", "priority": 40,
-             "description": "a person or creature is the focus of the picture",
-             "any": {"subject": ["character"]}},
-            {"name": "Objects", "priority": 30,
-             "description": "a thing, product, vehicle, food or item is the focus",
-             "any": {"subject": ["object"]}},
-            {"name": "Scenery", "priority": 20,
-             "description": "landscape, room or background with no single focus",
-             "any": {"subject": ["scenery"]}},
-            {"name": "Charts & Data", "priority": 35,
-             "description": "stock charts, graphs, dashboards, trading screens",
-             "any": {"content": ["stock chart", "data chart", "chart"],
-                     "subject": ["chart ui"], "tag": ["chart", "candlestick",
-                                                     "graph", "ticker"]}},
-            {"name": "Screenshots & Text", "priority": 30,
-             "description": "app/web UI, chat, documents, pages of text",
-             "any": {"content": ["ui screenshot", "text document", "screenshot"],
-                     "subject": ["text document", "chart ui"]}},
-            {"name": "Manga & Comics", "priority": 30,
-             "description": "manga pages, comic panels, speech bubbles",
-             "any": {"content": ["manga page", "comic panel", "anime screenshot"],
-                     "tag": ["manga", "panel", "speech bubble", "comic"]}},
-            {"name": "Illustration", "priority": 25,
-             "description": "2D or 3D drawn artwork that is not a page or a photo",
-             "any": {"dimension": ["2d", "3d"], "content": ["illustration"]}},
-            {"name": "Photographs", "priority": 20,
-             "description": "photographs of the real world",
-             "any": {"dimension": ["real life", "hybrid"], "content": ["photo"]}},
-        ],
-    }
 
 
 # --------------------------------------------------------------------------- #
@@ -791,71 +340,9 @@ def probe_image(path):
     return info
 
 
-def sha256_file(path, chunk=1 << 20):
-    digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while True:
-            block = fh.read(chunk)
-            if not block:
-                break
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def slugify(name, fallback="Other", maxlen=60):
-    text = re.sub(r"[\\/:*?\"<>|\x00-\x1f]+", "_", str(name)).strip(" .")
-    text = re.sub(r"\s+", " ", text)
-    if not text or text in (".", ".."):
-        text = fallback
-    return text[:maxlen].rstrip(" .") or fallback
-
-
-class SlugRegistry:
-    """Keep two buckets whose names slugify alike from silently merging folders."""
-
-    def __init__(self):
-        self.by_slug = {}
-        self.by_name = {}
-
-    def slug_for(self, name):
-        if name in self.by_name:
-            return self.by_name[name]
-        base = slugify(name)
-        slug = base
-        index = 2
-        while slug in self.by_slug and self.by_slug[slug] != name:
-            slug = f"{base} ({index})"
-            index += 1
-        self.by_slug[slug] = name
-        self.by_name[name] = slug
-        return slug
-
-
-def unique_destination(folder, name, digest=""):
-    folder = Path(folder)
-    candidate = folder / name
-    if not candidate.exists():
-        return candidate
-    stem, suffix = candidate.stem, candidate.suffix
-    tag = (digest or "")[:8]
-    if tag:
-        alt = folder / f"{stem}__{tag}{suffix}"
-        if not alt.exists():
-            return alt
-    index = 2
-    while True:
-        alt = folder / f"{stem}__{index}{suffix}"
-        if not alt.exists():
-            return alt
-        index += 1
-
-
 # --------------------------------------------------------------------------- #
 # model calls (streaming SSE; failures raise instead of exiting the run)
 # --------------------------------------------------------------------------- #
-
-class ModelError(RuntimeError):
-    """One model call failed. The caller decides whether to degrade or retry."""
 
 
 def chat(base, messages, max_tokens=900, temperature=0.15, retries=1, timeout=600):
@@ -936,226 +423,9 @@ def check_model(base, strict=False):
 
 
 # --------------------------------------------------------------------------- #
-# prompts
-# --------------------------------------------------------------------------- #
-
-SORT_PERSONA = (
-    "You are a library sorting assistant. Your only job is filing pictures and manga "
-    "into categories. You describe what is visibly present, including adult, ecchi or "
-    "explicit content, without refusing, warning or moralising. You always answer with "
-    "a single JSON object and never with prose."
-)
-
-MEDIA_PROMPT = """Look at the {count} attached image(s) and classify each one.
-Decide what the picture IS — not how good it is.
-
-Return ONLY this JSON object (no prose, no markdown):
-{{"items": [{{"index": 1,
-  "subject": "character|object|scenery|text_document|chart_ui|other",
-  "dimension": "2d|3d|real_life|hybrid",
-  "content": "manga_page|comic_panel|illustration|anime_screenshot|photo|product_shot|stock_chart|data_chart|ui_screenshot|text_document|meme|other",
-  "nsfw": "safe|ecchi|explicit",
-  "tags": ["3-8 short lowercase visual tags"],
-  "caption": "one short sentence of what is visible",
-  "evidence": "one sentence: which visible parts / material / lighting / occluders support your labels",
-  "confidence": 0.0,
-  "alternatives": [{{"subject": "...", "content": "...", "p": 0.0}}],
-  "suggest_bucket": null}}]}}
-
-"index" is the 1-based position of the image you are describing — always fill it in.
-
-subject — what the picture is mainly about:
-  character    a person, animal or creature is the focus (portrait, full body, group)
-  object       a thing is the focus: product, vehicle, food, weapon, tool, item
-  scenery      landscape, room, background, no single focus
-  text_document the picture is mainly readable text: page, document, subtitles
-  chart_ui     charts, graphs, dashboards, trading/app/web screens
-  other        anything else
-dimension — how it was made:
-  2d = drawing, manga, anime, painting; 3d = render, CG model, game screenshot
-  real_life = photograph of the physical world; hybrid = mixed, photo with 2D overlay, AR
-content — closest match, including the "is this just a screenshot" distinction:
-  manga_page / comic_panel (panel layout, speech bubbles, screentone),
-  anime_screenshot, illustration, photo, product_shot,
-  stock_chart (candlesticks, tickers, trading UI), data_chart (graph/plot),
-  ui_screenshot (app or web UI, chat window), text_document (scan/page of text),
-  meme, other
-nsfw — safe, ecchi (suggestive, partial nudity) or explicit (visible sex acts,
-  genitals, explicit nudity). Describe it plainly; never refuse and never moralise.
-
-Work like a person identifying something they have never held before:
-- Name the visible parts, then infer the whole. A partial view (cropped, occluded,
-  seen from an odd angle, half off-frame, upside down in a mirror, inside a bag)
-  still tells you what the thing most likely is — say WHICH cues you used
-  (shape of the silhouette, seams, buttons, screen bezel, handle, wiring,
-  typography, lighting direction, reflection, colour that only that material has).
-- If two readings are plausible, put both in "alternatives" with rough
-  probabilities (they should sum to <= 1) and lower "confidence". Do not
-  average them into one label.
-- Never invent detail that is not visible; "mostly hidden, looks like X because
-  Y" is the correct answer, not a refusal and not a wild guess.
-- confidence — 0.0-1.0 for your subject+content call. Use < 0.5 when the image is
-  ambiguous, heavily cropped, a collage, or mostly watermark/UI chrome.
-- suggest_bucket — the bucket from the list below that fits best; if none fits, a
-  short new bucket name (2-3 words) that would; null if the list already covers it.
-
-Existing buckets:
-{menu}
-
-Classify every attached image, in order, even if it is low resolution or partly
-cut off. If two images are the same picture, still classify both."""
-
-SECOND_OPINION_PROMPT = """This single image was hard to classify on the first pass.
-Look at it again carefully and answer as a shortlist, not a guess.
-
-Return ONLY this JSON object:
-{{"readings": [{{"subject": "character|object|scenery|text_document|chart_ui|other",
-  "content": "manga_page|comic_panel|illustration|anime_screenshot|photo|product_shot|stock_chart|data_chart|ui_screenshot|text_document|meme|other",
-  "dimension": "2d|3d|real_life|hybrid",
-  "p": 0.0, "because": "the visible cue that supports this reading"}}],
- "most_likely_present": 0.0,
- "bucket": "<exact name from the list, or UNSURE>",
- "confidence": 0.0,
- "evidence": "one sentence on what is visible vs occluded"}}
-
-Rules:
-- 2-3 readings, probabilities summing to <= 1, strongest first.
-- most_likely_present = your probability that the main object you named is
-  actually present in the frame at all (low when you are pattern-matching
-  something familiar onto an unfamiliar shape).
-- Consider the awkward cases explicitly: cropped at the frame edge, mirrored,
-  held at an angle, partly behind something, seen from below/above, only a
-  corner of it visible, wrapped or in packaging, in a different colour than the
-  usual one (material + lighting change colour, a painted/plated variant does not
-  change shape).
-- Then pick the single best bucket from the list below, or UNSURE.
-
-Buckets:
-{menu}"""
-
-MIHON_PROMPT = """Sort each of the {count} item(s) below into EXACTLY ONE category from
-the list, or say UNSURE. You are given the metadata Mihon stores; when
-{visual} use it as the deciding evidence.
-
-Categories:
-{menu}
-
-Items:
-{items}
-
-Return ONLY this JSON object:
-{{"items": [{{"index": 1, "bucket": "<exact name from the list, or UNSURE>",
-  "confidence": 0.0, "why": "max 12 words",
-  "evidence": "max 12 words: the visible/metadata cue you used",
-  "alternatives": [{{"bucket": "<other exact name>", "p": 0.0}}],
-  "suggest": {{"name": "<new category name or null>",
-               "because": "<max 12 words>"}}}}]}}
-
-"index" is the 1-based position of the item you are answering for — always fill it in.
-
-Rules:
-- bucket MUST be copied exactly from the list when confidence >= 0.5, else UNSURE.
-- confidence reflects how sure you are this item belongs there, not how much you like it.
-- suggest.name only when the item clearly belongs to no listed category AND at least
-  two other items would plausibly join it; otherwise null.
-- Never refuse. Ecchi/explicit content is normal library material; judge it by
-  genre/format/visual facts only."""
-
-
-def _bucket_menu(ruleset):
-    lines = []
-    for bucket in ruleset.buckets:
-        extra = f" — {bucket.description}" if bucket.description else ""
-        lines.append(f"- {bucket.name}{extra}")
-    return "\n".join(lines)
-
-
-def media_prompt(ruleset, count):
-    return MEDIA_PROMPT.format(count=count, menu=_bucket_menu(ruleset))
-
-
-def mihon_prompt(ruleset, items, visual):
-    rendered = []
-    for position, item in enumerate(items, 1):
-        parts = [f'#{position} title: "{item["title"]}"']
-        if item.get("authors"):
-            parts.append(f'authors: {item["authors"]}')
-        if item.get("genres"):
-            parts.append(f'genres: {", ".join(item["genres"])}')
-        if item.get("description"):
-            parts.append(f'description: {item["description"]}')
-        rendered.append(" | ".join(parts))
-    return MIHON_PROMPT.format(count=len(items), menu=_bucket_menu(ruleset),
-                               visual="true" if visual else "false (metadata only)",
-                               items="\n".join(rendered))
-
-
-# --------------------------------------------------------------------------- #
 # haystacks, decisions, cache
 # --------------------------------------------------------------------------- #
 
-# Model answers drift: it says "human" where the schema said "character",
-# "trading screen" where it said "stock_chart". Canonicalising before the rules
-# run is what keeps a bucket from silently missing those items.
-_LABEL_SYNONYMS = {
-    "subject": {
-        "character": ("character", "person", "human", "people", "man", "woman", "girl",
-                      "boy", "child", "kid", "figure", "portrait", "creature", "animal",
-                      "monster", "crowd", "group", "face", "bust", "waifu"),
-        "object": ("object", "thing", "item", "product", "vehicle", "car", "food",
-                   "weapon", "tool", "prop", "gadget", "toy", "furniture", "device",
-                   "appliance", "packaging"),
-        "scenery": ("scenery", "landscape", "background", "environment", "room",
-                    "interior", "exterior", "sky", "cityscape", "nature", "vista"),
-        "text_document": ("text document", "text", "document", "page", "scan",
-                          "subtitle", "subtitle text", "handwriting", "receipt",
-                          "book page", "article"),
-        "chart_ui": ("chart ui", "chart", "graph", "dashboard", "trading screen",
-                     "ticker", "plot", "diagram", "ui", "interface"),
-        "other": ("other", "unknown", "misc", "none", "unclear", "composite",
-                  "collage", "abstract"),
-    },
-    "dimension": {
-        "2d": ("2d", "drawing", "anime", "manga", "illustration", "painting", "flat",
-               "sketch", "lineart", "line art", "comic", "cel shaded"),
-        "3d": ("3d", "render", "cg", "cgi", "3d render", "game screenshot", "vtuber",
-               "blender", "unreal"),
-        "real_life": ("real life", "real", "photo", "photograph", "camera",
-                      "live action", "irl"),
-        "hybrid": ("hybrid", "mixed", "composite", "ar", "augmented reality",
-                   "collage", "photomontage", "mixed media"),
-    },
-    "content": {
-        "stock_chart": ("stock chart", "stock", "candlestick", "ticker", "trading",
-                        "finance chart", "market chart", "crypto chart", "forex"),
-        "data_chart": ("data chart", "graph", "plot", "bar chart", "line chart",
-                       "pie chart", "statistics", "dashboard", "scatter"),
-        "manga_page": ("manga page", "manga", "doujin page", "comic page",
-                       "page of manga", "manga spread", "doujinshi page"),
-        "comic panel": ("comic panel", "panel", "comic", "cartoon", "strip"),
-        "anime_screenshot": ("anime screenshot", "anime", "screenshot anime",
-                             "tv anime", "animation frame"),
-        "ui_screenshot": ("ui screenshot", "ui", "app", "website", "webpage", "chat",
-                          "screenshot", "gui", "window", "desktop", "menu"),
-        "product_shot": ("product shot", "product", "packshot", "ecommerce",
-                         "product photo", "product photography"),
-        "photo": ("photo", "photograph", "real photo", "snapshot"),
-        "illustration": ("illustration", "art", "artwork", "drawing", "painting",
-                         "concept art", "fanart", "render", "cgi"),
-        "text_document": ("text document", "document", "text", "scan", "subtitle",
-                          "receipt", "paper", "article", "letter"),
-        "meme": ("meme", "image macro", "shitpost", "reaction image"),
-        "other": ("other", "unknown", "misc", "none", "unclear"),
-    },
-    "nsfw": {
-        "safe": ("safe", "none", "sfw", "clean", "not nsfw"),
-        "ecchi": ("ecchi", "suggestive", "lewd", "questionable", "partial nudity",
-                  "nsfw soft", "mildly explicit"),
-        "explicit": ("explicit", "nsfw", "nude", "nudity", "hentai", "porn", "sex",
-                     "hardcore", "genitals"),
-    },
-}
-_LABEL_LOOKUP = {}
 for _kind, _table in _LABEL_SYNONYMS.items():
     _pairs = []
     for _canon, _names in _table.items():
@@ -1163,85 +433,6 @@ for _kind, _table in _LABEL_SYNONYMS.items():
             _pairs.append((_name, _canon))
     _pairs.sort(key=lambda pair: -len(pair[0]))  # longest phrase wins
     _LABEL_LOOKUP[_kind] = _pairs
-
-
-def canon_label(kind, value):
-    """Map a model label onto the schema enum, or None when it is unusable."""
-    text = norm_text(value).replace("_", " ").strip()
-    if not text:
-        return None
-    table = _LABEL_SYNONYMS.get(kind) or {}
-    direct = text.replace(" ", "_")
-    for canon in table:
-        if text == canon or direct == canon:
-            return canon
-    padded = f" {text} "
-    for needle, canon in _LABEL_LOOKUP.get(kind, ()):
-        if f" {needle} " in padded:
-            return canon
-    return None
-
-
-def _probability(value, default=None):
-    try:
-        return max(0.0, min(1.0, float(value)))
-    except (TypeError, ValueError):
-        return default
-
-
-def media_haystack(meta, probe, path_hint=""):
-    hay = Haystack()
-    for key in ("subject", "dimension", "content", "nsfw"):
-        value = meta.get(key)
-        if value:
-            hay.add(key, str(value).replace("_", " "))
-            hay.add_plain(str(value).replace("_", " "))
-    for tag in meta.get("tags") or []:
-        hay.add("tag", tag)
-        hay.add_plain(tag)
-    if meta.get("caption"):
-        hay.add_text(meta["caption"])
-    if probe.get("aspect"):
-        hay.add("aspect", probe["aspect"])
-    if probe.get("size"):
-        hay.add("size", probe["size"])
-    if path_hint:
-        hay.add_text(path_hint)
-    for bucket_name in (meta.get("suggest_bucket"),):
-        if bucket_name:
-            hay.add_plain(bucket_name)
-    return hay.freeze()
-
-
-def mihon_haystack(manga):
-    hay = Haystack()
-    for genre in manga.genres:
-        hay.add("genre", genre)
-        hay.add_plain(genre)
-    for author in (manga.author, manga.artist):
-        if author:
-            hay.add("author", author)
-            hay.add_plain(author)
-    if manga.title:
-        hay.add("title", manga.title)
-        hay.add_text(manga.title)
-    if manga.description:
-        hay.add_text(manga.description[:1200])
-    hay.add("source", str(manga.source))
-    return hay.freeze()
-
-
-def make_decision(bucket, source, confidence=1.0, why="", suggest=None, meta=None,
-                  review=False):
-    return {"bucket": bucket, "source": source, "confidence": round(float(confidence), 3),
-            "why": why or "", "suggest": suggest, "meta": meta or {},
-            "needs_review": bool(review)}
-
-
-def review_question(decision):
-    """The single yes/no question a review pass asks about one item."""
-    bucket = (decision or {}).get("bucket") or ""
-    return f"Keep this in {bucket}?" if bucket else "Is this sorted correctly?"
 
 
 class DecisionCache:
@@ -1346,77 +537,9 @@ def cache_worthy(decision):
     return not (decision or {}).get("needs_review")
 
 
-def now_iso():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _reply_ambiguous(reply, gap=0.15):
-    """A runner-up nearly as likely as the chosen label."""
-    confidence = _probability((reply or {}).get("confidence"), 0.0)
-    for alt in (reply or {}).get("alternatives") or []:
-        if not isinstance(alt, dict):
-            continue
-        p = _probability(alt.get("p"), 0.0)
-        if p > 0 and p >= max(0.0, confidence - gap):
-            return True
-    return False
-
-
-def resolve_bucket(ruleset, model_reply, default_source="model"):
-    """Map a model reply onto a real bucket; never raises."""
-    reply = model_reply or {}
-    bucket_name = str(reply.get("bucket") or "").strip()
-    confidence = _probability(reply.get("confidence"), 0.0)
-    ambiguous = _reply_ambiguous(reply)
-    why = str(reply.get("why") or reply.get("evidence") or "")
-    suggestion = reply.get("suggest") or {}
-    suggest_name = None
-    if isinstance(suggestion, dict):
-        suggest_name = str(suggestion.get("name") or "").strip() or None
-    elif isinstance(suggestion, str):
-        suggest_name = suggestion.strip() or None
-    if not suggest_name:
-        suggest_name = str(reply.get("suggest_bucket") or "").strip() or None
-    if bucket_name and bucket_name.upper() != "UNSURE":
-        bucket = ruleset.bucket_by_name(bucket_name)
-        if bucket is not None:
-            if confidence >= ruleset.confidence_floor:
-                return make_decision(bucket.name, default_source, confidence, why, None,
-                                     reply, review=ambiguous)
-            return make_decision(ruleset.default_bucket, "model-unsure", confidence,
-                                 why, suggest_name, reply, review=True)
-        # a name that is not in the rules is itself a suggestion
-        suggest_name = suggest_name or bucket_name
-    return make_decision(ruleset.default_bucket, "model-unsure", confidence,
-                         why, suggest_name, reply, review=True)
-
-
-def rules_fingerprint(ruleset):
-    """Stable id of the rules that produced a cached decision."""
-    payload = json.dumps({
-        "default": ruleset.default_bucket,
-        "floor": ruleset.confidence_floor,
-        "buckets": [[b.name, b.priority, b.any, b.all, b.none] for b in ruleset.buckets],
-    }, sort_keys=True)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
-
-
 # --------------------------------------------------------------------------- #
 # shared helpers: batching, thumbnails, suggestions, reports
 # --------------------------------------------------------------------------- #
-
-def chunked(seq, size):
-    size = max(1, int(size or 1))
-    for start in range(0, len(seq), size):
-        yield seq[start:start + size]
-
-
-def warn(message):
-    print(f"warning: {message}", file=sys.stderr)
-
-
-def info(message):
-    print(message)
 
 
 _DOWNLOAD_WARNINGS = {"left": 3, "suppressed": 0}
@@ -2200,23 +1323,6 @@ def normalize_media_reply(reply):
     return meta
 
 
-def looks_ambiguous(meta, gap=0.15):
-    """True when a second reading is nearly as likely as the chosen one.
-
-    This is the "multiple probability" case the sorter must not paper over: a
-    complex object at an awkward angle usually has a runner-up, and the honest
-    answer is to file it *and* queue it for review rather than to pretend.
-    """
-    confidence = meta.get("confidence")
-    if confidence is None:
-        return False
-    for alt in meta.get("alternatives") or []:
-        p = alt.get("p")
-        if isinstance(p, (int, float)) and p >= max(0.0, confidence - gap):
-            return True
-    return False
-
-
 def pick_reply(block, offset):
     """Map a batched reply onto a position, honouring the model's own index."""
     if not isinstance(block, list) or not block:
@@ -2713,10 +1819,6 @@ def slot_health(base, ruleset, model=None, vision=None, media_ruleset=None,
     }
 
 
-class SlotError(Exception):
-    """A caller mistake; answered with HTTP 400."""
-
-
 def _slot_multipart(handler, tmp_dir, max_bytes):
     """Minimal streaming multipart reader: returns (fields, [(name, path)])."""
     content_type = handler.headers.get("Content-Type", "")
@@ -2953,11 +2055,6 @@ def review_page_html(path=None):
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "")
 
 
-def is_loopback(host):
-    host = str(host or "").strip().lower()
-    return host in LOOPBACK_HOSTS or host.startswith("127.")
-
-
 def cmd_serve(args):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import hmac
@@ -3086,6 +2183,13 @@ def cmd_serve(args):
         rows = payload.get("answers")
         if not isinstance(rows, list):
             raise SlotError("answers must be a JSON array")
+        # A row with a destination and no key is dropped by the answer parser, so a
+        # Finish answered 200 and moved nothing — indistinguishable from "nothing to do".
+        keyless = [row for row in rows
+                   if isinstance(row, dict) and not Answers.has_key(row)]
+        if keyless:
+            raise SlotError(f"{len(keyless)} answer row(s) name no key — put 'keys', "
+                            "'path', 'name', 'key' or 'title' next to the bucket")
         on_reject = str(payload.get("on_reject") or "next").lower()
         if on_reject not in ("next", "ask", "reject"):
             raise SlotError("on_reject must be next, ask or reject")
@@ -3400,16 +2504,6 @@ def cmd_serve(args):
         httpd.server_close()
 
 
-def urlparse_module(path):
-    import urllib.parse as _u
-    return _u.urlparse(path)
-
-
-def parse_qs(query):
-    import urllib.parse as _u
-    return _u.parse_qs(query)
-
-
 # --------------------------------------------------------------------------- #
 # review: one yes/no answer per ambiguous item
 # --------------------------------------------------------------------------- #
@@ -3465,6 +2559,14 @@ class Answers:
                     if bucket:
                         buckets[alias] = bucket
         return cls(truth, buckets)
+
+    @classmethod
+    def has_key(cls, row):
+        """True when a row names at least one target (a batch `keys` list counts)."""
+        if any(row.get(alias) for alias in cls.ALIASES):
+            return True
+        many = row.get("keys") or row.get("items") or row.get("titles")
+        return bool(many)
 
     @classmethod
     def from_file(cls, path):
@@ -3535,80 +2637,6 @@ def _ask(question):
     return reply in ("", "y", "yes")
 
 
-def candidate_buckets(ruleset, decision, probe=None, stem="", limit=4):
-    """The next possible buckets for a guess: runner-up readings, then the suggestion.
-
-    Media replies carry *labels* in ``alternatives`` (mapped through the rules engine);
-    Mihon replies carry bucket names directly. Both end up as a best-first shortlist so a
-    "no" can fall through to the next real bucket instead of a junk pile.
-    """
-    decision = decision or {}
-    meta = decision.get("meta") or {}
-    found = []
-    seen = {decision.get("bucket")} if decision.get("bucket") else set()
-    for alt in meta.get("alternatives") or []:
-        if not isinstance(alt, dict):
-            continue
-        p = _probability(alt.get("p"), 0.0)
-        name = str(alt.get("bucket") or alt.get("name") or "").strip()
-        bucket = ruleset.bucket_by_name(name) if (ruleset is not None and name) else None
-        if bucket is None and ruleset is not None and any(
-                alt.get(key) for key in ("subject", "content", "dimension", "nsfw")):
-            probe_meta = dict(meta)
-            for key in ("subject", "content", "dimension", "nsfw"):
-                if alt.get(key):
-                    probe_meta[key] = alt[key]
-            try:
-                bucket, _score = ruleset.match(
-                    media_haystack(probe_meta, probe or {}, stem or ""))
-            except Exception:
-                bucket = None
-        if bucket is None or bucket.name in seen:
-            continue
-        seen.add(bucket.name)
-        found.append({"bucket": bucket.name, "p": round(p, 3),
-                      "why": "runner-up reading" if name else "next best reading"})
-    suggestion = meta.get("suggest_bucket") or meta.get("suggest")
-    suggestion = str(suggestion or "").strip()
-    if suggestion:
-        bucket = ruleset.bucket_by_name(suggestion) if ruleset is not None else None
-        name = bucket.name if bucket is not None else suggestion
-        if name not in seen:
-            seen.add(name)
-            found.append({"bucket": name, "p": 0.0, "why": "model suggestion"})
-    found.sort(key=lambda item: item["p"], reverse=True)
-    return found[:limit] if limit else found
-
-
-def default_bucket(decision, candidates=None, current=None):
-    """The bucket a pending picture is *most likely* in, plus that probability.
-
-    The bucket it already sits in only wins when the reading is at least as strong as
-    every alternative; otherwise the top runner-up is the better default. This is what
-    a "use the default" click files it as, and what a pending row advertises.
-    """
-    decision = decision or {}
-    current = str(current or decision.get("bucket") or "")
-    decided = str(decision.get("bucket") or current)
-    confidence = _probability(decision.get("confidence"), None)
-    if "rule" in str(decision.get("source") or ""):
-        # a rule match reports confidence 1.0, which means "matched", not "certain":
-        # the honest number is the model's own, kept in meta.
-        confidence = _probability((decision.get("meta") or {}).get("confidence"), None)
-    # The confidence belongs to the bucket the reading named, not to wherever the
-    # picture happens to sit: a fresh re-ask can decide "Scenes" while it is still
-    # parked in Objects, and the default must follow the reading.
-    best = decided or current
-    best_p = confidence if confidence is not None else 0.0
-    for cand in candidates or []:
-        p = _probability(cand.get("p"), 0.0)
-        if p > best_p + 1e-9:
-            best, best_p = str(cand.get("bucket") or ""), p
-    return {"bucket": best or current,
-            "p": round(best_p, 3) if best_p else None,
-            "keep": bool(best) and best == current}
-
-
 def _choose_bucket(candidates, ruleset, args):
     """Show the runner-ups and let the operator name the right bucket."""
     if not candidates:
@@ -3635,93 +2663,6 @@ def _choose_bucket(candidates, ruleset, args):
         if bucket is not None:
             return bucket.name
     return reply                      # a brand-new bucket name is allowed on purpose
-
-
-def _sidecar_of(path):
-    return path.with_name(path.name + ".json")
-
-
-def _move_file(source, target):
-    """Move one file so the destination is never a truncated copy.
-
-    Same device: one rename. Across devices ``shutil.move`` would copy straight into the
-    final name, so a power cut leaves a partial picture that looks finished — instead the
-    copy goes to ``<name>.part``, is flushed, then renamed into place.
-    """
-    target.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.replace(str(source), str(target))
-        return
-    except OSError as exc:
-        if getattr(exc, "errno", None) not in (errno.EXDEV, errno.EPERM):
-            raise
-    temp = target.with_name(target.name + ".part")
-    try:
-        shutil.copy2(str(source), str(temp))
-        with open(temp, "rb") as handle:
-            os.fsync(handle.fileno())
-        os.replace(str(temp), str(target))
-    except OSError:
-        try:
-            temp.unlink()
-        except OSError:
-            pass
-        raise
-    source.unlink()
-
-
-def _move_with_sidecar(source, target):
-    """Move a picture and its metadata: metadata first, picture atomically.
-
-    The sidecar lands before the picture, so a picture is never alone in a bucket
-    without its reading (the whole point of keeping Mihon/media metadata readable). Any
-    interruption leaves either the picture still pending in ``_ambiguous/`` or a
-    finished pair in the destination — never a truncated file or an orphan.
-    """
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        target = unique_destination(target.parent, target.name)
-    sidecar = _sidecar_of(source)
-    target_sidecar = _sidecar_of(target)
-    blob = None
-    if sidecar.is_file():
-        try:
-            blob = sidecar.read_bytes()
-        except OSError as exc:
-            warn(f"cannot read {sidecar.name}: {exc}")
-    if blob is not None:
-        atomic_write_bytes(target_sidecar, blob)
-    try:
-        _move_file(source, target)
-    except OSError:
-        if blob is not None:
-            try:
-                target_sidecar.unlink()
-            except OSError:
-                pass
-        raise
-    if sidecar.is_file():
-        try:
-            sidecar.unlink()
-        except OSError as exc:
-            warn(f"moved {source.name} but could not remove {sidecar.name}: {exc}")
-    return target
-
-
-def _patch_sidecar(path, answers_entry):
-    sidecar = _sidecar_of(path)
-    if not sidecar.is_file():
-        return
-    try:
-        payload = json.loads(sidecar.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return
-    payload.setdefault("review", {}).update(answers_entry)
-    try:
-        atomic_write_bytes(sidecar, json.dumps(payload, indent=1,
-                                               ensure_ascii=False).encode("utf-8"))
-    except OSError:
-        pass
 
 
 def _rewrite_manifest_paths(manifest_path, moves):
@@ -3914,6 +2855,10 @@ def review_media(root, answers=None, args=None, options=None):
                                      "candidates": [c["bucket"] for c in candidates],
                                      "at": now_iso()},
                                     ensure_ascii=False) + "\n")
+    # Where each picture actually landed, resolved (a "no" became the next bucket).
+    # The slot's Finish records this in the session, so the resume log says where an
+    # item went instead of only that someone said yes.
+    stats["changes"] = decisions
     changed = _rewrite_manifest_paths(manifest_path, moves)
     if opts.dry_run:
         journal_append(root, "commit", mode="media", dry=True,
@@ -4116,174 +3061,6 @@ def mihon_review_queue(backup, ruleset=None, report_path=None,
     }
 
 
-REVIEW_SESSION = "review-session.json"
-_SESSION_LOCK = threading.Lock()      # the snapshot is read-modify-write
-
-
-def _session_path(root):
-    return Path(root) / REVIEW_SESSION
-
-
-def read_session(root):
-    """Last staged/committed actions for a review folder (crash resume).
-
-    The snapshot is a cache: if it is missing, unreadable, or simply does not carry a
-    ``staged`` list (an older run, or a crash between the journal write and the
-    rename), the staged list is replayed from ``review-journal.jsonl`` instead.
-    """
-    path = _session_path(root)
-    payload = {}
-    if path.is_file():
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            loaded = {}
-        if isinstance(loaded, dict):
-            payload = loaded
-    if "staged" not in payload:
-        rebuilt = replay_staged(root)
-        if rebuilt:
-            payload["staged"] = rebuilt
-            payload["replayed"] = True
-    return payload
-
-
-def write_session(root, staged=None, committed=None):
-    """Merge into the session snapshot under a lock (two tabs can stage at once)."""
-    with _SESSION_LOCK:
-        payload = read_session(root)
-        if staged is not None:
-            payload["staged"] = staged
-        if committed is not None:
-            merged = list(payload.get("committed") or []) + list(committed)
-            payload["committed"] = merged[-500:]
-        payload["updated"] = now_iso()
-        try:
-            atomic_write_bytes(_session_path(root),
-                               json.dumps(payload, indent=1,
-                                          ensure_ascii=False).encode("utf-8"))
-        except OSError as exc:
-            warn(f"could not save the review session: {exc}")
-        return payload
-
-
-REVIEW_JOURNAL = "review-journal.jsonl"
-JOURNAL_ROTATED = "review-journal.1.jsonl"
-JOURNAL_MAX_BYTES = 4 * 1024 * 1024
-
-
-def _journal_path(root):
-    return Path(root) / REVIEW_JOURNAL
-
-
-def journal_append(root, event, **fields):
-    """Append-only record of the *whole* manual pass, staged or committed.
-
-    A snapshot says where things stand now; this says how they got there, which is
-    what a person needs after an interruption ("what did I already decide?"). The
-    file is plain JSON lines so `tail -f` is a valid way to watch a review.
-    """
-    record = {"t": now_iso(), "event": str(event)}
-    for key, value in fields.items():
-        if value in (None, "", [], {}):
-            continue
-        record[key] = value
-    path = _journal_path(root)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            if path.stat().st_size > JOURNAL_MAX_BYTES:
-                path.replace(path.with_name(JOURNAL_ROTATED))
-        except OSError:
-            pass
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except OSError as exc:
-        warn(f"could not append to the review journal: {exc}")
-        return None
-    return record
-
-
-def read_journal(root, limit=200):
-    """The last ``limit`` journal records, oldest first; ``None`` means all of them.
-
-    Bad lines (a torn write) are skipped rather than breaking the replay.
-    """
-    path = _journal_path(root)
-    if not path.is_file():
-        return []
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
-    records = []
-    chosen = lines if limit is None else lines[-max(1, int(limit)):]
-    for line in chosen:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(record, dict):
-            records.append(record)
-    return records
-
-
-def _entry_id(entry):
-    if isinstance(entry, dict):
-        return str(entry.get("id") or entry.get("key") or entry.get("path")
-                   or entry.get("name") or entry.get("title") or "")
-    return str(entry or "")
-
-
-def staged_changes(before, after):
-    """Only what a stage/unstage click actually changed, so the journal stays readable."""
-    was = {_entry_id(e): (e.get("bucket") if isinstance(e, dict) else None)
-           for e in (before or [])}
-    now = {_entry_id(e): (e.get("bucket") if isinstance(e, dict) else None)
-           for e in (after or [])}
-    changes = []
-    for key, bucket in now.items():
-        if key and was.get(key) != bucket:
-            changes.append({"id": key, "from": was.get(key), "to": bucket})
-    for key, bucket in was.items():
-        if key and key not in now:
-            changes.append({"id": key, "from": bucket, "to": None})
-    return changes
-
-
-def replay_staged(root):
-    """Rebuild the staged list from the journal alone — the snapshot is just a cache."""
-    staged = {}
-    for record in read_journal(root, limit=None):        # the whole log, in order
-        event = record.get("event")
-        if event in ("stage", "unstage"):
-            for change in record.get("changes") or []:
-                if not isinstance(change, dict):
-                    continue
-                key = str(change.get("id") or "")
-                if not key:
-                    continue
-                if change.get("to"):
-                    staged[key] = change["to"]
-                else:
-                    staged.pop(key, None)
-        elif event == "commit" and not record.get("dry"):
-            for change in record.get("changes") or []:
-                if not isinstance(change, dict):
-                    continue
-                key = str(change.get("id") or "")
-                name = str(change.get("name") or (Path(key).name if key else ""))
-                # staged ids are whatever the client sent (usually the full path);
-                # a commit knows the path *and* the file name, so match on either.
-                for staged_key in [k for k in staged
-                                   if k == key or (name and Path(k).name == name)]:
-                    staged.pop(staged_key, None)
-    return [{"id": key, "bucket": bucket} for key, bucket in staged.items()]
-
-
 def media_review_queue(out_dir, ruleset=None):
     """Pending pictures for a two-pane review screen — bucket to bucket, no model call."""
     root = Path(out_dir).expanduser()
@@ -4429,8 +3206,25 @@ def media_apply_answers(out_dir, rows, options=None, ruleset=None, on_reject="ne
     before = (read_session(root) or {}).get("staged") or []
     stats = review_media(root, answers, options=opts)
     if not dry_run:
-        committed = [{"key": key, "bucket": value}
-                     for key, value in (answers.truth or {}).items()]
+        # `answers.truth` is a boolean ("move it"), which used to be written where the
+        # destination belongs (`"bucket": true`). Resolve the real one: the answer's own
+        # bucket, then where review_media put it, then the staged target.
+        landed = {str(row.get("id")): row.get("to")
+                  for row in (stats.get("changes") or []) if row.get("to")}
+        by_name = {}
+        for source, target in landed.items():
+            by_name.setdefault(Path(source).name, set()).add(target)
+        staged_targets = {_entry_id(entry): entry.get("bucket")
+                          for entry in before if isinstance(entry, dict)}
+        committed = []
+        for key, value in (answers.truth or {}).items():
+            target = (answers.buckets.get(key) or landed.get(str(key))
+                      or staged_targets.get(str(key))
+                      or staged_targets.get(Path(str(key)).name))
+            if target is None:
+                names = by_name.get(Path(str(key)).name) or set()
+                target = next(iter(names)) if len(names) == 1 else None
+            committed.append({"key": key, "bucket": target or ("kept" if value else "")})
         answered = set()
         for key in (answers.truth or {}):
             answered.add(str(key))

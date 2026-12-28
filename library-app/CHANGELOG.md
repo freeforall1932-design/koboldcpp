@@ -3,6 +3,23 @@
 Newest first. The reasoning behind each round lives in `WORKLOG.md`; this file is for skimming and
 for "when did that change?".
 
+## Round 14 — the sorter becomes a package (review #14, stage 1)
+- `sorter.py` (4,908 lines) is now a façade: the protobuf codec, the rules engine + prompts, the
+  session/journal layer and the shared plumbing moved to `library_sorter/{common,protobuf,rules,
+  journal}.py` (1,502 lines); the façade keeps the CLI, the model calls and the flows, at 3,479.
+  Every moved name is re-exported, so `sorter.pb_fields`, `from sorter import …` and the whole suite
+  kept working without a single test edit.
+- The package is `library_sorter/`, not `sorter/`: `sorter.py` is what the Colab cell runs, and a
+  `sorter/` package would collide with it.
+- Four layering tests hold the split (`__all__` resolves, same objects, no duplicated definitions,
+  leaves never import the CLI); the Colab cell downloads the package with its own contents-API call
+  and `check_colab_packages.py` fails if a module is missing from the fallback list.
+- Two findings the live smoke test produced, fixed on the spot: the session's `committed` list stored
+  `"bucket": true` instead of the destination (it now records where a "no" actually landed, from the
+  review's own resolved changes), and a Finish row with no key (`{"id": …}` instead of `keys`) was
+  dropped in silence — it is now a 400 that lists the accepted field names.
+- Tests 116 -> 122.
+
 ## Round 13 — the page becomes a file, the codec stops guessing
 - `web/review.html` replaces the 24 KB string literal in `sorter.py`; the slot re-reads it on mtime,
   `tools/check_review_page.py` validates ids + script syntax (node when present) in CI, and the Colab

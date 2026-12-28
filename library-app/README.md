@@ -170,6 +170,22 @@ python3 sorter.py serve --port 5013 --token '<secret>' --url "$KCPP_URL" \
 # then open http://127.0.0.1:5013/ — the two-pane review page
 ```
 
+### Layout — `sorter.py` is a façade over `library_sorter/`
+
+| Path | Lines | What lives there |
+|---|---|---|
+| `sorter.py` | ~3,500 | the CLI (`build_parser`/`main`/`cmd_*`), model calls, the media + Mihon flows, the HTTP slot, review-page serving |
+| `library_sorter/protobuf.py` | ~350 | protobuf codec, gzip/zip/raw containers, `MihonManga`/`MihonBackup` |
+| `library_sorter/rules.py` | ~700 | buckets, rule matching, prompts, label canonicalisation, ambiguity |
+| `library_sorter/journal.py` | ~180 | `review-session.json` + the append-only `review-journal.jsonl` |
+| `library_sorter/common.py` | ~260 | errors, logging, text/slug helpers, atomic writes, sidecar moves |
+
+The modules are leaves — nothing in `library_sorter/` imports `sorter.py` — and `sorter.py`
+imports every public name back (`sorter.pb_fields`, `sorter.RuleSet`, …), so existing scripts,
+`from sorter import …` and the whole test suite kept working through the split. Four tests in
+`tests/test_sorter.py::TestLayering` hold that contract in place. It is **stage 1** of
+`REVIEW.md` #14: the media, Mihon and slot flows still live in the façade.
+
 ### `mihon` — sort a Mihon/Tachiyomi backup into categories
 
 Input is a normal backup (`.tachibk` = gzipped protobuf; raw `.proto` and a zip holding one
@@ -510,7 +526,7 @@ KV cache scales with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs 
 
 ```bash
 python3 library-app/tests/test_librarian.py   # 63 tests
-python3 library-app/tests/test_sorter.py     # 105 tests
+python3 library-app/tests/test_sorter.py     # 120 tests
 ```
 
 63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
@@ -526,7 +542,7 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
 containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
 7 image-dependent tests skip cleanly without it.
 
-`test_sorter.py` (105 tests, same mock-server approach) covers the protobuf codec (wire order and
+`test_sorter.py` (120 tests, same mock-server approach) covers the protobuf codec (wire order and
 unknown fields), gzip/zip/raw backup containers, category creation + membership merge +
 `favorite` defaulting, report/cache output, `--out == --backup` refusal, dangling-order
 tolerance, the rules engine (priority, tie-break, `all`/`none`, namespaces, `re:` terms, word
@@ -541,7 +557,9 @@ answers dropped when the rules fingerprint changes, unique decision keys for url
 vision-capability refusal, upload downscaling, bucket-folder collisions, learned-rules write-back,
 the `_ambiguous/` + `Needs review` yes/no review loop (media and Mihon) including the
 `next`/`ask`/`reject` fall-through and bucket-by-name answers, and the `serve` HTTP slot
-(health, auth, sort, dry-run, classify, review).
+(health, auth, sort, dry-run, classify, review), and the layering of the split
+(`__all__` re-exports resolve, the façade and `library_sorter/` share the same objects, no moved
+definition is duplicated, and importing the leaves never drags in the CLI).
 
 ## Roadmap
 

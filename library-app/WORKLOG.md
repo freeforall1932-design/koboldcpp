@@ -13,6 +13,9 @@ options and the numbers behind each round. Newest sections are at the bottom.
 7. Log the whole manual pass, not just the commit
 8. Pending items keep their most likely bucket, and the pane can ask again
 9. Exposure guard and a move that cannot leave half a file
+10. Page truth, a Colab cell for the sorter, and a changelog
+11. The page is a file, and the codec no longer guesses
+12. The 4.9 k-line file becomes a package (review #14, stage 1)
 
 # WORKLOG — chronological session log
 
@@ -849,4 +852,74 @@ Tests: 112 -> **113**.
   as a line count from `replay_staged`.
 
 Tests: 113 -> **116**.
+
+## The 4.9 k-line file becomes a package (review #14, stage 1)
+
+`sorter.py` held 4,908 lines and **126 top-level definitions**: the protobuf codec, the rules
+engine, the media flow, the Mihon flow, the HTTP slot and the two-pane page's server side — while
+`manga-picture-upscale/` next door is a properly split package. The review's suggested fix
+(`library-app/sorter/`) cannot work as written: `library-app/sorter.py` *is* the entry point (the
+Colab cell runs `python3 sorter.py serve`), and a package directory shadows it. So the package is
+`library_sorter/` beside the script, and the script stays a **façade**.
+
+**Why blocks, not slices.** A first pass with `ast` showed the topics interleave: `rules` code sat at
+458–713, 942–1244, 1353–1401, 2203–2217 and 3538–3609, because everything added after the first
+review was appended near its caller instead of its family. Cutting line ranges would have gutted the
+file, so the move collected **named AST blocks** (`{"module": {"names": [...], "blocks": [[start,
+end], …]}}`), merging adjacent blocks, and extended each one upward over its own comment lines but
+never over a `# ---- #` section banner.
+
+**What moved (1,502 lines).**
+
+| Module | Lines | Contents |
+|---|---|---|
+| `common.py` | 261 | `ModelError`/`SlotError`, `warn`/`info`/`now_iso`/`chunked`, `atomic_write_bytes`, `sha256_file`, `norm_text`/`slugify`, `SlugRegistry`/`unique_destination`, `_move_file`/`_move_with_sidecar`/`_patch_sidecar`, `is_loopback`, the two `urllib` shims, `LOOPBACK_HOSTS`, `die` |
+| `protobuf.py` | 350 | `_pb_read_varint` … `load_backup`: codec, gzip/zip/raw containers, `MihonCategory`/`MihonManga`/`MihonBackup` |
+| `rules.py` | 709 | `Haystack`, `Bucket`, `RuleSet`, `load_rules`/`default_rules`, the five prompts, `_LABEL_SYNONYMS`, `canon_label`, `*_haystack`, `make_decision`, `resolve_bucket`, `looks_ambiguous`, `candidate_buckets`, `default_bucket`, `rules_fingerprint` |
+| `journal.py` | 182 | `REVIEW_SESSION`/`REVIEW_JOURNAL` + `_SESSION_LOCK`, `read_session`/`write_session`, `journal_append`/`read_journal`/`_entry_id`, `staged_changes`/`replay_staged` |
+
+`sorter.py` went 4,908 → 3,479 and keeps the CLI, `chat`/`check_model`, `DecisionCache`, the media
+and Mihon flows, the slot and `review_page_html`.
+
+**Keeping 116 tests green without editing them.** The tests reach into `sorter.` for
+`pb_fields`, `RuleSet`, `SlugRegistry`, `_move_with_sidecar`, `replay_staged`, the constants… so the
+façade imports every moved name back (`from library_sorter.rules import (Haystack as Haystack, …)`)
+and lists all 88 in `__all__`. That is also what pyflakes needed: this version does not treat a
+redundant alias as a re-export, but `__all__` marks the names as used, so the CI static check stays
+clean without `# noqa` noise.
+
+The four new `TestLayering` tests are the split's own regression net: `__all__` resolves and has no
+duplicates; `sorter.pb_fields is library_sorter.protobuf.pb_fields` (same objects, not copies); an
+`ast` walk of `sorter.py` proves no moved definition was left behind to shadow the module; and a
+subprocess asserts `import library_sorter.*` leaves `"sorter" not in sys.modules` — the leaves must
+never need the CLI.
+
+**Pyflakes did the import bookkeeping.** First run after the move named exactly what each module
+needed (`json` for `_patch_sidecar`, `difflib`/`hashlib` for the rules engine, `die` via `common`)
+and what it did not (`struct`, `zipfile`, `Counter`, the module-level `urllib.parse`). Four orphan
+section banners were left in the façade where code used to be; they were moved to head the modules
+they describe instead of being deleted.
+
+**Colab + CI.** The sorter cell asks the contents API for `library-app/*.py`; it now makes a second
+call for `library-app/library_sorter`, downloads to `{DEST}/library_sorter/`, and the fallback list
+carries all five package files. `check_colab_packages.py` derives the required entries from
+`library_sorter/*.py` on disk, so a new module fails CI until the cell lists it (verified by
+renaming an entry: the check named it and exited 1).
+
+**Two things the live smoke test caught** (both pre-existing, both fixed here because they are
+two lines each and the review log is the point of rounds 5–8):
+
+- `media_apply_answers` wrote the session's `committed` list from `answers.truth` — a **boolean** —
+  so the resume record read `{"key": "hero.png", "bucket": true}`. The move was correct; the log
+  was not. `review_media` now returns its resolved `changes` (`id`/`from`/`to`), and `committed`
+  records the answer's bucket, else where the review put it, else the staged target, else `kept`.
+  Driving the pane by hand is how this surfaced: a "no" landed in `Scenery` and the session said
+  `true`.
+- `Answers.from_rows` reads `path`/`dest`/`src`/`key`/`title`/`name` (or `keys`), so a row shaped
+  `{"id": "hero.png", "bucket": "Scenery"}` — the shape the *staged* entries use — was dropped
+  silently: 200, `asked: 0`, nothing moved, indistinguishable from "nothing to do". It is a 400 now,
+  naming the accepted fields. The page always sent `keys`, so no test noticed; the API doc is wider
+  than the page.
+
+Tests: 116 -> **122**.
 

@@ -161,13 +161,33 @@ check in Python if node is not available in CI).
 
 ## P2 — developer experience
 
-### 14. `sorter.py` is 4,750 lines, `librarian.py` 2,473
+### 14. `sorter.py` is 4,750 lines, `librarian.py` 2,473 — **stage 1 done** (`sorter.py` 3,479 + `library_sorter/` 1,502)
 Largest units: `cmd_serve` 382 lines, `cmd_mihon` 338, `cmd_media` 283, `review_mihon`/`review_media`
 124 each. Everything — protobuf codec, rules engine, media flow, Mihon flow, HTTP slot, HTML — is in
 two files, while `manga-picture-upscale/` is a properly split package.
 
-**Fix:** `library-app/sorter/` package: `protobuf.py`, `rules.py`, `media.py`, `mihon.py`,
-`journal.py`, `slot.py`, `web/`. Mechanical, and it would make #5/#6 obvious instead of hidden.
+**Fix:** a package beside the script (`protobuf.py`, `rules.py`, `media.py`, `mihon.py`,
+`journal.py`, `slot.py`); mechanical, and it would make #5/#6 obvious instead of hidden.
+
+**Stage 1 (done).** The package is `library-app/library_sorter/`, **not** `sorter/`: the script is
+`library-app/sorter.py` and the Colab cell runs `python3 sorter.py serve`, so a `sorter/` package
+would shadow its own entry point. Moved so far — `common.py` (errors, logging, text/slug, atomic
+writes, sidecar moves), `protobuf.py` (codec + `MihonManga`/`MihonBackup`), `rules.py` (buckets,
+matching, prompts, label canonicalisation), `journal.py` (session + journal). The members were not
+contiguous by topic (`rules` blocks sat at 458–713, 942–1244, 1353–1401, 2203–2217, 3538–3609), so the
+move was done on **collected AST blocks** rather than line slices, each block taking its own leading
+comments and leaving the section banners behind (they now head the modules).
+
+`sorter.py` keeps the CLI, `chat`/`check_model`, the flows and the slot, imports every moved name
+back and lists them in `__all__`, so `sorter.pb_fields` / `sorter.RuleSet` / `from sorter import …`
+and all 116 existing tests kept working untouched. `TestLayering` (4 new tests) pins the contract:
+`__all__` resolves and has no duplicates, the façade and the modules share the same objects, nothing
+moved is left duplicated in the script, and `import library_sorter.*` never imports `sorter`.
+
+**Remaining:** `media.py` (`probe_image` → `cmd_media`), `mihon.py` (`update_comicinfo` →
+`cmd_mihon`), `slot.py` (`SlotHandler`, `cmd_serve`, `review_page_html`). Those three are entangled
+with the CLI's `argparse.Namespace` shapes, which is why #6's `ReviewOptions` came first; #12 (the
+`rglob` index) should land with — or after — `media.py`, not before it.
 
 ### 15. No dependency manifest for `library-app`
 No `pyproject.toml` or `requirements.txt`; tests bootstrap with `sys.path.insert(0, parents[1])`;
@@ -243,6 +263,31 @@ length-delimited field, memberships would be dropped on rewrite without a warnin
 
 **Fix:** detect a `(17, 2, …)` field in `MihonBackup.__init__` and refuse (or `warn`) rather than
 silently producing a backup whose categories look empty.
+
+### 23. The resume record says `"bucket": true`, not where the picture went — **fixed**
+`sorter.py` — `media_apply_answers` (~3190).
+
+`committed` was built from `answers.truth`, which is a **boolean** ("move it"), so the session got
+`{"key": "hero.png", "bucket": true}`. The move itself was right — the destination lived in
+`answers.buckets` — but the one file that is supposed to say what happened lost the useful half, and
+a resumed session could only show a count.
+
+**Fix:** `review_media` now returns its resolved `changes` (`id`/`from`/`to`), and `committed`
+records the answer's bucket, else where the review actually moved it, else the staged target, else
+`kept`/`""` — so a "no" that fell through to the runner-up bucket is recorded as that bucket.
+Found by the round-14 live smoke test (`Scenery` after a "no"), fixed with a test
+(`test_committed_records_the_bucket_a_no_landed_in`).
+
+### 24. A Finish that answers nothing looks like a Finish that did nothing — **fixed**
+`sorter.py` — `slot_media_review` (~2181).
+
+`Answers.from_rows` only reads `path`/`dest`/`src`/`key`/`title`/`name` (or a `keys` list), so a row
+shaped like `{"id": "odd.png", "bucket": "Scenes"}` — the natural shape, since *staged* entries use
+`id` — was skipped in silence: HTTP 200, `asked: 0`, `moved: 0`, nothing written. The page sends
+`keys`, so it never hit this, but the API contract in `NHDW_WIRING.md` is wider than the page.
+
+**Fix:** rows that name no key are a `400` with the accepted field names, before anything moves
+(`test_a_row_with_a_bucket_but_no_key_is_refused_not_ignored`).
 
 ---
 

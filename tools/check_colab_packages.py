@@ -102,6 +102,9 @@ def main() -> int:
         # the slot cannot start without these, whatever the contents API returns
         required = [name for name in ("sorter.py", "librarian.py", "web/review.html")
                     if (base / name).is_file()]
+        # ...including the leaf modules behind the facade: they travel as paths
+        required += sorted(f"library_sorter/{path.name}"
+                           for path in (base / "library_sorter").glob("*.py"))
         absent = [name for name in required if name not in fallback]
         if absent:
             problems.append(

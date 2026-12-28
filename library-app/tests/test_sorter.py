@@ -9,6 +9,7 @@ folder flow and resume behaviour are exercised against fixtures in temp dirs.
 
 Run:  python3 library-app/tests/test_sorter.py
 """
+import ast
 import contextlib
 import errno
 import gzip
@@ -16,6 +17,7 @@ import io
 import json
 import os
 import struct
+import subprocess
 import sys
 import importlib.util
 import tempfile
@@ -1727,6 +1729,32 @@ class TestMediaSlot(SorterTest):
         journal = json.loads((out / sorter.REVIEW_SESSION).read_text())
         self.assertEqual(journal["staged"], [])
         self.assertTrue(journal["committed"])
+        # the resume record says *where* it went — it used to store the yes/no instead
+        self.assertIn({"key": "odd.png", "bucket": "Scenes"}, journal["committed"])
+
+    def test_committed_records_the_bucket_a_no_landed_in(self):
+        """A "no" is answered by the runner-up bucket; the session must say which."""
+        out = self.sorted_with_guesses()
+        rules = self.dir / "rules.json"
+        port = self.start(out)
+        self.call_json(port, "/api/media/review",
+                       {"out": str(out), "rules": str(rules),
+                        "answers": [{"keys": ["odd.png"], "answer": "no"}]})
+        session = json.loads((out / sorter.REVIEW_SESSION).read_text())
+        landed = {row["key"]: row["bucket"] for row in session["committed"]}
+        self.assertEqual(landed.get("odd.png"), "Scenes")   # the queue's runner-up
+        self.assertTrue((out / "Scenes" / "odd.png").is_file())
+
+    def test_a_row_with_a_bucket_but_no_key_is_refused_not_ignored(self):
+        """Finish must never look like it did nothing because a row had no id."""
+        out = self.sorted_with_guesses()
+        port = self.start(out)
+        status, _headers, body = self.call_json(
+            port, "/api/media/review",
+            {"out": str(out), "answers": [{"id": "odd.png", "bucket": "Scenes"}]})
+        self.assertEqual(status, 400)
+        self.assertIn("no key",  json.loads(body)["error"])
+        self.assertTrue((out / "Objects" / "_ambiguous" / "odd.png").is_file())
 
     def test_media_routes_need_an_explicit_root(self):
         out = self.sorted_with_guesses()
@@ -2288,6 +2316,65 @@ class TestCliExtras(SorterTest):
             self.run_sorter(["mihon", "--backup", str(path), "--out",
                              str(self.dir / "o.tachibk"), "--mode", "metadata",
                              "--url", self.base, "--require-abliterated"])
+
+
+
+class TestLayering(unittest.TestCase):
+    """`sorter.py` is a facade: the leaf modules own the code, the CLI stays put.
+
+    The split is only worth anything if it keeps working as a split, so these pin the
+    contract a caller relies on (`import sorter; sorter.pb_fields(...)`) and the one the
+    modules rely on (they never import the facade back).
+    """
+
+    def test_the_facade_reexports_every_name_it_moved(self):
+        self.assertEqual(len(sorter.__all__), len(set(sorter.__all__)), "duplicate in __all__")
+        missing = [name for name in sorter.__all__ if not hasattr(sorter, name)]
+        self.assertEqual(missing, [], "listed in __all__ but not importable")
+
+    def test_the_shared_objects_are_the_same_objects(self):
+        import library_sorter.common as common
+        import library_sorter.journal as journal
+        import library_sorter.protobuf as protobuf
+        import library_sorter.rules as rules
+        self.assertIs(sorter.pb_fields, protobuf.pb_fields)
+        self.assertIs(sorter.MihonManga, protobuf.MihonManga)
+        self.assertIs(sorter.RuleSet, rules.RuleSet)
+        self.assertIs(sorter.Haystack, rules.Haystack)
+        self.assertIs(sorter.atomic_write_bytes, common.atomic_write_bytes)
+        self.assertIs(sorter.SlugRegistry, common.SlugRegistry)
+        self.assertEqual(sorter.REVIEW_JOURNAL, journal.REVIEW_JOURNAL)
+        self.assertIs(sorter.read_journal, journal.read_journal)
+        # the retry knob stayed with the model call it throttles, not with the leaves
+        self.assertIs(sorter.chat.__globals__, vars(sorter))
+        self.assertNotIn("RETRY_SLEEP", vars(rules))
+
+    def test_the_moved_definitions_are_no_longer_duplicated_in_the_facade(self):
+        """A copy left behind would shadow the module and drift silently."""
+        tree = ast.parse((Path(__file__).resolve().parents[1] / "sorter.py").read_text())
+        defined = set()
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                defined.add(node.name)
+            elif isinstance(node, ast.Assign):
+                defined.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        still_there = sorted(defined & set(sorter.__all__))
+        self.assertEqual(still_there, [], "these live in library_sorter/ now")
+
+    def test_the_leaf_modules_import_without_the_cli(self):
+        """`library_sorter` must not drag `sorter.py` (argparse, CLI wiring) back in."""
+        script = (
+            "import sys\n"
+            "import library_sorter.common, library_sorter.protobuf\n"
+            "import library_sorter.rules, library_sorter.journal\n"
+            "assert 'sorter' not in sys.modules, 'a leaf module imported the CLI facade'\n"
+            "print('ok')\n"
+        )
+        app_dir = Path(__file__).resolve().parents[1]
+        done = subprocess.run([sys.executable, "-c", script], cwd=app_dir,
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("ok", done.stdout)
 
 
 if __name__ == "__main__":
