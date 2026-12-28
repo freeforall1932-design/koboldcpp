@@ -17,6 +17,7 @@ options and the numbers behind each round. Newest sections are at the bottom.
 11. The page is a file, and the codec no longer guesses
 12. The 4.9 k-line file becomes a package (review #14, stage 1)
 13. Pending defined once, and a finding that did not survive its measurement
+14. One test harness, four tests nobody had written, and a reset that hid a message
 
 # WORKLOG — chronological session log
 
@@ -972,4 +973,43 @@ Verified live on the slot: 4 pending (`Characters`, `Objects`, `Scenery`, plus a
 true `from` bucket.
 
 Tests: 122 -> **128**.
+
+## One test harness, four tests nobody had written, and a reset that hid a message
+
+Round 16 was #20 + #21: the test harness duplication, then the four tests the original review listed
+and nobody had written. The order matters -- the mixin is what makes the tests cheap.
+
+**#20, the mixin.** `TestMediaSlot` used to re-declare `call`, `call_json`, `start_slot` and
+`multipart` as wrappers around `TestSlot`'s, because subclassing a `TestCase` re-runs its tests. A
+`SlotHTTPMixin` is the honest shape: both classes inherit it, neither inherits the other, and the
+wrappers are gone. `start_slot` grew `max_upload_mb` and `extra`, so a test can set a flag without
+building argv by hand -- which is exactly what the two new tests needed.
+
+**#21, re-audited before writing anything.** Of the eight tests on the list, four were already
+covered by later rounds (basename collision, exposure refusal, `_rejected` over HTTP, the
+`--allow-anonymous` warning). The remaining four are now in `TestSlotLimits` and
+`TestJournalResilience`.
+
+**The bug the upload test found.** The first version of the cap test used 1 MiB + 4 KiB against a
+1 MiB cap and passed, because the whole body fits in a socket buffer and the client finishes writing
+before the server closes. Driving the same thing against the live slot with a 3 MiB body produced
+`Broken pipe` in the caller: `_slot_multipart` decided "too big" and returned 400 without reading the
+body, so the unread bytes became a TCP reset. A browser `fetch` reports that as a network error --
+"your body is too big" was unreachable for any upload larger than the socket buffer. Both refusal
+paths (the 4 MiB JSON cap and `--max-upload-mb`) now drain the body up to `DRAIN_CEILING` (64 MiB)
+before answering, and the test uses a body bigger than a socket buffer so it would have caught it.
+Removing the drain makes both tests fail; that is how they were checked.
+
+**Dialog on rotation.** The first rotation test asserted "no record is ever lost" and failed with
+records 0-3 missing: the journal keeps **one** generation (`review-journal.1.jsonl`), and a second
+rotation replaces it. That bound is deliberate (the snapshot is the resume source; the journal is
+history), so the test now pins what is actually promised: a contiguous recent tail, no record written
+twice, live file bounded.
+
+**The concurrency test is not theatre.** With `_SESSION_LOCK` swapped for a no-op, eight threads
+merging `committed` entries lose writes and the test fails; with the lock it keeps all 24. The HTTP
+half is the other guarantee: six stage clicks fired at once all appear in the journal, because every
+click is logged (round 9's rule) even when two land in the same instant.
+
+Tests: 128 -> **135**.
 

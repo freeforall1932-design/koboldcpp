@@ -34,6 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import librarian  # noqa: E402
 import sorter  # noqa: E402
+import library_sorter.journal as journal_mod  # noqa: E402
 
 HAVE_PIL = importlib.util.find_spec("PIL") is not None
 
@@ -1428,17 +1429,31 @@ class TestMihonReview(SorterTest):
 # HTTP slot (what nh-dw-2.0 actually talks to)
 # --------------------------------------------------------------------------- #
 
-class TestSlot(SorterTest):
-    """Start the real slot in-process on an ephemeral port and speak HTTP to it."""
+class SlotHTTPMixin:
+    """Start the real slot in-process on an ephemeral port and speak HTTP to it.
+
+    Shared by every slot test class. A mixin, not `TestMediaSlot(TestSlot)`: subclassing
+    a TestCase re-runs its tests, which is the trap the old hand-written delegation
+    (`TestMediaSlot.call = TestSlot.call`, four of them) was working around.
+    """
 
     def start_slot(self, token="s3cret", rules=None, media_rules=None, media_root=None,
-                   session_dir=None):
-        args = sorter.build_parser().parse_args(
-            ["serve", "--host", "127.0.0.1", "--port", "0", "--token", token,
-             "--url", self.base] + (["--rules", str(rules)] if rules else [])
-            + (["--media-rules", str(media_rules)] if media_rules else [])
-            + (["--media-root", str(media_root)] if media_root else [])
-            + (["--session-dir", str(session_dir)] if session_dir else []))
+                   session_dir=None, max_upload_mb=None, extra=()):
+        argv = ["serve", "--host", "127.0.0.1", "--port", "0", "--token", token,
+                "--url", self.base]
+        if rules:
+            argv += ["--rules", str(rules)]
+        if media_rules:
+            argv += ["--media-rules", str(media_rules)]
+        if media_root:
+            argv += ["--media-root", str(media_root)]
+        if session_dir:
+            argv += ["--session-dir", str(session_dir)]
+        if max_upload_mb is not None:
+            argv += ["--max-upload-mb", str(max_upload_mb)]
+        argv += [str(item) for item in extra]
+        args = sorter.build_parser().parse_args(argv)
+
         def run():
             # the slot prints its banner once; keep it out of the test output
             with contextlib.redirect_stdout(io.StringIO()):
@@ -1485,6 +1500,10 @@ class TestSlot(SorterTest):
             chunks.append(data + b"\r\n")
         chunks.append(f"--{boundary}--\r\n".encode())
         return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+class TestSlot(SlotHTTPMixin, SorterTest):
+    """Start the real slot in-process on an ephemeral port and speak HTTP to it."""
 
     def test_health_identifies_the_slot_and_its_capabilities(self):
         port = self.start_slot()
@@ -1659,22 +1678,8 @@ class TestSlot(SorterTest):
         self.assertEqual(len(backup.mangas), 1)
 
 
-class TestMediaSlot(SorterTest):
+class TestMediaSlot(SlotHTTPMixin, SorterTest):
     """Standalone review over HTTP: bucket-to-bucket staging with crash resume."""
-
-    # reuse the HTTP client helpers without inheriting TestSlot's tests again
-    def call(self, *args, **kwargs):
-        return TestSlot.call(self, *args, **kwargs)
-
-    def call_json(self, *args, **kwargs):
-        return TestSlot.call_json(self, *args, **kwargs)
-
-    def start_slot(self, *args, **kwargs):
-        return TestSlot.start_slot(self, *args, **kwargs)
-
-    @staticmethod
-    def multipart(*args, **kwargs):
-        return TestSlot.multipart(*args, **kwargs)
 
     def sorted_with_guesses(self):
         folder = self.dir / "in"
@@ -2397,6 +2402,162 @@ class TestAmbiguousWalk(SorterTest):
                                         side_effect=AssertionError("recheck made its own list")):
             with self.assertRaises(AssertionError):
                 sorter.media_recheck(root, self.base, ruleset=None)
+
+
+class TestSlotLimits(SlotHTTPMixin, SorterTest):
+    """Limits that stop the slot being a free-for-all on the host it runs on (#21)."""
+
+    def media_tree(self):
+        root = self.dir / "out"
+        group = root / "Objects" / "_ambiguous"
+        group.mkdir(parents=True)
+        (group / "odd.png").write_bytes(png_bytes(8, 8))
+        return root
+
+    def test_an_upload_over_the_cap_is_refused_with_a_message_not_a_reset(self):
+        """Three megabytes against a one-megabyte cap: the caller must read why.
+
+        The body is deliberately larger than a socket buffer. Refusing without draining
+        means the client is still writing when the server closes, so it sees a broken
+        pipe instead of the 400 that says what happened.
+        """
+        port = self.start_slot(max_upload_mb=1)
+        blob = b"x" * (3 * 1024 * 1024)             # one megabyte is the cap here
+        body, ctype = self.multipart(files=[("file", "in.tachibk", blob)])
+        status, _headers, payload = self.call(port, "/api/sort/mihon", body, ctype=ctype)
+        self.assertEqual(status, 400)
+        self.assertIn("byte cap", json.loads(payload)["error"])
+
+    def test_a_json_body_is_capped_at_exactly_4_mib(self):
+        out = self.media_tree()
+        port = self.start_slot(media_root=out)
+        limit = 4 * 1024 * 1024
+        payload = {"out": str(out), "pad": ""}
+        payload["pad"] = "x" * (limit - len(json.dumps(payload).encode()))
+        raw = json.dumps(payload).encode()
+        self.assertEqual(len(raw), limit)             # the boundary itself is accepted
+        status, _headers, body = self.call(port, "/api/media/queue", raw,
+                                           ctype="application/json")
+        self.assertEqual(status, 200, body[:200])
+        self.assertEqual(json.loads(body)["pending"], 1)
+        payload["pad"] += "x"                         # one byte over is refused
+        status, _headers, body = self.call(port, "/api/media/queue",
+                                           json.dumps(payload).encode(),
+                                           ctype="application/json")
+        self.assertEqual(status, 400)
+        self.assertIn("4 MiB", json.loads(body)["error"])
+
+    def test_an_unusable_session_dir_warns_and_the_slot_still_serves(self):
+        """One bad flag must not take the slot down; the review does not need it."""
+        out = self.media_tree()
+        blocker = self.dir / "not-a-directory"
+        blocker.write_text("in the way")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            port = self.start_slot(media_root=out, session_dir=blocker / "state")
+        self.assertIn("cannot use --session-dir", stderr.getvalue())
+        status, _headers, body = self.call(port, "/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["result"], "LibrarySorter")
+        status, _headers, body = self.call_json(port, "/api/media/queue", {"out": str(out)})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["pending"], 1)
+
+
+class TestJournalResilience(SlotHTTPMixin, SorterTest):
+    """The log is the thing that survives a crash, so it has to survive itself (#21)."""
+
+    def test_the_journal_rotates_without_losing_records(self):
+        root = self.dir / "root"
+        root.mkdir()
+        with unittest.mock.patch.object(journal_mod, "JOURNAL_MAX_BYTES", 400):
+            for n in range(12):
+                sorter.journal_append(root, "stage", mode="media", staged=n,
+                                      changes=[{"id": f"p{n}.png", "to": "Scenes"}])
+        live = root / sorter.REVIEW_JOURNAL
+        rotated = root / sorter.JOURNAL_ROTATED
+        self.assertTrue(live.is_file())
+        self.assertTrue(rotated.is_file(), "the journal never rotated")
+        # One generation is kept, so the oldest records are dropped on purpose; what
+        # must survive is a contiguous recent tail, with no half-written record left
+        # behind by the rotation and no record counted twice.
+        written = []
+        for path in (rotated, live):
+            for line in path.read_text().splitlines():
+                written.append(json.loads(line)["staged"])
+        self.assertEqual(len(written), len(set(written)), "a record was written twice")
+        self.assertEqual(written[-1], 11, "the newest record must survive")
+        self.assertEqual(written, list(range(written[0], 12)),
+                         "the tail must be contiguous across the rotation")
+        # the live file stays bounded: rotation happens before the append, so one
+        # record is the most it can overshoot by
+        self.assertLess(live.stat().st_size, 400 + 400)
+
+    def test_a_torn_last_line_is_skipped_not_fatal(self):
+        root = self.dir / "root"
+        root.mkdir()
+        path = root / sorter.REVIEW_JOURNAL
+        first = {"t": "2026-01-01T00:00:00+00:00", "event": "stage", "mode": "media",
+                 "changes": [{"id": "a.png", "to": "Scenes"}]}
+        second = {"t": "2026-01-01T00:00:01+00:00", "event": "stage", "mode": "media",
+                  "changes": [{"id": "b.png", "to": "Objects"}]}
+        path.write_text(json.dumps(first) + "\n" + json.dumps(second) + "\n"
+                        + '{"t": "2026-01-01T00:00:02+00:00", "event": "sta')
+        records = sorter.read_journal(root, limit=None)
+        self.assertEqual([record["changes"][0]["id"] for record in records],
+                         ["a.png", "b.png"])
+        # the snapshot can be rebuilt from what survived
+        self.assertEqual({entry["id"]: entry["bucket"]
+                          for entry in sorter.replay_staged(root)},
+                         {"a.png": "Scenes", "b.png": "Objects"})
+
+    def test_concurrent_snapshot_writes_do_not_lose_entries(self):
+        """Two tabs staging at once is the case `_SESSION_LOCK` exists for (#7)."""
+        root = self.dir / "root"
+        root.mkdir()
+
+        def worker(n):
+            for i in range(3):
+                sorter.write_session(root, committed=[{"key": f"t{n}-{i}", "bucket": "Scenes"}])
+
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        session = json.loads((root / sorter.REVIEW_SESSION).read_text())
+        keys = [row["key"] for row in session["committed"]]
+        self.assertEqual(len(keys), 24, "a read-modify-write lost an entry")
+        self.assertEqual(len(set(keys)), 24)
+
+    def test_two_clicks_at_once_are_both_in_the_log(self):
+        """Every click is journaled, even when two land in the same instant."""
+        root = self.dir / "out"
+        group = root / "Objects" / "_ambiguous"
+        group.mkdir(parents=True)
+        for n in range(6):
+            (group / f"p{n}.png").write_bytes(png_bytes(8, 8))
+        port = self.start_slot(media_root=root)
+        statuses = []
+
+        def click(n):
+            staged = [{"id": f"p{n}.png", "label": f"p{n}.png", "kind": "bucket",
+                       "bucket": "Scenes"}]
+            statuses.append(self.call_json(port, "/api/media/stage",
+                                           {"out": str(root), "staged": staged})[0])
+
+        threads = [threading.Thread(target=click, args=(n,)) for n in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(statuses, [200] * 6)
+        events = [json.loads(line) for line
+                  in (root / sorter.REVIEW_JOURNAL).read_text().splitlines()]
+        stages = [event for event in events if event["event"] == "stage"]
+        self.assertEqual(len(stages), 6, "a click was dropped from the log")
+        logged = {change["id"] for event in stages for change in event["changes"]}
+        self.assertEqual(logged, {f"p{n}.png" for n in range(6)})
 
 
 class TestLayering(unittest.TestCase):

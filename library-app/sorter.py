@@ -1819,6 +1819,21 @@ def slot_health(base, ruleset, model=None, vision=None, media_ruleset=None,
     }
 
 
+# How much of a *refused* request body we read and throw away before answering. The
+# client is still writing when the decision is made, so closing immediately shows it a
+# connection reset instead of "too big" — a browser fetch reports that as a network
+# error, not as the 413/400 it deserves. Bounded, because the cap exists to stop work.
+DRAIN_CEILING = 64 * 1024 * 1024
+
+
+def _drain_body(handler, length):
+    """Read and discard up to ``DRAIN_CEILING`` bytes of a body we have refused."""
+    if length <= 0:
+        return
+    with contextlib.suppress(OSError):
+        handler.rfile.read(min(length, DRAIN_CEILING))
+
+
 def _slot_multipart(handler, tmp_dir, max_bytes):
     """Minimal streaming multipart reader: returns (fields, [(name, path)])."""
     content_type = handler.headers.get("Content-Type", "")
@@ -1833,6 +1848,7 @@ def _slot_multipart(handler, tmp_dir, max_bytes):
     if length <= 0:
         raise SlotError("empty body")
     if length > max_bytes:
+        _drain_body(handler, length)
         raise SlotError(f"upload exceeds the {max_bytes} byte cap")
     body = handler.rfile.read(length)
     if len(body) != length:
@@ -2373,6 +2389,7 @@ def cmd_serve(args):
             except ValueError as exc:
                 raise SlotError("invalid Content-Length") from exc
             if length <= 0 or length > 4 * 1024 * 1024:
+                _drain_body(self, length)
                 raise SlotError("JSON body must be non-empty and at most 4 MiB")
             try:
                 value = json.loads(self.rfile.read(length))

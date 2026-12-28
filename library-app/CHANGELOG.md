@@ -3,6 +3,17 @@
 Newest first. The reasoning behind each round lives in `WORKLOG.md`; this file is for skimming and
 for "when did that change?".
 
+## Round 16 — one test harness, four tests that were never written, and a reset that hid a message
+- `SlotHTTPMixin` replaces `TestMediaSlot`'s four hand-written delegations; `TestSlot`,
+  `TestMediaSlot` and the two new classes inherit it, and `start_slot` takes `max_upload_mb`/`extra`.
+- The four genuinely missing tests now exist: concurrent staging (six clicks logged, 24 merged
+  entries kept), `--max-upload-mb` refusal, a JSON body at exactly 4 MiB vs 4 MiB + 1, journal
+  rotation + a torn last line, and an unusable `--session-dir` (warns, keeps serving).
+- Found while writing them: a refused body was never drained, so the caller saw `Broken pipe`
+  instead of the 400 — a browser would call it a network error. Both refusal paths now drain up to a
+  bounded `DRAIN_CEILING` first.
+- Tests 128 -> 135.
+
 ## Round 15 — one definition of "pending", and a finding that did not survive measurement
 - Review #12 said every Load and every Finish walks the whole tree. Measured: 4.5 ms flat 20k-file
   library, 16.4 ms on a 10k-file library with 1,242 directories, 80 ms for a queue of 2,000 pending

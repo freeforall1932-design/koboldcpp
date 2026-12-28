@@ -7,16 +7,16 @@
 > the long-form checklist from the first review pass. Round-by-round history: `CHANGELOG.md` (one
 > line each) and `WORKLOG.md` (the reasoning). Findings: `REVIEW.md`.
 
-## S. State after round 15
+## S. State after round 16
 
-**Suites:** sorter **128**, librarian **63**, upscaler **40** (2 skipped). CI runs both offline
+**Suites:** sorter **135**, librarian **63**, upscaler **40** (2 skipped). CI runs both offline
 suites, pyflakes over the façade + `library_sorter/` + the tests, the review-page structure check
 (`tools/check_review_page.py`) and the Colab download-list check (`tools/check_colab_packages.py`).
-Latest round (#12): the pending definition is one function shared by pane, commit and re-ask; the
-"walks the whole tree" finding was measured and **closed as a non-problem** (4 ms typical, 17 ms on a
-1,242-directory tree), and its tests turned up two real bugs (a stray `notes.txt` counted as a pending
-picture; `--layout tree` groups named after the dimension folder). Live-verified: 4 pending across both
-layouts, stray file untouched, cross-bucket move correct, journal shows the true `from` bucket.
+Latest round (#20/#21): one `SlotHTTPMixin` for every slot test, and the four missing tests written
+(concurrent staging, upload cap, the 4 MiB JSON boundary, journal rotation + torn line, unusable
+`--session-dir`). Writing them found a real defect: a refused body was never drained, so a caller saw
+`Broken pipe` instead of the 400 -- both refusal paths now drain up to `DRAIN_CEILING` first, verified
+live with a 3 MiB upload against a 2 MiB cap.
 
 ### Done — the ask, delivered
 
@@ -48,40 +48,33 @@ falsify the prompts and the model choice).
 
 | # | Item | Size | Why it matters |
 |---|---|---|---|
-| **21** | four tests that are genuinely still missing: concurrent staging (#7), `--max-upload-mb` + a JSON body at the 4 MiB boundary, journal rotation at `JOURNAL_MAX_BYTES` with a torn last line, unwritable `--session-dir` | S each | each guards a bug that was fixed without a test, or a failure mode only the live smoke exercises today. (The other four on the old list are covered now: basename collision, exposure refusal, `_rejected` over HTTP.) |
-| **20** | `SlotHTTPMixin` instead of `TestMediaSlot` hand-delegating `call`/`call_json`/`start_slot`/`multipart` | S | makes #21's four tests cheap, and removes the "never subclass `TestSlot`" trap from the next person's path. |
-| **14b** | stage 2 of the split: `media.py`, `mihon.py`, `slot.py` | L | the flows are the last of the once-4.9k-line module. Do it *after* #20/#21 so those patches land where they will live. |
+| **14b** | stage 2 of the split: `media.py`, `mihon.py`, `slot.py` | L | the flows are the last ~1.7k lines of the façade. Now the biggest item left, and the only one that is pure structure. |
 | **15** | `library-app/pyproject.toml` (Pillow as an optional extra, console scripts) | S | declares the only optional dependency. Caveat: the Colab cell downloads files instead of installing, so it cannot replace the `sys.path` bootstrap — packaging metadata, not a fix. |
 
 Closed since the review was written: #1–#13, #16 (guarded), #17, #18 (ignore rules applied), #19,
-#22, #23, #24. Open: #15, #20, #21, #14 stage 2.
+#20, #21, #22, #23, #24. Open: #15, and #14 stage 2 (the flows).
 
-## U. Round 16 — the plan
+## U. Round 17 — the plan
 
-**Recommended: #20 + #21 together** — the test harness and the four genuinely missing tests. They
-are one area, they are cheap, and they close the last gap between "we tested it live once" and "CI
-tests it every push".
+**Recommended: #14 stage 2** — `media.py`, `mihon.py`, `slot.py`. It is the largest thing left and
+the only structural item on the list; the split's stage 1 recipe (collected AST blocks, façade keeps
+the CLI, re-exports pinned by `TestLayering`) is proven, and the suite that will verify it is now 135
+tests with the slot covered from both ends.
 
-1. **#20 first, because it makes #21 cheap.** A `SlotHTTPMixin` holding `call`, `call_json`,
-   `start_slot`, `multipart` and a `start_slot(**kwargs)` factory; `TestSlot` and `TestMediaSlot`
-   both inherit the mixin and neither inherits the other (which is the trap today: subclassing
-   `TestSlot` re-runs its tests).
-2. **#21, the four that are still missing** (the other four on the old list are covered now):
-   - concurrent staging from two threads keeps both items (#7's `_SESSION_LOCK`);
-   - `--max-upload-mb` refusal and a JSON body right at the 4 MiB boundary;
-   - journal rotation at `JOURNAL_MAX_BYTES`, plus a torn last line parsed without losing the rest;
-   - an unwritable `--session-dir`: the slot must still start, and staging must degrade to memory
-     instead of 500-ing.
-3. **Finish line.** sorter suite 128 → ~134, librarian 63, pyflakes clean, both repo checks green,
-   `REVIEW.md` #20/#21 marked fixed, docs updated, live slot re-verified.
+1. **`media.py`** — `probe_image`, `fetch_thumbnail`, `collect_images`, `normalize_media_reply`,
+   `prepare_image_item`, `classify_images`, `second_opinion`, `decide_media`, `_media_destination`,
+   `_ambiguous_groups`, `_bucket_of`, `review_media`, `media_review_queue`, `media_recheck`,
+   `media_apply_answers`, `cmd_media`.
+2. **`mihon.py`** — `update_comicinfo`, `mihon_review_queue`, `review_mihon`,
+   `_mihon_second_opinion`, `cmd_mihon`.
+3. **`slot.py`** — `SlotHandler`, the route functions, `cmd_serve`, `review_page_html`.
+4. **Watch for:** the flows read `args.*` in places, so each move either takes a small dataclass
+   (`ReviewOptions` is the precedent) or keeps its `cmd_*` in the façade. Keep `build_parser` and
+   `main` where they are — the Colab cell runs `python3 sorter.py serve`.
+5. **Finish line:** `sorter.py` down to the CLI + model calls (~1.3k lines), suite still 135, pyflakes
+   clean, both repo checks green, live slot re-verified, `REVIEW.md` #14 closed.
 
-**Then, in order:** #14 stage 2 (`media.py`, `mihon.py`, `slot.py` — the last 1.7k lines of the
-façade), then #15 (`pyproject.toml`, metadata only since Colab downloads rather than installs).
-
-**What the last round taught, worth carrying:** measure before fixing. #12 was the top P1 item on the
-list and turned out to be 4–17 ms; its replacement would have been 15× slower on the first attempt
-and would have silently skipped hand-nested folders. The round still paid for itself — two real bugs
-(extension filter, `--layout tree` bucket label) came out of writing the tests for it.
+**Then #15** (`pyproject.toml`), and the real-device pass whenever a Colab session is available.
 
 ## A. Remaining tasks (priority order)
 

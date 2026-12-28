@@ -262,14 +262,19 @@ makes merges and review noisy.
 a table of contents at the top of each. Also move the two-pane section of `README.md` next to the
 slot section it describes instead of appending.
 
-### 20. Test harness duplication
+### 20. Test harness duplication — **fixed** (`SlotHTTPMixin`)
 `tests/test_sorter.py` — `TestMediaSlot` delegates `call`, `call_json`, `start_slot`, `multipart` to
 `TestSlot` by hand, because subclassing would re-run `TestSlot`'s tests.
 
 **Fix:** a `SlotHTTPMixin` with the helpers and a `start_slot(**kwargs)` factory; both test classes
 inherit the mixin, neither inherits the other.
 
-### 21. Missing tests worth adding (each one guards a bug above)
+**Done:** `SlotHTTPMixin` holds `call`, `call_json`, `multipart` and `start_slot(...)`, which now also
+takes `max_upload_mb` and `extra` so a test can set a flag without hand-building argv. `TestSlot`,
+`TestMediaSlot`, and the two new classes inherit it; the four `TestSlot.call → TestMediaSlot.call`
+wrappers are gone.
+
+### 21. Missing tests worth adding (each one guards a bug above) — **fixed**
 - `Answers` basename collision between two buckets (#1).
 - Slot start refused / warned for public host without token (#2).
 - Concurrent staging keeps both items (#7).
@@ -279,6 +284,23 @@ inherit the mixin, neither inherits the other.
 - `on_reject: "reject"` through the HTTP route lands the file in `_rejected/` (#11).
 - `manga-picture-upscale`: `jobs_dir` cleanup after a failed job (the `rmtree` is in a `finally` —
   assert it).
+
+**Done, and re-audited first.** Four of the eight were already covered by later rounds (basename
+collision, exposure refusal, `_rejected` over HTTP, `--allow-anonymous` warning); the four that were
+genuinely missing now have tests in `TestSlotLimits` and `TestJournalResilience`:
+
+- concurrent staging: six stage clicks at once — every one lands in the journal, and eight threads
+  merging `committed` entries keep all 24 (verified to fail with the lock removed);
+- `--max-upload-mb` refusal and a JSON body at exactly 4 MiB (accepted) versus 4 MiB + 1 (refused);
+- journal rotation at `JOURNAL_MAX_BYTES` (contiguous tail across the rotation, no double-written
+  record, live file bounded) and a torn last line (skipped, replay still rebuilds the staged list);
+- an unusable `--session-dir` (parent is a file): the slot warns and still serves.
+
+**Two behaviour fixes fell out of writing them**, both "the client sees a reset instead of the
+message": a refused body (either the JSON cap or `--max-upload-mb`) is now drained up to a bounded
+`DRAIN_CEILING` before the 400 goes out. Without it, a 3 MiB upload against a 1 MiB cap surfaced as
+`Broken pipe` in the caller — and a browser `fetch` would report a network error rather than "your
+body is too big". Both tests were confirmed to fail with the drain removed.
 
 ### 22. Mihon codec: one silent-loss path — **fixed** (packed field 17 is decoded, re-emitted as varints)
 `sorter.py` — `MihonManga.categories` (~337) keeps only `isinstance(v, int)` varints for field 17.
