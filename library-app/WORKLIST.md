@@ -1,5 +1,89 @@
 # WORKLIST — remaining tasks, review checklist, known limitations
 
+> **Where the build stands:** every *code* item the ask needed is in and tested. What is left is
+> (a) the real-device pass — first real Colab run, prompt tuning on the actual model, one real
+> library slice (section A, P0: nobody has run this against a real model or a real photo library
+> yet), and (b) the follow-ups in section T. This part is the short version; the rest of the file is
+> the long-form checklist from the first review pass. Round-by-round history: `CHANGELOG.md` (one
+> line each) and `WORKLOG.md` (the reasoning). Findings: `REVIEW.md`.
+
+## S. State after round 14 (`e6b79c5`)
+
+**Suites:** sorter **122**, librarian **63**, upscaler **40** (2 skipped). CI runs both offline
+suites, pyflakes over the façade + `library_sorter/` + the tests, the review-page structure check
+(`tools/check_review_page.py`) and the Colab download-list check (`tools/check_colab_packages.py`).
+Live-verified this round: page served byte-identically from disk, queue → stage → unstage → Finish
+journaled as it happens, session records real destinations, keyless Finish rows are a 400.
+
+### Done — the ask, delivered
+
+- **Two sorters, one engine.** Mihon backups (categories **and** ComicInfo.xml, a protobuf codec
+  that keeps field order and unknown fields byte-for-byte, packed field 17 decoded) and standalone
+  pictures (copy-only into `out/<bucket>/`, 2D/3D/real-life + main focus, thumbnail fallback,
+  abliterated-model guard).
+- **Rules first, model second.** Offline rule match → metadata pass → vision pass; ambiguous items
+  are detected (confidence + runner-up) and kept *inside their bucket* in `_ambiguous/`, never filed
+  as decided; a second opinion pass exists for the hard ones; labels are canonicalised and cached.
+- **The human pass.** Two-pane trade window in both modes (click to stage, click to take back, one
+  destination per batch, destination changeable), `Finish`/`Done` is the only irreversible step, a
+  "no" escalates to the runner-up bucket or `_rejected/`, and every stage/unstage/commit is on disk
+  before it applies, so a crash resumes instead of restarting.
+- **The slot nh-dw talks to** (port 5013, sibling of the upscaler on 5012): `/api/health`, Mihon
+  sort/classify/review, media queue/stage/review/recheck, token on every route, `--media-root`
+  containment, atomic moves, `slot-errors.log`; `web/review.html` served from disk with an mtime
+  cache. A Colab cell starts it, tunnels only with a token, and a CI check keeps its download list
+  equal to the package on disk.
+- **Guardrails.** `library_sorter/` package behind a façade (`sorter.py` keeps the CLI and
+  re-exports all 88 moved names; four `TestLayering` tests hold the contract), plus the doc set
+  (`README` layout, `CHANGELOG`, `WORKLOG`, `REVIEW`, this file).
+
+## T. Remaining — what is actually left
+
+Code items first (the real-device pass is section A, P0 — it needs a Colab session and a photo
+library, not a patch; it is the highest-value thing on the whole list and the only one that can
+falsify the prompts and the model choice).
+
+| # | Item | Size | Why it matters |
+|---|---|---|---|
+| **12** | `rglob` on every Load, Finish and Re-check (3 sites: `review_media`, `media_review_queue`, `media_recheck`) | S–M | a 50k-photo library pays a full tree walk on every page load and every commit, while only `<bucket>/_ambiguous/` (or `<bucket>/<dim>/_ambiguous/` under `--layout tree`) matters. Top remaining **P1**. |
+| **21** | four tests that are genuinely still missing: concurrent staging (#7), `--max-upload-mb` + a JSON body at the 4 MiB boundary, journal rotation at `JOURNAL_MAX_BYTES` with a torn last line, unwritable `--session-dir` | S each | each guards a bug that was fixed without a test, or a failure mode only the live smoke exercises today. (The other four on the old list are covered now: basename collision, exposure refusal, `_rejected` over HTTP.) |
+| **20** | `SlotHTTPMixin` instead of `TestMediaSlot` hand-delegating `call`/`call_json`/`start_slot`/`multipart` | S | makes #21's four tests cheap, and removes the "never subclass `TestSlot`" trap from the next person's path. |
+| **14b** | stage 2 of the split: `media.py`, `mihon.py`, `slot.py` | L | the flows are the last of the once-4.9k-line module. Do it *after* #12/#21 so those patches land where they will live. |
+| **15** | `library-app/pyproject.toml` (Pillow as an optional extra, console scripts) | S | declares the only optional dependency. Caveat: the Colab cell downloads files instead of installing, so it cannot replace the `sys.path` bootstrap — packaging metadata, not a fix. |
+
+Closed since the review was written: #1–#11, #13, #16 (guarded), #17, #18 (ignore rules applied),
+#19, #22, #23, #24. Open: #12, #15, #20, #21, #14 stage 2.
+
+## U. Round 15 — the plan
+
+**Recommended: #12, the tree walk.** Highest value per line left on the list, and the only remaining
+item a user feels (Load and Finish on a real library).
+
+1. **One helper, three call sites.** `_ambiguous_groups(root)` in the media flow: `root.iterdir()` →
+   `<child>/_ambiguous/*`, one level deeper for `<child>/<dim>/_ambiguous/*` (the only two shapes the
+   writers produce — `_media_destination` and `_review_destination`). `review_media`,
+   `media_review_queue` and `media_recheck` all call it, so the pane, the commit and a re-ask can no
+   longer disagree about what is pending (that is #5's rule applied to the file list).
+2. **Never lose an item to a fast path.** If the shallow walk finds nothing but an `_ambiguous`
+   directory exists deeper, fall back to the old `rglob` **once** and `warn` with the path, so a
+   hand-nested folder still gets reviewed — slowly, and loudly.
+3. **No index yet.** Measure first; the fallback makes skipping the session index safe. If a real
+   50k library is still slow, the index (paths + mtime in `review-session.json`) goes into the one
+   helper, not into three loops.
+4. **Tests.** (a) a deep sentinel tree is not visited when a shallow group exists (patch
+   `Path.rglob` to raise and assert the queue still answers); (b) a deep-only layout is found *and*
+   warns; (c) all three call sites return the same list. Then the live smoke on the demo tree plus a
+   3-level fixture.
+5. **Finish line.** sorter suite 122 → ~125, librarian 63, pyflakes clean, both repo checks green,
+   `REVIEW.md` #12 marked fixed, `CHANGELOG`/`WORKLOG`/here updated, live slot re-verified.
+
+**Why not the others first.**
+- *#20 + #21 (tests)* — best value per line, but no user-visible change, and nothing is currently
+  broken; they read better as the round *after* #12.
+- *#14 stage 2* — the biggest diff on the list and zero behaviour change. It also moves the three
+  `rglob` sites, so doing #12 first means the fix travels with the code instead of being rewritten.
+- *#15 (`pyproject.toml`)* — 30 minutes, but the Colab path cannot use it, so it is metadata only.
+
 ## A. Remaining tasks (priority order)
 
 ### P0 — make it real

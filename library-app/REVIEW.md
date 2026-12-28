@@ -147,6 +147,12 @@ commit, while only `<bucket>/_ambiguous/` matters.
 **Fix:** iterate `root.iterdir()` and look in `<child>/_ambiguous` / `<child>/<dim>/_ambiguous`, or
 keep a tiny index in `review-session.json` (paths + mtime) and refresh incrementally.
 
+**Plan (round 15):** the shallow walk in *one* helper used by all three call sites (so the pane, the
+commit and a re-ask cannot disagree about what is pending), with a one-shot `rglob` fallback + `warn`
+when the shallow walk finds nothing but an `_ambiguous` directory exists deeper — a hand-nested folder
+is then still reviewed, slowly and loudly instead of being missed. The session index is the next step
+only if a real library is still slow, and it would live in that same helper.
+
 ### 13. The review page is a 19 KB string literal inside `sorter.py` — **fixed** (`web/review.html` + `tools/check_review_page.py`)
 `sorter.py` — `REVIEW_HTML` (~2920–3150).
 
@@ -219,7 +225,7 @@ actually runs cannot start it, and a newcomer cannot find the tooling.
 (`--token`, `--media-root`, `--session-dir`, tunnel + public link), and a short "Companion Python
 tools" section in the root README pointing at `library-app/README.md` and `NHDW_WIRING.md`.
 
-### 18. Per-run state is not ignored
+### 18. Per-run state is not ignored — **fixed** (state files in `library-app/.gitignore`)
 `library-app/.gitignore` ignores `rules.json`, which is right (`init-rules` generates it) — but a
 curated ruleset then has nowhere tracked to live — and it does **not** ignore the files a review run
 leaves behind: `review-session.json`, `review-journal.jsonl`, `review-journal.1.jsonl`,
