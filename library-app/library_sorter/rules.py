@@ -494,6 +494,15 @@ _LABEL_SYNONYMS = {
 }
 _LABEL_LOOKUP = {}
 
+for _kind, _table in _LABEL_SYNONYMS.items():
+    _pairs = []
+    for _canon, _names in _table.items():
+        for _name in _names:
+            _pairs.append((_name, _canon))
+    _pairs.sort(key=lambda pair: -len(pair[0]))  # longest phrase wins
+    _LABEL_LOOKUP[_kind] = _pairs
+
+
 
 def canon_label(kind, value):
     """Map a model label onto the schema enum, or None when it is unusable."""

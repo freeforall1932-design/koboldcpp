@@ -16,6 +16,7 @@ import gzip
 import io
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -27,6 +28,7 @@ import urllib.error
 import urllib.request
 import unittest
 import unittest.mock
+import xml.etree.ElementTree as ET
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,7 +41,30 @@ import library_sorter.journal as journal_mod  # noqa: E402
 HAVE_PIL = importlib.util.find_spec("PIL") is not None
 
 librarian.RETRY_BASE_SLEEP = 0
-sorter.RETRY_SLEEP = 0
+
+def owning_module(name):
+    """The `library_sorter` module that actually reads `name`.
+
+    `sorter` is a facade: a test that patches `sorter.SOMETHING` replaces the facade's
+    binding while the code keeps reading its own module's global, so the patch would
+    silently do nothing. Everything that patches a module-level name goes through here.
+    """
+    target = getattr(sorter, name)
+    for module_name in sorter.__all_modules__:
+        module = importlib.import_module("library_sorter." + module_name)
+        if vars(module).get(name) is target:
+            return module
+    raise AssertionError(f"{name} is not read from any library_sorter module")
+
+
+def patch_owner(name, **kwargs):
+    module = owning_module(name)
+    return unittest.mock.patch.object(module, name, **kwargs)
+
+
+# the retry knob belongs to the model call it throttles, not to the facade that re-exports it
+owning_module("RETRY_SLEEP").RETRY_SLEEP = 0
+
 
 
 # --------------------------------------------------------------------------- #
@@ -572,7 +597,7 @@ class TestComicInfo(SorterTest):
             "<Series>Local Title</Series><Writer>Someone</Writer>"
             "<Genre>Action, Romance</Genre></ComicInfo>\n", encoding="utf-8")
         sorter.update_comicinfo(folder, genres=["Doujin"], tags=["ecchi", "vanilla"])
-        root = sorter.ET.parse(target).getroot()
+        root = ET.parse(target).getroot()
         self.assertEqual(root.findtext("Genre"), "Action, Romance, Doujin")
         self.assertEqual(root.findtext("Tags"), "ecchi, vanilla")
         self.assertEqual(root.findtext("Series"), "Local Title")   # untouched
@@ -580,7 +605,7 @@ class TestComicInfo(SorterTest):
 
         # second pass is idempotent: no duplicated genres
         sorter.update_comicinfo(folder, genres=["Doujin"], tags=["vanilla"])
-        root = sorter.ET.parse(target).getroot()
+        root = ET.parse(target).getroot()
         self.assertEqual(root.findtext("Genre"), "Action, Romance, Doujin")
         self.assertEqual(root.findtext("Tags"), "ecchi, vanilla")
 
@@ -592,7 +617,7 @@ class TestComicInfo(SorterTest):
         with contextlib.redirect_stderr(io.StringIO()):
             sorter.update_comicinfo(folder, genres=["Manga"])
         self.assertTrue((folder / (sorter.COMICINFO_NAME + ".broken")).exists())
-        self.assertEqual(sorter.ET.parse(target).getroot().findtext("Genre"), "Manga")
+        self.assertEqual(ET.parse(target).getroot().findtext("Genre"), "Manga")
 
 
 # --------------------------------------------------------------------------- #
@@ -1790,7 +1815,7 @@ class TestMediaSlot(SlotHTTPMixin, SorterTest):
         copy = self.dir / "web" / "review.html"
         copy.parent.mkdir(parents=True, exist_ok=True)
         copy.write_text(page.read_text())
-        with unittest.mock.patch.object(sorter, "REVIEW_PAGE", copy):
+        with patch_owner("REVIEW_PAGE", new=copy):
             _status, _headers, body = self.call(port, "/review")
             self.assertNotIn(marker, body.decode())
             copy.write_text(copy.read_text().replace("</body>", marker + "</body>"))
@@ -1812,7 +1837,7 @@ class TestMediaSlot(SlotHTTPMixin, SorterTest):
     def test_a_missing_page_is_a_clear_error(self):
         port = self.start(self.dir)
         missing = self.dir / "web" / "nope.html"
-        with unittest.mock.patch.object(sorter, "REVIEW_PAGE", missing):
+        with patch_owner("REVIEW_PAGE", new=missing):
             status, _headers, body = self.call(port, "/")
         self.assertEqual(status, 500)
         self.assertIn("review page missing", json.loads(body)["error"])
@@ -2194,7 +2219,7 @@ class TestReviewMove(SorterTest):
                 raise OSError(errno.EXDEV, "cross-device link")
             return real_replace(src, dst)
 
-        with unittest.mock.patch.object(sorter.os, "replace", side_effect=flaky):
+        with unittest.mock.patch.object(os, "replace", side_effect=flaky):
             dest = sorter._move_with_sidecar(photo, self.dir / "Scenes" / "p.png")
         self.assertEqual(seen["cross"], 1)
         self.assertEqual(dest.read_bytes(), expected)
@@ -2211,8 +2236,8 @@ class TestReviewMove(SorterTest):
                 raise OSError(errno.EXDEV, "cross-device link")
             return real_replace(src, dst)
 
-        with unittest.mock.patch.object(sorter.os, "replace", side_effect=flaky), \
-                unittest.mock.patch.object(sorter.shutil, "copy2",
+        with unittest.mock.patch.object(os, "replace", side_effect=flaky), \
+                unittest.mock.patch.object(shutil, "copy2",
                                            side_effect=OSError(errno.ENOSPC, "no space")):
             with self.assertRaises(OSError):
                 sorter._move_with_sidecar(photo, target)
@@ -2398,7 +2423,7 @@ class TestAmbiguousWalk(SorterTest):
     def test_recheck_reads_the_same_list(self):
         """A re-ask must argue about the same pictures the pane is showing."""
         root = self.tree()
-        with unittest.mock.patch.object(sorter, "_ambiguous_groups",
+        with patch_owner("_ambiguous_groups",
                                         side_effect=AssertionError("recheck made its own list")):
             with self.assertRaises(AssertionError):
                 sorter.media_recheck(root, self.base, ruleset=None)
@@ -2574,10 +2599,17 @@ class TestLayering(unittest.TestCase):
         self.assertEqual(missing, [], "listed in __all__ but not importable")
 
     def test_the_shared_objects_are_the_same_objects(self):
+        import library_sorter.cli as cli
         import library_sorter.common as common
         import library_sorter.journal as journal
+        import library_sorter.media as media
+        import library_sorter.mihon as mihon
+        import library_sorter.model as model
         import library_sorter.protobuf as protobuf
+        import library_sorter.review as review
         import library_sorter.rules as rules
+        import library_sorter.slot as slot
+        import library_sorter.suggest as suggest
         self.assertIs(sorter.pb_fields, protobuf.pb_fields)
         self.assertIs(sorter.MihonManga, protobuf.MihonManga)
         self.assertIs(sorter.RuleSet, rules.RuleSet)
@@ -2586,9 +2618,27 @@ class TestLayering(unittest.TestCase):
         self.assertIs(sorter.SlugRegistry, common.SlugRegistry)
         self.assertEqual(sorter.REVIEW_JOURNAL, journal.REVIEW_JOURNAL)
         self.assertIs(sorter.read_journal, journal.read_journal)
+        # every flow moved, name for name: the facade must not grow its own copies back
+        self.assertIs(sorter.check_model, model.check_model)
+        self.assertIs(sorter.write_learned_rules, suggest.write_learned_rules)
+        self.assertIs(sorter.ReviewOptions, review.ReviewOptions)
+        self.assertIs(sorter.Answers, review.Answers)
+        self.assertIs(sorter.cmd_media, media.cmd_media)
+        self.assertIs(sorter.media_recheck, media.media_recheck)
+        self.assertIs(sorter.cmd_mihon, mihon.cmd_mihon)
+        self.assertIs(sorter.mihon_review_queue, mihon.mihon_review_queue)
+        self.assertIs(sorter.cmd_serve, slot.cmd_serve)
+        self.assertIs(sorter.review_page_html, slot.review_page_html)
+        self.assertIs(sorter.build_parser, cli.build_parser)
+        self.assertIs(sorter.main, cli.main)
+        # each definition runs in its own module's globals, which is what patching reads
+        self.assertIs(sorter.chat.__globals__, vars(model))
+        self.assertIs(sorter.cmd_serve.__globals__, vars(slot))
+        self.assertIs(sorter.build_parser.__globals__, vars(cli))
         # the retry knob stayed with the model call it throttles, not with the leaves
-        self.assertIs(sorter.chat.__globals__, vars(sorter))
         self.assertNotIn("RETRY_SLEEP", vars(rules))
+        # the facade still offers the knob (it re-exports it), but the call reads it here
+        self.assertIs(owning_module("RETRY_SLEEP"), model)
 
     def test_the_moved_definitions_are_no_longer_duplicated_in_the_facade(self):
         """A copy left behind would shadow the module and drift silently."""
@@ -2602,12 +2652,36 @@ class TestLayering(unittest.TestCase):
         still_there = sorted(defined & set(sorter.__all__))
         self.assertEqual(still_there, [], "these live in library_sorter/ now")
 
+    def test_a_module_used_alone_is_fully_initialised(self):
+        """Import order must not decide behaviour: `_LABEL_LOOKUP` is filled by a loop.
+
+        Stage 2 found that loop left behind in the facade, where it happened to work because the
+        facade imported the same dict object. A fresh interpreter importing only the module is the
+        only way to see the difference.
+        """
+        script = (
+            "import library_sorter.rules as rules\n"
+            "assert rules._LABEL_LOOKUP, 'the label lookup is empty without sorter.py'\n"
+            "assert rules.canon_label('subject', 'human') == 'character'\n"
+            "assert rules.canon_label('content', 'candlestick') == 'stock_chart'\n"
+            "print('ok')\n"
+        )
+        app_dir = Path(__file__).resolve().parents[1]
+        done = subprocess.run([sys.executable, "-c", script], cwd=app_dir,
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("ok", done.stdout)
+
     def test_the_leaf_modules_import_without_the_cli(self):
-        """`library_sorter` must not drag `sorter.py` (argparse, CLI wiring) back in."""
+        """`library_sorter` must not drag `sorter.py` (the entry point) back in.
+
+        `slot` borrows `build_parser` from `cli`, and `cli` imports the commands, so the
+        two are only safe because that one import happens inside the function.
+        """
+        modules = ", ".join(f"library_sorter.{name}" for name in sorter.__all_modules__)
         script = (
             "import sys\n"
-            "import library_sorter.common, library_sorter.protobuf\n"
-            "import library_sorter.rules, library_sorter.journal\n"
+            f"import {modules}\n"
             "assert 'sorter' not in sys.modules, 'a leaf module imported the CLI facade'\n"
             "print('ok')\n"
         )

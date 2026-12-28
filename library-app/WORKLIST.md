@@ -7,16 +7,15 @@
 > the long-form checklist from the first review pass. Round-by-round history: `CHANGELOG.md` (one
 > line each) and `WORKLOG.md` (the reasoning). Findings: `REVIEW.md`.
 
-## S. State after round 16
+## S. State after round 17
 
-**Suites:** sorter **135**, librarian **63**, upscaler **40** (2 skipped). CI runs both offline
+**Suites:** sorter **136**, librarian **63**, upscaler **40** (2 skipped). CI runs both offline
 suites, pyflakes over the façade + `library_sorter/` + the tests, the review-page structure check
 (`tools/check_review_page.py`) and the Colab download-list check (`tools/check_colab_packages.py`).
-Latest round (#20/#21): one `SlotHTTPMixin` for every slot test, and the four missing tests written
-(concurrent staging, upload cap, the 4 MiB JSON boundary, journal rotation + torn line, unusable
-`--session-dir`). Writing them found a real defect: a refused body was never drained, so a caller saw
-`Broken pipe` instead of the 400 -- both refusal paths now drain up to `DRAIN_CEILING` first, verified
-live with a 3 MiB upload against a 2 MiB cap.
+Latest round (#14 stage 2): the media, Mihon and slot flows and the CLI left the façade, which is now
+598 lines over a twelve-file package (5,242). `--help` is byte-identical, the live slot answers as
+before, and the move turned up a real bug: `_LABEL_LOOKUP` was filled by a loop left in the façade,
+so importing `library_sorter.rules` without `sorter.py` gave an empty lookup.
 
 ### Done — the ask, delivered
 
@@ -36,9 +35,10 @@ live with a 3 MiB upload against a 2 MiB cap.
   containment, atomic moves, `slot-errors.log`; `web/review.html` served from disk with an mtime
   cache. A Colab cell starts it, tunnels only with a token, and a CI check keeps its download list
   equal to the package on disk.
-- **Guardrails.** `library_sorter/` package behind a façade (`sorter.py` keeps the CLI and
-  re-exports all 88 moved names; four `TestLayering` tests hold the contract), plus the doc set
-  (`README` layout, `CHANGELOG`, `WORKLOG`, `REVIEW`, this file).
+- **Guardrails.** `library_sorter/` package behind a façade (`sorter.py` is 598 lines and
+  re-exports all 163 names of eleven modules; four `TestLayering` tests hold the contract, including
+  "no module drags the entry point back in"), plus the doc set (`README` layout, `CHANGELOG`,
+  `WORKLOG`, `REVIEW`, this file).
 
 ## T. Remaining — what is actually left
 
@@ -48,33 +48,24 @@ falsify the prompts and the model choice).
 
 | # | Item | Size | Why it matters |
 |---|---|---|---|
-| **14b** | stage 2 of the split: `media.py`, `mihon.py`, `slot.py` | L | the flows are the last ~1.7k lines of the façade. Now the biggest item left, and the only one that is pure structure. |
 | **15** | `library-app/pyproject.toml` (Pillow as an optional extra, console scripts) | S | declares the only optional dependency. Caveat: the Colab cell downloads files instead of installing, so it cannot replace the `sys.path` bootstrap — packaging metadata, not a fix. |
+| **device** | the real-device pass (section A, P0) | L | the only item that can falsify the prompts and the model choice, and nobody has run this against a real model or a real library yet. |
 
-Closed since the review was written: #1–#13, #16 (guarded), #17, #18 (ignore rules applied), #19,
-#20, #21, #22, #23, #24. Open: #15, and #14 stage 2 (the flows).
+Closed since the review was written: #1–#14, #16 (guarded), #17, #18 (ignore rules applied), #19,
+#20, #21, #22, #23, #24. Open: #15, and the real-device pass.
 
-## U. Round 17 — the plan
+## U. Round 18 — the plan
 
-**Recommended: #14 stage 2** — `media.py`, `mihon.py`, `slot.py`. It is the largest thing left and
-the only structural item on the list; the split's stage 1 recipe (collected AST blocks, façade keeps
-the CLI, re-exports pinned by `TestLayering`) is proven, and the suite that will verify it is now 135
-tests with the slot covered from both ends.
+**Recommended: #15 (`pyproject.toml`)**, the last code item on the review list. It is small and it is
+metadata only — Pillow as an optional extra, console scripts pointing at `sorter.py`, and
+`python -m unittest` instead of a `sys.path` hack in the tests — but say so plainly in the file so
+nobody expects it to fix the Colab cell, which downloads files instead of installing.
 
-1. **`media.py`** — `probe_image`, `fetch_thumbnail`, `collect_images`, `normalize_media_reply`,
-   `prepare_image_item`, `classify_images`, `second_opinion`, `decide_media`, `_media_destination`,
-   `_ambiguous_groups`, `_bucket_of`, `review_media`, `media_review_queue`, `media_recheck`,
-   `media_apply_answers`, `cmd_media`.
-2. **`mihon.py`** — `update_comicinfo`, `mihon_review_queue`, `review_mihon`,
-   `_mihon_second_opinion`, `cmd_mihon`.
-3. **`slot.py`** — `SlotHandler`, the route functions, `cmd_serve`, `review_page_html`.
-4. **Watch for:** the flows read `args.*` in places, so each move either takes a small dataclass
-   (`ReviewOptions` is the precedent) or keeps its `cmd_*` in the façade. Keep `build_parser` and
-   `main` where they are — the Colab cell runs `python3 sorter.py serve`.
-5. **Finish line:** `sorter.py` down to the CLI + model calls (~1.3k lines), suite still 135, pyflakes
-   clean, both repo checks green, live slot re-verified, `REVIEW.md` #14 closed.
-
-**Then #15** (`pyproject.toml`), and the real-device pass whenever a Colab session is available.
+**Then the real-device pass**, which is now the only thing between this and "done": one Colab run
+against the abliterated Qwen3-VL preset, the prompt tuning that run demands, and one real library
+slice through both flows (the `_ambiguous/` review loop included). Section A, P0 has the checklist.
+No amount of offline test writing substitutes for it: every remaining unknown is about how the model
+behaves on real covers and real photographs.
 
 ## A. Remaining tasks (priority order)
 

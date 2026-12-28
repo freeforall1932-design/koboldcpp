@@ -3,6 +3,27 @@
 Newest first. The reasoning behind each round lives in `WORKLOG.md`; this file is for skimming and
 for "when did that change?".
 
+## Round 17 — the sorter is a package (review #14, stage 2: the flows and the CLI)
+- `sorter.py` 3,571 -> **598 lines**: the media flow, the Mihon flow, the HTTP slot and the CLI moved
+  to `library_sorter/{media,mihon,slot,cli}.py`, with `model.py`, `suggest.py` and `review.py` for
+  the pieces they share. The package is 12 files / **5,242 lines**; the facade is now the `sys.path`
+  bootstrap, the re-export block and `python3 sorter.py serve`.
+- The CLI moved too, which the plan did not call for: `_slot_sort_mihon` builds Mihon argv and needs
+  the real parser (not a copy of its defaults), so a parser left in the facade would have been an
+  import cycle. `cli.py` owns `build_parser`/`main`, and `slot._parser()` imports it inside the
+  function — the one lazy import in the package, documented where it happens.
+- Three defects the move exposed, all fixed: `_LABEL_LOOKUP` was filled by a loop left behind in the
+  facade, so `import library_sorter.rules` alone got an empty lookup (weaker canonicalisation for
+  anything but `sorter.py`); tests that patched `sorter.SOMETHING` could have kept passing while
+  patching nothing (`owning_module()` finds the module that reads the name, and `TestLayering` now
+  pins `chat`/`cmd_serve`/`build_parser` to their own globals); and `sorter.__all_modules__` publishes
+  the eleven-module dependency order so the leaf test can import them all and prove none drags the
+  entry point back in. A fifth `TestLayering` test imports `library_sorter.rules` alone and checks
+  `canon_label` still canonicalises — it fails if the loop is removed, which is how it was verified.
+- `--help` for all seven screens is byte-identical to before the split (checked against the previous
+  commit), 136 tests green, pyflakes clean, live slot re-verified (page byte-identical, health, media
+  queue, `POST /api/sort/mihon`).
+
 ## Round 16 — one test harness, four tests that were never written, and a reset that hid a message
 - `SlotHTTPMixin` replaces `TestMediaSlot`'s four hand-written delegations; `TestSlot`,
   `TestMediaSlot` and the two new classes inherit it, and `start_slot` takes `max_upload_mb`/`extra`.

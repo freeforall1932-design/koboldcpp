@@ -174,17 +174,25 @@ python3 sorter.py serve --port 5013 --token '<secret>' --url "$KCPP_URL" \
 
 | Path | Lines | What lives there |
 |---|---|---|
-| `sorter.py` | ~3,500 | the CLI (`build_parser`/`main`/`cmd_*`), model calls, the media + Mihon flows, the HTTP slot, review-page serving |
+| `sorter.py` | ~600 | the entry point: `sys.path` bootstrap, the re-exports, `python3 sorter.py serve` |
+| `library_sorter/cli.py` | ~350 | `build_parser`, `main`, `review`/`suggest`/`init-rules` |
+| `library_sorter/media.py` | ~1,100 | the picture flow: probing, thumbnails, batching, second opinion, the review queue, re-ask |
+| `library_sorter/mihon.py` | ~810 | the backup flow: ComicInfo.xml, the classify passes, the review queue |
+| `library_sorter/slot.py` | ~850 | `serve`: routes, token, containment, body drains, the page |
+| `library_sorter/rules.py` | ~720 | buckets, rule matching, prompts, label canonicalisation, ambiguity |
 | `library_sorter/protobuf.py` | ~350 | protobuf codec, gzip/zip/raw containers, `MihonManga`/`MihonBackup` |
-| `library_sorter/rules.py` | ~700 | buckets, rule matching, prompts, label canonicalisation, ambiguity |
-| `library_sorter/journal.py` | ~180 | `review-session.json` + the append-only `review-journal.jsonl` |
+| `library_sorter/review.py` | ~260 | answers file, destinations, `ReviewOptions` |
 | `library_sorter/common.py` | ~260 | errors, logging, text/slug helpers, atomic writes, sidecar moves |
+| `library_sorter/model.py` | ~200 | the KoboldCpp client: `chat`, vision check, decision cache |
+| `library_sorter/journal.py` | ~180 | `review-session.json` + the append-only `review-journal.jsonl` |
+| `library_sorter/suggest.py` | ~140 | `suggest` / `init-rules` |
 
-The modules are leaves — nothing in `library_sorter/` imports `sorter.py` — and `sorter.py`
-imports every public name back (`sorter.pb_fields`, `sorter.RuleSet`, …), so existing scripts,
-`from sorter import …` and the whole test suite kept working through the split. Four tests in
-`tests/test_sorter.py::TestLayering` hold that contract in place. It is **stage 1** of
-`REVIEW.md` #14: the media, Mihon and slot flows still live in the façade.
+The modules are leaves in dependency order (`sorter.__all_modules__` lists them) — nothing in
+`library_sorter/` imports `sorter.py`, and the one borrowed name (`slot` uses `build_parser`) is
+imported inside the function that needs it. `sorter.py` imports every public name back
+(`sorter.pb_fields`, `sorter.RuleSet`, …), so existing scripts, `from sorter import …` and the whole
+test suite kept working through the split; `--help` is byte-identical to the pre-split CLI. Four
+tests in `tests/test_sorter.py::TestLayering` hold that contract in place. `REVIEW.md` #14 is closed.
 
 ### `mihon` — sort a Mihon/Tachiyomi backup into categories
 
@@ -526,7 +534,7 @@ KV cache scales with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs 
 
 ```bash
 python3 library-app/tests/test_librarian.py   # 63 tests
-python3 library-app/tests/test_sorter.py     # 135 tests
+python3 library-app/tests/test_sorter.py     # 136 tests
 ```
 
 63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
@@ -542,7 +550,7 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
 containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
 7 image-dependent tests skip cleanly without it.
 
-`test_sorter.py` (135 tests, same mock-server approach) covers the protobuf codec (wire order and
+`test_sorter.py` (136 tests, same mock-server approach) covers the protobuf codec (wire order and
 unknown fields), gzip/zip/raw backup containers, category creation + membership merge +
 `favorite` defaulting, report/cache output, `--out == --backup` refusal, dangling-order
 tolerance, the rules engine (priority, tie-break, `all`/`none`, namespaces, `re:` terms, word
@@ -558,8 +566,8 @@ vision-capability refusal, upload downscaling, bucket-folder collisions, learned
 the `_ambiguous/` + `Needs review` yes/no review loop (media and Mihon) including the
 `next`/`ask`/`reject` fall-through and bucket-by-name answers, and the `serve` HTTP slot
 (health, auth, sort, dry-run, classify, review), and the layering of the split
-(`__all__` re-exports resolve, the façade and `library_sorter/` share the same objects, no moved
-definition is duplicated, and importing the leaves never drags in the CLI).
+(all 163 `__all__` re-exports resolve, the façade and `library_sorter/` share the same objects, no
+moved definition is duplicated, and importing all eleven modules never drags in the entry point).
 
 ## Roadmap
 

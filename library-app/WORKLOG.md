@@ -1013,3 +1013,72 @@ click is logged (round 9's rule) even when two land in the same instant.
 
 Tests: 128 -> **135**.
 
+## The rest of the file becomes a package (review #14, stage 2)
+
+Stage 1 left a façade of 3,571 lines holding the media flow, the Mihon flow, the HTTP slot and the
+CLI. Stage 2 emptied it: `sorter.py` is **598 lines** — a docstring, the `sys.path` bootstrap, the
+re-export block and `if __name__ == "__main__"`. The package is twelve files / 5,242 lines.
+
+| Module | Lines | Units |
+|---|---|---|
+| `media.py` | 1,114 | 21 |
+| `slot.py` | 849 | 17 |
+| `mihon.py` | 810 | 12 |
+| `cli.py` | 349 | 7 |
+| `review.py` | 261 | 9 |
+| `model.py` | 205 | 6 |
+| `suggest.py` | 137 | 4 |
+
+**The plan was group-per-topic, and the graph made it easy.** Before writing anything the units were
+grouped and their references counted: `media → model, review, suggest`, `mihon → media, model,
+review, suggest`, `slot → media, mihon, review`. Three modules in the middle, no cycles, so the write
+order was the dependency order and pyflakes could be trusted as the checker.
+
+**The one thing the plan got wrong: the CLI could not stay put.** `_slot_sort_mihon` does not call
+`cmd_mihon` with a hand-built namespace — it builds **argv** and hands it to `build_parser()`, because
+the Mihon flags have defaults worth reusing rather than copying. A parser in the façade would have
+made `slot → sorter → slot`. So `build_parser`/`main` and the three small commands moved into
+`cli.py`, and `slot._parser()` imports it inside the function: one lazy import, at the single place
+where the CLI really is the interface. `TestLayering` now imports all eleven modules in a subprocess
+and asserts `'sorter' not in sys.modules`, which is what stops that import drifting to module level.
+
+**Three defects the move exposed.** Moving code is the cheapest audit there is, and this one paid:
+
+1. **`_LABEL_LOOKUP` was filled by a loop, not a literal.** Stage 1 moved `_LABEL_SYNONYMS` and
+   `_LABEL_LOOKUP = {}` into `rules.py` but not the module-level `for` loop that populates the lookup,
+   which is not a definition and so was not in the name map. It stayed in the façade and ran against
+   the *imported dict object*, so `sorter.py` behaved perfectly while `import library_sorter.rules`
+   alone had an empty lookup: `canon_label` would silently canonicalise nothing. Anyone importing
+   the package directly — which is exactly what the new `cli.py` does — would have shipped with
+   weaker label matching, and no test would have noticed, because every test goes through `sorter`.
+   The loop now lives under the declaration it fills.
+2. **Patching the façade can patch nothing.** The tests reach for module globals by name
+   (`sorter.REVIEW_PAGE`, `sorter._ambiguous_groups`, `sorter.RETRY_SLEEP = 0`). After the split those
+   names still exist on the façade, but the code reads its own module's global, so the patch changes a
+   binding nobody reads. A patch that silently does nothing usually leaves the test passing — the one
+   case that failed loudly (`_ambiguous_groups` → "recheck made its own list") was an assertion
+   *inside* the patch. The suite now has `owning_module()`: it finds the `library_sorter` module whose
+   namespace holds that same object and patches there, so a name that moves again fails with a clear
+   message instead of passing quietly. For stdlib modules (`os`, `shutil`, `ET`) the test imports the
+   module itself, since patching an attribute on the one shared module object is the same thing.
+3. **The leaf test was too small to mean anything.** It imported four modules. It now imports all
+   eleven, which is the only version that can catch a lazy import promoted to module scope. A fifth
+   test imports `library_sorter.rules` on its own and asserts `canon_label('subject', 'human')` is
+   still `character`; deleting the fill loop makes it fail, which is how it was checked.
+
+**`--help` is byte-identical, checked, not assumed.** The long description was `sorter.py`'s docstring
+and `argparse` prints `__doc__` as the description; moving the parser would have silently replaced
+thirty lines of help with "The command line: one parser, one `main`…". So the description moved to
+`cli.py`'s docstring verbatim and the façade got a short one of its own, then the seven help screens
+were diffed against the previous commit (a copy of the old `sorter.py` in a temp dir, so `prog` matched
+too): identical, to the byte. The façade's docstring now documents the module order instead, which is
+what a reader of `sorter.py` actually needs.
+
+**Verification.** 136 sorter tests, 63 librarian, 40 upscaler (2 skipped), pyflakes clean over the
+façade + twelve modules + the tests, `check_review_page` and `check_colab_packages` green (the Colab
+fallback list grew by seven modules — the check caught that before I did), and a live slot on 5013:
+page byte-identical to `web/review.html`, `/api/health` answering, `POST /api/media/queue` returning
+the four pending pictures, `POST /api/sort/mihon` returning a 238-byte restorable backup.
+
+**Left:** #15 (`pyproject.toml`, metadata only) and the real-device pass. There is no structural work
+left on the list, which means the next round is about the model, not the code.

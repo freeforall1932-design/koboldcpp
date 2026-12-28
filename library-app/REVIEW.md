@@ -186,7 +186,7 @@ check in Python if node is not available in CI).
 
 ## P2 — developer experience
 
-### 14. `sorter.py` is 4,750 lines, `librarian.py` 2,473 — **stage 1 done** (`sorter.py` 3,479 + `library_sorter/` 1,502)
+### 14. `sorter.py` is 4,750 lines, `librarian.py` 2,473 — **fixed** (`sorter.py` 598 + `library_sorter/` 5,242)
 Largest units: `cmd_serve` 382 lines, `cmd_mihon` 338, `cmd_media` 283, `review_mihon`/`review_media`
 124 each. Everything — protobuf codec, rules engine, media flow, Mihon flow, HTTP slot, HTML — is in
 two files, while `manga-picture-upscale/` is a properly split package.
@@ -209,10 +209,38 @@ and all 116 existing tests kept working untouched. `TestLayering` (4 new tests) 
 `__all__` resolves and has no duplicates, the façade and the modules share the same objects, nothing
 moved is left duplicated in the script, and `import library_sorter.*` never imports `sorter`.
 
-**Remaining:** `media.py` (`probe_image` → `cmd_media`), `mihon.py` (`update_comicinfo` →
-`cmd_mihon`), `slot.py` (`SlotHandler`, `cmd_serve`, `review_page_html`). Those three are entangled
-with the CLI's `argparse.Namespace` shapes, which is why #6's `ReviewOptions` came first; #12 (the
-`rglob` index) should land with — or after — `media.py`, not before it.
+**Stage 2 (done).** The three flows and the CLI moved, so the script is **598 lines**: the `sys.path`
+bootstrap, the re-export block, `__all_modules__` and `if __name__ == "__main__": main()`.
+
+| Module | Lines | Contents |
+|---|---|---|
+| `media.py` | 1,114 | `probe_image` → `cmd_media`: probing, thumbnails, batching, `second_opinion`, `decide_media`, the queue/recheck/apply trio, `_ambiguous_groups` |
+| `slot.py` | 849 | `SlotHandler`'s routes, `_slot_*`, `slot_health`, `DRAIN_CEILING`/`_drain_body`, `REVIEW_PAGE`/`review_page_html`, `cmd_serve` |
+| `mihon.py` | 810 | `update_comicinfo`, the two classify passes, `review_mihon`, `mihon_review_queue`, `cmd_mihon` |
+| `cli.py` | 349 | `build_parser`, `main`, `cmd_review`/`cmd_suggest`/`cmd_init_rules`, `_common`, `SORTER_VERSION` |
+| `review.py` | 261 | `Answers`, `load_answers`, the five `_ask`/`_choose`/`_wanted` helpers, `ReviewOptions` |
+| `model.py` | 205 | `chat`, `require_vision`, `check_model`, `ABLITERATED_HINTS`, `DecisionCache`, `cache_worthy` |
+| `suggest.py` | 137 | `collect_suggestions` → `write_jsonl` |
+
+The CLI had to move with them: `_slot_sort_mihon` builds Mihon argv and calls `build_parser()`, so a
+parser left in the façade would have been `slot → sorter → slot`. `slot._parser()` imports it inside
+the function instead — one lazy import, at the one place where the CLI genuinely is the interface.
+
+**Three defects the move exposed.** (1) `_LABEL_LOOKUP` was filled by a module-level loop that stage 1
+left behind in the façade: it ran on the *same dict object*, so `sorter.py` looked canonicalised while
+`import library_sorter.rules` on its own got an empty lookup — the new `cli.py` would have shipped
+with weaker label canonicalisation than the tested path. The loop now sits under the declaration.
+(2) Tests patch module globals by name (`sorter.REVIEW_PAGE`, `sorter._ambiguous_groups`,
+`sorter.RETRY_SLEEP`); after the split those patches hit the façade's binding and change nothing, and
+a patch that changes nothing usually still passes. The tests now go through `owning_module()`, and
+`TestLayering` pins `chat`/`cmd_serve`/`build_parser` to their own module's globals. (3) The leaf test
+only imported four modules; it now imports all eleven in a subprocess, which is what keeps the lazy
+import honest.
+
+**Evidence, not assertion:** `--help` is byte-identical for all seven screens against the previous
+commit (the long description moved to `cli.py`'s docstring unchanged), the page and every slot route
+were re-checked live, and the façade keeps 163 names for the 136 tests that never learn where they
+live.
 
 ### 15. No dependency manifest for `library-app`
 No `pyproject.toml` or `requirements.txt`; tests bootstrap with `sys.path.insert(0, parents[1])`;
