@@ -137,7 +137,8 @@ The "Reject" chip works (it answers a bucket name), but the CLI's `--on-reject r
 **Fix:** a small select in the destinations pane, or a `_rejected` chip that sends
 `on_reject: "reject"`; either way, one option the page actually uses.
 
-### 12. Each Load and each Finish walks the entire tree
+### 12. Each Load and each Finish walks the entire tree — **closed, and the premise was wrong**
+ (measured: the walk is 4–17 ms; the real answer is "keep it, but define it once")
 `sorter.py` — `media_review_queue` (~4413) and `review_media` (~3947) both use
 `root.rglob("_ambiguous/*")`.
 
@@ -147,11 +148,29 @@ commit, while only `<bucket>/_ambiguous/` matters.
 **Fix:** iterate `root.iterdir()` and look in `<child>/_ambiguous` / `<child>/<dim>/_ambiguous`, or
 keep a tiny index in `review-session.json` (paths + mtime) and refresh incrementally.
 
-**Plan (round 15):** the shallow walk in *one* helper used by all three call sites (so the pane, the
-commit and a re-ask cannot disagree about what is pending), with a one-shot `rglob` fallback + `warn`
-when the shallow walk finds nothing but an `_ambiguous` directory exists deeper — a hand-nested folder
-is then still reviewed, slowly and loudly instead of being missed. The session index is the next step
-only if a real library is still slow, and it would live in that same helper.
+**Measured first (round 15), on synthetic libraries:**
+
+| Tree | `rglob` | bounded two-level walk |
+|---|---|---|
+| 20,000 files, 12 directories (flat) | 4.5 ms | 4.2 ms — a wash |
+| 10,000 files, 1,242 directories (`album/year/month/`) | 16.4 ms | 2.2 ms (7.6×) |
+| 2,000 pending pictures in one group | 26.9 ms | 7.5 ms (3.6×) |
+
+So the finding was **half wrong**: the cost scales with *directories and pending items*, not with
+"50k photos", and at its worst it is 17 ms once per Load — invisible. A bounded walk also silently
+**ignores** a group someone nested by hand whenever a shallower group exists, and an unreviewed
+picture is worse than 14 ms. It was implemented, measured against the numbers above, and dropped.
+
+**What survived:** the pending definition lives in **one** function, `_ambiguous_groups`, used by the
+queue, the commit (`review_media`) and a re-ask (`media_recheck`) — they can no longer disagree about
+what is pending. Building the tests for it turned up two real bugs, both fixed:
+the walk counted *any* non-`.json` file as a pending picture (a stray `notes.txt` in a group would
+have been "reviewed" and moved), and under `--layout tree` the bucket was read as `path.parent.parent.name`,
+i.e. the *dimension* folder — the pane asked "Keep this in real_life?" and the shortlist was computed
+from `real_life` instead of `Charts & Data`. Both are pinned by `TestAmbiguousWalk`.
+
+If a real library ever shows a slow Load, the order is: page the queue (80 ms at 2,000 pending), then
+revisit the walk — with the numbers above in hand, not the intuition.
 
 ### 13. The review page is a 19 KB string literal inside `sorter.py` — **fixed** (`web/review.html` + `tools/check_review_page.py`)
 `sorter.py` — `REVIEW_HTML` (~2920–3150).

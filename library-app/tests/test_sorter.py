@@ -2319,6 +2319,86 @@ class TestCliExtras(SorterTest):
 
 
 
+class TestAmbiguousWalk(SorterTest):
+    """One definition of "what is still pending", shared by pane, commit and re-ask (#12).
+
+    The walk itself stays a full `rglob`: a bounded two-level walk is faster on a deep
+    tree but misses a hand-nested group whenever a shallow one exists, and an unreviewed
+    picture is worse than 14 ms (see REVIEW.md #12 for the measurements).
+    """
+
+    def tree(self):
+        root = self.dir / "out"
+        for bucket, name in (("Objects", "box.png"), ("Scenery", "hill.png")):
+            group = root / bucket / "_ambiguous"
+            group.mkdir(parents=True)
+            (group / name).write_bytes(png_bytes(8, 8))
+            (group / f"{name}.json").write_text("{}")     # sidecars are not pending
+        return root
+
+    def test_a_hand_nested_group_is_found_not_skipped(self):
+        """The shape nobody writes by accident must still be reviewed."""
+        root = self.tree()
+        deep = root / "Objects" / "a" / "b" / "_ambiguous"
+        deep.mkdir(parents=True)
+        (deep / "deep.png").write_bytes(png_bytes(8, 8))
+        queue = sorter.media_review_queue(root)
+        self.assertEqual(sorted(item["name"] for item in queue["items"]),
+                         ["box.png", "deep.png", "hill.png"])
+
+    def test_a_bucket_shaped_root_is_still_reviewed(self):
+        """`--media-root` can point straight at the folder that holds the group."""
+        root = self.dir / "out"
+        group = root / sorter.REVIEW_DIR
+        group.mkdir(parents=True)
+        (group / "solo.png").write_bytes(png_bytes(8, 8))
+        queue = sorter.media_review_queue(root)
+        self.assertEqual([item["name"] for item in queue["items"]], ["solo.png"])
+
+    def test_sidecars_and_non_files_are_not_pending(self):
+        root = self.tree()
+        (root / "Objects" / "_ambiguous" / "notes.txt").write_text("x")
+        walked = [str(path) for path in sorter._ambiguous_groups(root)]
+        self.assertEqual(sorted(Path(p).name for p in walked), ["box.png", "hill.png"])
+
+    def test_a_tree_layout_group_is_named_after_its_bucket(self):
+        """`--layout tree` parks a picture a folder deeper; the bucket is still the bucket."""
+        root = self.dir / "out"
+        group = root / "Charts & Data" / "real_life" / "_ambiguous"
+        group.mkdir(parents=True)
+        (group / "chart.png").write_bytes(png_bytes(8, 8))
+        item = sorter.media_review_queue(root)["items"][0]
+        self.assertEqual(item["bucket"], "Charts & Data")
+        self.assertEqual(item["question"], "Keep this in Charts & Data?")
+        # a "yes" still promotes in place, inside the dimension folder
+        with self.quiet():
+            sorter.review_media(root, sorter.Answers([(str(group / "chart.png"), True)]),
+                                options=sorter.ReviewOptions(no_prompt=True))
+        self.assertTrue((root / "Charts & Data" / "real_life" / "chart.png").is_file())
+        record = json.loads((root / sorter.REVIEW_JOURNAL).read_text().splitlines()[-1])
+        self.assertEqual(record["changes"][0]["from"], "Charts & Data")
+
+    def test_the_pane_and_the_commit_see_the_same_list(self):
+        root = self.tree()
+        queue = sorter.media_review_queue(root)
+        walked = [str(path) for path in sorter._ambiguous_groups(root)]
+        self.assertEqual(sorted(item["path"] for item in queue["items"]), walked)
+        with self.quiet():
+            stats = sorter.review_media(
+                root, sorter.Answers(),
+                options=sorter.ReviewOptions(dry_run=True, no_prompt=True))
+        self.assertEqual(stats["asked"], len(walked))
+        self.assertEqual(stats["dry"], len(walked))
+
+    def test_recheck_reads_the_same_list(self):
+        """A re-ask must argue about the same pictures the pane is showing."""
+        root = self.tree()
+        with unittest.mock.patch.object(sorter, "_ambiguous_groups",
+                                        side_effect=AssertionError("recheck made its own list")):
+            with self.assertRaises(AssertionError):
+                sorter.media_recheck(root, self.base, ruleset=None)
+
+
 class TestLayering(unittest.TestCase):
     """`sorter.py` is a facade: the leaf modules own the code, the CLI stays put.
 

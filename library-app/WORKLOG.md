@@ -16,6 +16,7 @@ options and the numbers behind each round. Newest sections are at the bottom.
 10. Page truth, a Colab cell for the sorter, and a changelog
 11. The page is a file, and the codec no longer guesses
 12. The 4.9 k-line file becomes a package (review #14, stage 1)
+13. Pending defined once, and a finding that did not survive its measurement
 
 # WORKLOG — chronological session log
 
@@ -922,4 +923,53 @@ two lines each and the review log is the point of rounds 5–8):
   than the page.
 
 Tests: 116 -> **122**.
+
+## Pending defined once, and a finding that did not survive its own measurement
+
+Review #12 ("each Load and each Finish walks the entire tree") looked like the last real performance
+item, and the plan was a bounded walk with an `rglob` fallback. The first job was to measure.
+
+**First implementation was 15x slower.** Replacing `rglob` with
+`root.iterdir()` -> `child / "_ambiguous"` -> `child.is_dir()` cost **65.6 ms** on a 20k-file library
+where `rglob` took 4.4 ms, because `Path.is_dir()` issues one `stat` per entry while `rglob`'s
+scandir-based selector uses the type the directory listing already carries. Re-written on
+`os.scandir` + `DirEntry.is_dir()` it came back to 4.2 ms -- and that measurement is the reason the
+final code does not use `pathlib` for a walk.
+
+**Then the premise fell apart.**
+
+| Tree | `rglob` | bounded walk |
+|---|---|---|
+| 20,000 files, 12 dirs (flat, the common case) | 4.47 ms | 4.16 ms |
+| 10,000 files, 1,242 dirs (`album/year/month/`) | 16.40 ms | 2.16 ms |
+| 2,000 pending pictures in one group | 26.87 ms | 7.48 ms |
+
+The walk is cheap: 4 ms typical, 17 ms on a pathological tree, paid once per Load. The numbers also
+showed where the queue's cost really is -- **per pending item** (80 ms for 2,000 pictures = sidecar
+JSON + candidate shortlists), not per library file, which is the opposite of what the finding assumed.
+
+**And the bounded walk had a correctness smell.** It only looked two levels deep, so a group nested by
+hand (`Objects/a/b/_ambiguous/`) was invisible *whenever a shallow group existed* -- found when alone,
+skipped when not, the worst of both worlds. A picture that never gets reviewed is worse than 14 ms, so
+the walk stays `rglob`, and the docstring now carries the numbers plus the one condition under which to
+revisit it.
+
+**What the round actually delivered.** The pending definition had been written three times
+(`review_media`, `media_review_queue`, `media_recheck`) -- the drift #5 fixed for the rules taxonomy. It
+is one function now, `_ambiguous_groups`, and writing its tests found two live bugs:
+
+- the filter was "a file that is not `.json`", so a stray `notes.txt` inside `_ambiguous/` counted as
+  a pending picture and a Finish would have moved it into a bucket. It now requires one of the
+  extensions a sort run actually copies (`IMAGE_EXTS | EXTRA_EXTS`).
+- under `--layout tree` the bucket was read as `path.parent.parent.name`, which is the *dimension*
+  folder: the pane asked "Keep this in real_life?" and computed the shortlist from `real_life`
+  instead of `Charts & Data`. Both sites now take the first path component under the root; a "yes"
+  still promotes in place, inside the dimension folder.
+
+Verified live on the slot: 4 pending (`Characters`, `Objects`, `Scenery`, plus a tree-layout
+`Charts & Data/real_life/_ambiguous/chart.png`), the stray `notes.txt` untouched, the deep group named
+`Charts & Data`, a cross-bucket move landed in `Charts & Data/box.png`, and the journal records the
+true `from` bucket.
+
+Tests: 122 -> **128**.
 

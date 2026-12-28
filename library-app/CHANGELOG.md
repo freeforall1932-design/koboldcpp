@@ -3,6 +3,18 @@
 Newest first. The reasoning behind each round lives in `WORKLOG.md`; this file is for skimming and
 for "when did that change?".
 
+## Round 15 — one definition of "pending", and a finding that did not survive measurement
+- Review #12 said every Load and every Finish walks the whole tree. Measured: 4.5 ms flat 20k-file
+  library, 16.4 ms on a 10k-file library with 1,242 directories, 80 ms for a queue of 2,000 pending
+  items. A bounded walk is 7.6× faster on the deep tree but silently ignores a hand-nested group, so
+  it was dropped; the walk stays and is now defined **once** (`_ambiguous_groups`) for the pane, the
+  commit and a re-ask.
+- Two bugs the new tests found, fixed: any non-`.json` file counted as a pending picture (a stray
+  `notes.txt` would be reviewed and moved), and under `--layout tree` the bucket was named after the
+  *dimension* folder, so the pane asked "Keep this in real_life?" and shortlisted from the wrong
+  bucket.
+- Tests 122 -> 128.
+
 ## Round 14 — the sorter becomes a package (review #14, stage 1)
 - `sorter.py` (4,908 lines) is now a façade: the protobuf codec, the rules engine + prompts, the
   session/journal layer and the shared plumbing moved to `library_sorter/{common,protobuf,rules,

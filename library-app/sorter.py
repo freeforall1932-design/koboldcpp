@@ -2744,6 +2744,48 @@ class ReviewOptions:
         return replace(self, ruleset=ruleset) if ruleset is not None else self
 
 
+def _ambiguous_groups(root):
+    """Every pending picture under ``root`` — one definition, three call sites.
+
+    The pane (:func:`media_review_queue`), the commit (:func:`review_media`) and a re-ask
+    (:func:`media_recheck`) all ask "what is still pending?". Answering that in three
+    places is how a pane and a commit drift apart, so it is answered here once; sidecars
+    (``*.json``) are metadata, not pending pictures.
+
+    ``rglob`` is deliberate, and measured (REVIEW.md #12): 4.5 ms on a flat 20k-file
+    library, 16.4 ms on a 10k-file library with 1,242 directories. A bounded two-level
+    walk is 7.6x faster on that second tree, but it *silently ignores* a group someone
+    nested by hand whenever a shallower group exists — a picture that never gets reviewed
+    is worse than 14 ms. If a real library ever shows a slow Load, make this function
+    faster (or page the queue, which is 80 ms at 2,000 pending), do not make it narrower.
+
+    Only pictures count: sidecars (``*.json``) are metadata, and the sort run only ever
+    copies the extensions it accepts, so a stray ``notes.txt`` in a group is left alone
+    instead of being reviewed (and moved) as if it were a picture.
+    """
+    root = Path(root)
+    exts = IMAGE_EXTS | EXTRA_EXTS
+    return sorted(path for path in root.rglob(f"{REVIEW_DIR}/*")
+                  if path.is_file() and path.suffix.lower() in exts)
+
+
+def _bucket_of(path, root):
+    """The bucket a pending picture belongs to: its first folder under ``root``.
+
+    ``<root>/<bucket>/_ambiguous/x.png`` and ``<root>/<bucket>/<dim>/_ambiguous/x.png``
+    (``--layout tree``) both belong to ``<bucket>`` — reading ``path.parent.parent.name``
+    instead names the *dimension* folder on the second shape, so the pane asked "Keep
+    this in real_life?" and the shortlist was computed from the wrong bucket.
+    """
+    try:
+        parts = Path(path).relative_to(root).parts
+    except ValueError:
+        parts = ()
+    if len(parts) > 1:
+        return parts[0]
+    return Path(path).parent.parent.name
+
+
 def review_media(root, answers=None, args=None, options=None):
     """Walk every <bucket>/_ambiguous/ group; one question, then the next bucket or a pick."""
     root = Path(root).expanduser()
@@ -2751,8 +2793,7 @@ def review_media(root, answers=None, args=None, options=None):
         die(f"{root} is not a folder — pass the --out directory of a media run")
     answers = answers if isinstance(answers, Answers) else Answers()
     opts = options if isinstance(options, ReviewOptions) else ReviewOptions.from_args(args)
-    files = sorted(p for p in root.rglob(f"{REVIEW_DIR}/*") if p.is_file()
-                   and not p.name.endswith(".json"))
+    files = _ambiguous_groups(root)
     stats = {"asked": 0, "kept": 0, "rejected": 0, "moved": 0, "skipped": 0, "dry": 0}
     if not files:
         info(f"nothing to review: no {REVIEW_DIR}/ groups under {root}")
@@ -2774,7 +2815,7 @@ def review_media(root, answers=None, args=None, options=None):
         if limit and stats["asked"] >= limit:
             break
         bucket_dir = path.parent.parent
-        bucket = bucket_dir.name
+        bucket = _bucket_of(path, root)
         decision = {"bucket": bucket}
         probe = {}
         sidecar = _sidecar_of(path)
@@ -3067,8 +3108,7 @@ def media_review_queue(out_dir, ruleset=None):
     if not root.is_dir():
         raise SlotError(f"{root} is not a folder")
     items = []
-    for path in sorted(p for p in root.rglob(f"{REVIEW_DIR}/*")
-                       if p.is_file() and not p.name.endswith(".json")):
+    for path in _ambiguous_groups(root):
         payload = {}
         sidecar = _sidecar_of(path)
         if sidecar.is_file():
@@ -3076,9 +3116,9 @@ def media_review_queue(out_dir, ruleset=None):
                 payload = json.loads(sidecar.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 payload = {}
-        decision = payload.get("decision") or {"bucket": path.parent.parent.name}
+        bucket = _bucket_of(path, root)
+        decision = payload.get("decision") or {"bucket": bucket}
         probe = payload.get("probe") or {}
-        bucket = path.parent.parent.name
         candidates = candidate_buckets(ruleset, decision, probe,
                                        path.stem.replace("_", " "))
         recheck = payload.get("recheck") or {}
@@ -3126,8 +3166,7 @@ def media_recheck(out_dir, base, paths=None, ruleset=None, model_name="", limit=
     if not root.is_dir():
         raise SlotError(f"{root} is not a folder")
     ruleset = ruleset if ruleset is not None else load_rules(None, "media")
-    files = sorted(p for p in root.rglob(f"{REVIEW_DIR}/*") if p.is_file()
-                   and not p.name.endswith(".json"))
+    files = _ambiguous_groups(root)
     wanted = [str(item) for item in (paths or []) if str(item).strip()]
     if wanted:
         exact = set(wanted)
