@@ -388,6 +388,49 @@ checks its ids and script in CI, and the Colab cell downloads it with the module
 Media routes are **off** unless the slot is started with `--media-root DIR` (repeatable) and refuse
 any path outside those roots — the slot never wanders the filesystem on a caller's word.
 
+### The Phase 0 worksheet — turn a run into numbers, not impressions
+
+`WORKLIST.md` makes one real-device pass the gate for everything else, and a gate is only a gate
+if it produces a table. After the run (and after the review loop has been through the flagged
+items), one command reads the files the run already wrote:
+
+```bash
+python3 tools/phase0_report.py --out ~/Pictures/sorted            # the worksheet
+python3 tools/phase0_report.py --out ... --json                   # same numbers, for a notebook
+python3 tools/phase0_report.py --out ... --strict                 # exit 1 if a bar fails
+python3 tools/phase0_report.py --out ... --audit 40 --seed 1      # sample the unreviewed 40
+```
+
+It reads `sort-report.jsonl`, `sort-manifest.jsonl` and the review artefacts
+(`review-answers.jsonl`, then the journal, then `review-session.json`) — no model, no network, so
+it runs against a folder copied out of Colab just as well as in the session that made it. The
+sorter's Colab cell downloads it with the modules (`/content/libraryapp/tools/phase0_report.py`),
+and the cell's fallback list carries it too, so a rate-limited notebook still gets the worksheet:
+
+| Printed | Meaning | Bar |
+|---|---|---|
+| items, per-bucket count and share | what the run filed, and how unevenly | — |
+| **who decided** — rule / model / default | how much the free rules layer actually carried | — |
+| review volume | share of items flagged `needs_review` | ≤20% |
+| **default-hit rate** | of the reviewed items, how many were *already* in the right bucket | ≥80% |
+| escalation share | share re-asked by the `+2nd` pass — counted on its own line, never as a decider | ≤20% |
+| **miss rate per bucket** | misses ÷ reviewed items in that bucket | recorded, not estimated |
+| throughput | `ts` deltas in the manifest → items/minute, whole wall clock | fits a T4 |
+
+Then a `Where the misses went` line (`Scenery -> Charts & Data (1)`) so Phase 1's prompt/rule
+step has a target instead of a guess.
+
+Four of the plan's seven measures are computed from the run itself (review volume, default-hit,
+escalation share, per-bucket miss rate); the other three **cannot** be, and are printed as blanks on
+purpose — VRAM headroom (`nvidia-smi` during the run), the one restored `.tachibk` on a phone, and
+tokens per 100 items. A tool that filled those in would be inventing them.
+
+The miss and default-hit rates only exist where a human looked, so a 100-item run reviewed four
+times would report four items of truth. `--audit N` closes that hole: it writes
+`phase0-audit.jsonl` with `verdict` empty for N seeded-random **unreviewed** items — fill in `ok`
+or the bucket it should have been, and the next run folds them in automatically (no `--labels`
+needed) as if they had been reviewed.
+
 ### Perception is cached, policy is not
 
 `sorter.py` caches the **labels** (`subject`/`content`/`dimension`/`nsfw`/tags/evidence) per file
@@ -554,7 +597,7 @@ breaks and nothing is silent — `check_model` still reports what it has. `pytho
 the suites need no install at all:
 
 ```bash
-python -m unittest discover -s library-app/tests -t library-app   # both suites, 216 tests
+python -m unittest discover -s library-app/tests -t library-app   # both suites, 225 tests
 ```
 
 `TestPackaging` reads `pyproject.toml` and fails if it drifts: a script pointing at a function that
@@ -564,7 +607,7 @@ moved, a module missing from the manifest, or the README forgetting the extra.
 
 ```bash
 python3 library-app/tests/test_librarian.py   # 63 tests
-python3 library-app/tests/test_sorter.py      # 153 tests
+python3 library-app/tests/test_sorter.py      # 162 tests
 ```
 
 63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
@@ -580,7 +623,7 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
 containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
 7 image-dependent tests skip cleanly without it.
 
-`test_sorter.py` (153 tests, same mock-server approach) covers the protobuf codec (wire order and
+`test_sorter.py` (162 tests, same mock-server approach) covers the protobuf codec (wire order and
 unknown fields), gzip/zip/raw backup containers, category creation + membership merge +
 `favorite` defaulting, report/cache output, `--out == --backup` refusal, dangling-order
 tolerance, the rules engine (priority, tie-break, `all`/`none`, namespaces, `re:` terms, word
@@ -601,7 +644,10 @@ moved definition is duplicated, and importing all eleven modules never drags in 
 the packaging manifest (`pyproject.toml` parses, every console script resolves, the declared
 modules equal the directory, the README documents the extra), and the two-endpoint split
 (`--second-url` routing, per-endpoint bearers, a dead escalation endpoint leaving the first reading,
-and the slot forwarding the flags).
+and the slot forwarding the flags), and the Phase 0 worksheet (`tools/phase0_report.py` against a
+synthetic report + answers + journal: the per-bucket counts and miss rates, deciders kept apart from
+the escalation count, `--strict` exiting 1 on a failed bar, the seeded `--audit` skeleton, and a
+filled-in audit file being picked up without `--labels`).
 
 ## Roadmap
 
@@ -622,8 +668,9 @@ and the slot forwarding the flags).
 - [x] **Sorter** (`sorter.py` → `library_sorter/`): rule-first bucketing for Mihon backups
       (categories + ComicInfo.xml, add-only, validated rewrite) and for arbitrary picture folders
       (2D/3D/real, character vs object vs screenshot vs chart), with model fallback, suggestion
-      confirm/auto, resume, a two-pane review loop with a journal, an HTTP slot, and 153 offline
-      tests. The escalation pass can run on a second endpoint (`--second-url`).
+      confirm/auto, resume, a two-pane review loop with a journal, an HTTP slot, and 162 offline
+      tests. The escalation pass can run on a second endpoint (`--second-url`), and
+      `tools/phase0_report.py` turns a real run into the seven Phase 0 numbers.
 - [ ] Sorter: validate a rewritten `.tachibk` on a real phone restore (Mihon + a TachiyomiSY
       fork) — schema is confirmed in source, but a round-trip through the app is the final word.
 - [ ] Sorter: expose the media taxonomy per-bucket `tags` in the sidecar so the nh-dw-2.0 UI can

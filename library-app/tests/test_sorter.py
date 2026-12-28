@@ -2837,6 +2837,171 @@ class TestJournalResilience(SlotHTTPMixin, SorterTest):
         self.assertEqual(logged, {f"p{n}.png" for n in range(6)})
 
 
+def load_phase0():
+    """The Phase 0 worksheet is a tool, not a module: load it from its path, once."""
+    cached = globals().get("_PHASE0")
+    if cached is None:
+        path = Path(__file__).resolve().parents[1] / "tools" / "phase0_report.py"
+        spec = importlib.util.spec_from_file_location("phase0_report", path)
+        cached = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cached)
+        globals()["_PHASE0"] = cached
+    return cached
+
+
+class TestPhase0Report(unittest.TestCase):
+    """`tools/phase0_report.py` — the numbers the plan gates on, from a real run's files."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.tool = load_phase0()
+
+    def report(self, rows, name=None):
+        path = self.root / (name or sorter.REPORT_NAME)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return path
+
+    def answers(self, rows, name=None):
+        path = self.root / (name or "review-answers.jsonl")
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return path
+
+    def row(self, name, bucket, source="model", review=False):
+        return {"src": str(self.root / name), "dest": "", "bucket": bucket,
+                "source": source, "confidence": 0.8, "why": "", "needs_review": review,
+                "question": "", "candidates": [], "meta": {}, "probe": {}}
+
+    def test_the_names_it_reads_are_the_names_the_sorter_writes(self):
+        self.assertEqual(self.tool.REPORT_NAME, sorter.REPORT_NAME)
+        self.assertEqual(self.tool.MANIFEST_NAME, sorter.MANIFEST_NAME)
+        self.assertEqual(self.tool.REVIEW_JOURNAL, sorter.REVIEW_JOURNAL)
+        self.assertEqual(self.tool.REVIEW_SESSION, sorter.REVIEW_SESSION)
+
+    def test_counts_shares_and_bars_come_from_the_report(self):
+        rows = [self.row(f"a{i}.png", "Objects" if i < 6 else "Scenes",
+                         source="rule" if i < 3 else ("model+2nd" if i < 5 else "model"),
+                         review=i >= 7)
+                for i in range(10)]
+        self.report(rows)
+        data = self.tool.build_report(self.root)
+        self.assertEqual(data["items"], 10)
+        self.assertEqual(data["review_flagged"], 3)
+        self.assertEqual(data["escalated"], 2)
+        self.assertEqual(data["sources"]["rule"]["items"], 3)
+        self.assertEqual(data["sources"]["model"]["items"], 7,
+                         "the +2nd rows are model decisions that were re-read, not a 5th kind")
+        self.assertEqual(data["checks"]["review_volume"]["value"], "30.0%")
+        self.assertFalse(data["checks"]["review_volume"]["ok"], "30% is above the 20% bar")
+        self.assertEqual(data["checks"]["escalation_share"]["value"], "20.0%")
+        self.assertTrue(data["checks"]["escalation_share"]["ok"])
+        self.assertIsNone(data["checks"]["default_hit"]["ok"], "nothing was reviewed yet")
+        self.assertEqual(data["truth_source"], "")
+
+    def test_review_answers_give_the_default_hit_rate_and_the_misses(self):
+        rows = [self.row("kept1.png", "Objects", review=True),
+                self.row("kept2.png", "Objects", review=True),
+                self.row("kept3.png", "Scenes", review=True),
+                self.row("moved.png", "Objects", review=True),
+                self.row("quiet.png", "Objects", review=False)]
+        self.report(rows)
+        self.answers([{"path": str(self.root / "kept1.png"), "bucket": "Objects",
+                       "answer": True},
+                      {"path": str(self.root / "kept2.png"), "bucket": "Objects",
+                       "answer": True},
+                      {"path": str(self.root / "kept3.png"), "bucket": "Scenes",
+                       "answer": True},
+                      {"path": str(self.root / "moved.png"), "bucket": "Scenes",
+                       "answer": False}])
+        data = self.tool.build_report(self.root)
+        self.assertEqual(data["truth_source"], "review-answers.jsonl")
+        self.assertEqual(data["judged"], 4)
+        self.assertEqual(data["kept"], 3)
+        self.assertEqual(data["moved"], 1)
+        self.assertEqual(data["checks"]["default_hit"]["value"], "75.0%")
+        self.assertFalse(data["checks"]["default_hit"]["ok"], "75% is below the 80% bar")
+        objects = next(row for row in data["per_bucket"] if row["bucket"] == "Objects")
+        self.assertEqual(objects["reviewed"], 3)
+        self.assertEqual(objects["miss_rate"], "33.3%")
+        self.assertEqual(data["confusions"][0]["move"], "Objects -> Scenes")
+
+    def test_the_journal_is_the_fallback_when_the_answers_log_is_gone(self):
+        self.report([self.row("a.png", "Objects", review=True),
+                     self.row("b.png", "Objects", review=True)])
+        (self.root / sorter.REVIEW_JOURNAL).write_text(json.dumps({
+            "t": "2026-12-28T00:00:00+00:00", "event": "commit", "mode": "media",
+            "asked": 2, "kept": 1, "moved": 1,
+            "changes": [{"id": str(self.root / "a.png"), "name": "a.png", "from": "Objects",
+                         "to": None},
+                        {"id": str(self.root / "b.png"), "name": "b.png", "from": "Objects",
+                         "to": "Scenes"}],
+        }) + "\n", encoding="utf-8")
+        data = self.tool.build_report(self.root)
+        self.assertEqual(data["truth_source"], sorter.REVIEW_JOURNAL)
+        self.assertEqual((data["kept"], data["moved"]), (1, 1))
+
+    def test_the_session_is_the_last_fallback(self):
+        self.report([self.row("a.png", "Objects", review=True)])
+        (self.root / sorter.REVIEW_SESSION).write_text(json.dumps({
+            "staged": [], "committed": [{"key": str(self.root / "a.png"), "bucket": "kept"}]}),
+            encoding="utf-8")
+        data = self.tool.build_report(self.root)
+        self.assertEqual(data["truth_source"], sorter.REVIEW_SESSION)
+        self.assertEqual(data["kept"], 1)
+
+    def test_audit_samples_only_the_unreviewed_and_labels_fold_back_in(self):
+        rows = [self.row(f"r{i}.png", "Objects", review=True) for i in range(2)]
+        rows += [self.row(f"u{i}.png", "Scenes") for i in range(6)]
+        self.report(rows)
+        self.answers([{"path": str(self.root / "r0.png"), "bucket": "Objects", "answer": True},
+                      {"path": str(self.root / "r1.png"), "bucket": "Objects", "answer": True}])
+        path, sampled, pending = self.tool.write_audit(self.root, 3, seed=7)
+        self.assertEqual((sampled, pending), (3, 6))
+        audit = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertNotIn(str(self.root / "r0.png"), {row["src"] for row in audit})
+        self.assertEqual([row["verdict"] for row in audit], ["", "", ""])
+
+        for index, row in enumerate(audit):
+            row["verdict"] = "ok" if index == 0 else "Objects"   # one right, two misses
+        path.write_text("".join(json.dumps(row) + "\n" for row in audit), encoding="utf-8")
+        data = self.tool.build_report(self.root, labels_path=path)
+        self.assertIn("phase0-audit.jsonl", data["truth_source"])
+        self.assertEqual(data["judged"], 5)
+        self.assertEqual(data["moved"], 2, "two of the three hand labels are misses")
+
+        # and the filled-in audit file is picked up without --labels
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.tool.main(["--out", str(self.root)]), 0)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            self.tool.main(["--out", str(self.root), "--json"])
+        self.assertIn("phase0-audit.jsonl", json.loads(buffer.getvalue())["truth_source"])
+
+    def test_strict_exits_nonzero_when_a_bar_fails(self):
+        rows = [self.row(f"a{i}.png", "Objects", review=i < 6) for i in range(10)]
+        self.report(rows)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.tool.main(["--out", str(self.root)]), 0)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.tool.main(["--out", str(self.root), "--strict"]), 1)
+
+    def test_no_rows_is_a_clear_error(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.tool.build_report(self.root)
+        self.assertIn(sorter.REPORT_NAME, str(caught.exception))
+
+    def test_json_output_matches_the_table(self):
+        self.report([self.row("a.png", "Objects")])
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            self.assertEqual(self.tool.main(["--out", str(self.root), "--json"]), 0)
+        data = json.loads(buffer.getvalue())
+        self.assertEqual(data["items"], 1)
+        self.assertEqual(data["buckets"][0]["bucket"], "Objects")
+
+
 class TestPackaging(unittest.TestCase):
     """`pyproject.toml` is a claim about this directory; these check it is still true.
 

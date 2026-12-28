@@ -3,6 +3,39 @@
 Newest first. The reasoning behind each round lives in `WORKLOG.md`; this file is for skimming and
 for "when did that change?".
 
+## Round 21 — the Phase 0 gate gets a worksheet (and the detector question gets an answer)
+- `tools/phase0_report.py`: one command over the folder `media` already wrote
+  (`--out ~/Pictures/sorted`) that prints the seven Phase 0 numbers with their bars — items and
+  per-bucket shares, **who decided** (rule / model / default), review volume (≤20%), **default-hit
+  rate** (≥80%), escalation share (≤20%) on its own line, **miss rate per bucket**, and throughput
+  from the manifest's `ts`. Markdown by default so the `WORKLOG` entry is a paste, `--json` for a
+  notebook, `--strict` to exit 1 when a bar fails. No model, no network: it reads `sort-report.jsonl`,
+  `sort-manifest.jsonl` and the review artefacts (answers log → journal → session).
+- Four of the plan's seven measures come out of the folder; the three it **cannot** read — VRAM
+  headroom, the one restored `.tachibk`, tokens per 100 items — are printed as blanks instead of
+  being guessed. A worksheet that awards itself those would be the exact failure the plan revision
+  was written to prevent.
+- The sorter's Colab cell now downloads `library-app/tools/` too (`_py_files("tools")`, plus an
+  entry in the fallback list that `check_colab_packages.py` verifies), so the worksheet can be run
+  in the session that produced the folder — it was already stdlib-only and model-free.
+- `--audit N [--seed S]` writes `phase0-audit.jsonl` — seeded-random **unreviewed** items with empty
+  `verdict` fields. Fill them with `ok` or the bucket it should have been and the next run folds them
+  in with no flags, so a 100-item run reviewed four times stops reporting four items of truth.
+- Escalations are not a fourth decider: `+2nd` was landing in the `model` bucket *and* being counted
+  in the escalation share. The report now prints deciders (summing to 100%) and
+  `Re-read by the escalation pass` separately.
+- Three defects the new tests caught: `read_jsonl` crashed on a folder that had no answers log, the
+  "what is still unreviewed" filter matched every report row against itself (it now keys off the
+  answered set), and a hand label of `ok` was being stored as a *bucket* named ok.
+- 9 new tests (`TestPhase0Report`) → **162** in `test_sorter.py`; `library-app/tools/*.py` joined the
+  CI pyflakes step, so a tool outside the package cannot rot silently.
+- Docs: README gets the command, the table of what each number means and where it comes from, and the
+  blanks caveat; its test counts (216 / 153) were stale and are now 225 / 162. `WORKLIST.md` Phase 0
+  points every row at the command and a passing `--strict` is now part of "definition of done".
+- Scope clarified in `WORKLIST.md` Phase 1: the detector sidecar belongs to the **sorting** job (what
+  is *in* a picture → better bucket + confidence), not to `librarian find` / Mihon search — that path
+  is the escalation shortlist and needs no detector.
+
 ## Round 20 — the plan becomes a gate, and the docs stop lying
 - `WORKLIST.md` opens with **"The plan now"**: the settled decisions (rules-first, the 598-line
   façade, the CLI in `cli.py`, packaging-as-metadata, two endpoints, no llama.cpp patch), then

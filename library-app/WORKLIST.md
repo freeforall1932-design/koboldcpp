@@ -37,12 +37,27 @@ is chosen from those numbers.
 | Measure | Where it comes from | Bar |
 |---|---|---|
 | ≥100 real pictures, ≥50 real Mihon entries | `--mode auto`, dry run first | the run completes unattended |
-| per-bucket miss rate | read ~40 report rows by hand | recorded, not estimated |
-| review volume (share of items flagged) | `needs_review` count | ≤20% of items |
-| the flagged items' *default* is right | the pane's "Use defaults" path | ≥80% of them |
-| escalation share | `source` ending in `+2nd` | ≤20% — above that the first pass is the problem, not the model |
+| per-bucket miss rate | the worksheet, over hand-labelled items (`--audit 40`) | recorded, not estimated |
+| review volume (share of items flagged) | the worksheet (`needs_review` count) | ≤20% of items |
+| the flagged items' *default* is right | the worksheet, from the review artefacts | ≥80% of them |
+| escalation share | the worksheet (`source` ending in `+2nd`) | ≤20% — above that the first pass is the problem, not the model |
 | one restored `.tachibk` | Mihon + a TachiyomiSY fork on a phone | restores, categories intact |
-| wall clock + tokens per 100 items, VRAM headroom | the slot's log, `nvidia-smi` | fits a T4 with room to spare |
+| wall clock + tokens per 100 items, VRAM headroom | the worksheet, the slot's log, `nvidia-smi` | fits a T4 with room to spare |
+
+**The numbers come out of one command now, not out of memory.** After the run and the review loop:
+
+```bash
+python3 tools/phase0_report.py --out ~/Pictures/sorted --audit 40   # worksheet + a sample to label
+# fill in phase0-audit.jsonl by hand ("ok", or the bucket it should have been), then:
+python3 tools/phase0_report.py --out ~/Pictures/sorted --strict     # exit 1 if a bar fails
+```
+
+It reads `sort-report.jsonl`, `sort-manifest.jsonl` and the review artefacts (no model, no network)
+and prints every number in the table above with its bar — except the last three groups it cannot
+see: VRAM headroom, the phone restore and tokens/100 come out as blanks to fill in by hand, because
+a worksheet that estimates them is how an assumption gets mistaken for a measurement.
+`--strict` is what turns "I think it went well" into a pass/fail. The output is markdown, so the
+`WORKLOG.md` entry is a paste, not a transcription.
 
 ### Phase 1 — the quality loop, cheapest first (each step chosen by Phase 0)
 
@@ -55,7 +70,10 @@ is chosen from those numbers.
 4. **A detector sidecar**: only if the misses are *geometry-shaped* — wrong count, wrong focus, a
    novel object — and Phase 0 shows a meaningful share of escalations failing for that reason. It
    arrives behind `--second-url` (or as an `object:`/`count:` rule namespace) and never in the
-   primary path.
+   primary path. It belongs to this job — the **sorting** job — and only to it: it answers questions
+   about what is *inside* a picture (crop box, subject/face/text region, duplicate-or-same-character
+   evidence) to improve a bucket and its confidence. It is not a search tool: `librarian find` and the
+   `--second-url` shortlist answer "which of my things is this", and neither needs a detector.
 
 ### Phase 2 — deferred, each with a trigger instead of a date
 
@@ -73,7 +91,8 @@ is chosen from those numbers.
 - every guessed item is traceable to the evidence that decided it (`sort-report.jsonl`, sidecars);
 - a crash at any point resumes without re-asking (journal + manifest + session file);
 - the pane never lies about where a "no" lands (one `RuleSet` on both sides);
-- Phase 0's numbers are in `WORKLOG.md`, and Phase 1's first two steps were chosen from them.
+- Phase 0's numbers are in `WORKLOG.md` (pasted from `tools/phase0_report.py`), `--strict` exits 0
+  on them, and Phase 1's first two steps were chosen from them.
 
 ### Not in this repo, by design
 

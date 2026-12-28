@@ -1219,3 +1219,69 @@ up unable to answer "why is this like this". §A stays; the new section sits abo
 current.
 
 No code changed this round, so the suites are unchanged: 153 / 63 / 40, 216 under one discover.
+
+## The worksheet makes the gate measurable (round 21)
+
+Round 20 turned the plan into a gate: one real-device pass, seven numbers, a bar for each. What it
+did not do is make producing those numbers cheap, and a gate whose numbers come from scrolling a
+JSONL file by eye is a gate that will be negotiated with. So this round is a single tool —
+`tools/phase0_report.py` — whose entire job is to read what a run already wrote and print the table.
+
+**Why a script and not a checklist.** All seven numbers are already on disk, just in four different
+places: counts and deciders in `sort-report.jsonl`, throughput in `sort-manifest.jsonl`'s `ts`,
+per-bucket misses in the review artefacts, and the escalation share in a `source` suffix. Any one of
+them is a `grep`; all seven, consistently, with the same bars applied, is a tool. It also means the
+numbers are reproducible by someone else from the same folder — which is the difference between a
+measurement and a recollection.
+
+**It can't lie about three of them.** VRAM headroom needs `nvidia-smi` during the run, the phone
+restore needs a phone, and tokens per 100 needs the slot's log; none of those exist inside the sorted
+folder. The tool prints them as blanks under a "fill these in by hand" heading. That was a deliberate
+constraint rather than an omission: a worksheet that silently estimates the numbers it cannot see is
+exactly how "the T4 has headroom" becomes an assumption nobody verified.
+
+**The unreviewed majority was the real defect.** Miss rate and default-hit rate can only be computed
+over items a human actually looked at, and the shape of a real pass is 100 items sorted, 4 reviewed.
+Reporting "0% miss rate" off those four is worse than reporting nothing, because it reads like a pass.
+Hence `--audit N`: a seeded sample of the *unreviewed* items written out with empty `verdict` fields,
+labelled by hand in five minutes, and folded back in automatically on the next run (no `--labels`
+needed, which is the flag nobody remembers). `--seed` exists because the first version of the test
+suite assumed which filenames the sample would contain, and it didn't.
+
+**Two counting bugs, both fixed.** The first: `+2nd` — the escalation marker — was falling into the
+`model` bucket, so the decider breakdown both double-counted those items and could show a decider
+total above 100%. Deciders (rule / model / default, summing to the item count) and the escalation
+share are now two separate lines, and that is the honest framing anyway: escalation is a *cost*
+number, not a fourth opinion. The second: "which items are still unreviewed" was implemented with
+the resolver that falls back from a path to a bare name, so every report row matched itself and the
+audit sample came out empty. Filtering on the answered set instead of a lookup fixed it, and the
+lesson generalises — a lookup with fallbacks answers "can this key be resolved", not "was this key
+answered".
+
+**Verified end to end on a synthetic 12-item folder** (4 flagged, 1 genuine miss, 2 escalated):
+`Characters 5 (41.7%) reviewed 2, 0.0%` · `Scenery 4 (33.3%) reviewed 1, 100.0%` ·
+`Objects 3 (25.0%) reviewed 1, 0.0%`; `Who decided: model 58.3% (7) · rule 41.7% (5)`;
+`Re-read by the escalation pass: 2 (16.7%)`; review volume 33.3% **FAIL**, default-right 75.0%
+**FAIL**, escalation 16.7% **PASS**, with `Where the misses went: Scenery -> Charts & Data (1)` —
+i.e. it points Phase 1's cheap prompt/rules step at a named confusion instead of at everything. On
+that fixture `--strict` exits 1, which is the behaviour a Colab cell needs to gate on.
+`12 items in 9.0 min → 1.3/min` comes from the manifest timestamps, coffee breaks included.
+
+**The detector question, answered.** The obvious follow-up to Phase 1 step 4 is "does the detector
+search Mihon, or does it do the sorting?" — the sorting. A detector sidecar answers questions about
+the *image itself* (where the crop box is, which region is the subject/face/text, whether two
+pictures are the same object), which improves a bucket and its confidence for `media`. Nothing about
+it touches Mihon `find`: that path is `librarian find` over the catalog, plus the `--second-url`
+shortlist when a single reading is ambiguous. They are different jobs with different failure modes
+(a wrong bucket versus a wrong search result), and only the first one is geometry-shaped. Written
+into `WORKLIST.md` Phase 1 so the next session doesn't re-litigate it.
+
+**It travels with the notebook.** The Colab cell already asks the contents API for every module
+rather than keeping a list, so it now asks for `library-app/tools/` as well and the fallback list
+(what a rate-limited run uses) carries `tools/phase0_report.py`; `check_colab_packages.py` walks
+that list and fails on a name that does not exist. A Phase 0 pass can therefore be scored in the
+same session that produced the folder, which is where the folder actually lives.
+
+Suites this round: **162 / 63 / 40** (2 skipped), **225** under one `discover`, `check_review_page`
+and `check_colab_packages` green, pyflakes clean including the new `tools/` directory. Phase 0 itself
+still needs the Colab session and a real library — this round only made it cheap to score.
