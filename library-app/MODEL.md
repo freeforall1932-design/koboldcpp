@@ -86,6 +86,39 @@ image prefill is the expensive part, so:
   the reply is an `items[]` array. If a model ever returns the wrong count, the sorter silently
   re-asks those images one at a time — correctness first, speed second.
 
+### Quant, context, or a second endpoint — what to cut first
+
+People reach for Q5/Q4 when a T4 runs out of room. It works, but it is usually the *third* best
+lever, because the budget is not dominated by the weights:
+
+| Lever | What it frees (8B / T4) | What it costs |
+|---|---|---|
+| 32k -> 16k ctx | **≈2.2–2.4 GB** (`CustomCtxSize = 16384`) | multi-image batches and long descriptions share the window; one-image requests at ≤1024 px still fit easily |
+| Q6_K -> Q4_K_M (6.7 -> ≈5.0 GB) | **≈1.7 GB** | a re-download; label quality holds up well for *sorting* (8-way buckets), degrades first on fine attribute wording and JSON discipline |
+| Q6_K -> Q3_K_M (≈3.9 GB) | ≈2.8 GB | starts losing schema obedience — the failure mode is "wrong count in `items[]`", which costs re-asks, not wrong buckets |
+| mmproj Q8_0 -> keep | — | it is only 0.75 GB; quantising the projector hurts *vision* first, so leave it |
+| **a second endpoint** (`--second-url`) | **0 GB on the primary** | one more server (a bigger quant, a different model, or a local CPU one) that only argues about the leftovers |
+
+The reason the last row is worth the plumbing: the escalation pass touches ~5–10% of items, so it
+can live somewhere that would never survive a full run — a Q8 or f16 build, a 30B/32B on a paid
+GPU, or a model running on the Colab CPU while the GPU stays busy. Everything else (bulk filing)
+stays fast on the quant that fits.
+
+Order I would actually spend the bytes:
+
+1. **Drop ctx to 16k** if the run is one-image-at-a-time (`--batch 1`). Free, reversible, no
+   re-download, and it is the largest single win on a T4.
+2. **Drop to Q4_K_M** for large media runs. Sorting is classification: subject/content/dimension
+   survive Q4 fine, and the ambiguity + review loop bounds the cost of a worse call to "one more
+   item to look at", never "a wrong commit".
+3. **Add a second endpoint** rather than upgrade the primary. Q4 files the library, Q6/Q8 (or 30B)
+   argues about the hard 5%, and the bulk pass never waits on the big model.
+4. Only then consider Q3 — and expect the `items[]` arity re-asks to eat the speed win.
+
+What *not* to do: quantise the mmproj (vision degrades first), or lower `--max-side` to 448 px for
+the media flow (the pictures are the evidence; downscaling to indexing size is how "chart" turns
+into "screenshot").
+
 ### If a different model is wanted
 
 Any GGUF + mmproj that (a) accepts multiple images, (b) follows a strict JSON schema, and

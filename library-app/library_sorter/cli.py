@@ -190,6 +190,20 @@ def cmd_init_rules(args):
 
 
 
+def _second(parser):
+    """``--second-url``: the escalation pass may run somewhere else than the bulk pass.
+
+    Kept out of `_common` because `review`/`suggest`/`init-rules` never call a model.
+    """
+    parser.add_argument("--second-url", metavar="URL",
+                        help="endpoint for the escalation pass only (second opinion / "
+                             "re-ask). The bulk pass always uses --url. Point this at a "
+                             "bigger model, a different quant, or a patched sidecar")
+    parser.add_argument("--second-api-key", metavar="KEY",
+                        help="bearer for --second-url. --api-key is never sent to another "
+                             "origin, so a protected escalation endpoint needs its own")
+
+
 def _common(parser):
     parser.add_argument("--url", help="KoboldCpp endpoint base URL (or $KCPP_URL / "
                                        "koboldcpp_endpoint.json)")
@@ -240,6 +254,7 @@ def build_parser():
 
     mihon = sub.add_parser("mihon", help="sort a Mihon/Tachiyomi .tachibk backup into categories")
     _common(mihon)
+    _second(mihon)
     mihon.add_argument("--backup", required=True, help="input .tachibk / .proto / .proto.gz")
     mihon.add_argument("--out", help="output backup (default: <backup>.sorted.tachibk)")
     mihon.add_argument("--report", help="JSONL audit trail (default: <out>.report.jsonl)")
@@ -258,6 +273,7 @@ def build_parser():
 
     media = sub.add_parser("media", help="sort a folder of pictures into out/<bucket>/")
     _common(media)
+    _second(media)
     media.add_argument("--input", required=True, help="folder (or single image) to sort")
     media.add_argument("--out", required=True, help="output root")
     media.add_argument("--layout", choices=("flat", "tree"), default="flat",
@@ -293,6 +309,7 @@ def build_parser():
                             "the browser copy survives a restart")
     serve.add_argument("--url", help="KoboldCpp endpoint for classify/sort (default: probe)")
     serve.add_argument("--api-key", help="Bearer token for the endpoint")
+    _second(serve)
     serve.add_argument("--max-upload-mb", type=int, default=256)
     serve.add_argument("--reject-bucket", default=None,
                        help="where a 'no' answer sends a Mihon entry (default: Unsorted)")

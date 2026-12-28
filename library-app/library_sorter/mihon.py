@@ -40,7 +40,9 @@ from .model import (
     cache_worthy,
     chat,
     check_model,
+    check_second,
     require_vision,
+    second_endpoint,
 )
 
 from .protobuf import (
@@ -264,9 +266,9 @@ def _model_classify_image(base, ruleset, manga, image_path, args):
 
 
 
-def _mihon_second_opinion(base, ruleset, cover, args):
+def _mihon_second_opinion(base, ruleset, cover, args, api_key=None):
     """Ask again on the cover as a ranked shortlist, then fold it back into a decision."""
-    opinion = second_opinion(base, cover, ruleset, args)
+    opinion = second_opinion(base, cover, ruleset, args, api_key=api_key)
     if not opinion:
         return None
     reply = {"bucket": opinion.get("bucket"),
@@ -310,10 +312,14 @@ def cmd_mihon(args):
     cache = DecisionCache(args.cache or str(out_path) + ".cache.jsonl")
 
     base = None
+    second_base, second_key = second_endpoint(args)
     if mode != "offline":
         base = librarian.resolve_endpoint(args)
         check_model(base, strict=args.require_abliterated)
         require_vision(base, needed=mode in ("auto", "thumbnail"))
+        if second_base:
+            info(f"escalation endpoint: {second_base} (bulk pass stays on {base})")
+            check_second(second_base, second_key, primary=base)
 
     rules_id = rules_fingerprint(ruleset)
     interactive = args.confirm or (not args.auto and sys.stdin.isatty())
@@ -439,7 +445,8 @@ def cmd_mihon(args):
                 # ambiguous covers get one focused shortlist pass (opt-out: --no-escalate)
                 if decision.get("needs_review") and args.escalate:
                     try:
-                        better = _mihon_second_opinion(base, ruleset, cover, args)
+                        better = _mihon_second_opinion(second_base or base, ruleset, cover,
+                                                       args, api_key=second_key)
                     except ModelError as exc:
                         warn(f"second opinion failed for {manga.title[:40]!r}: {exc}")
                         better = None

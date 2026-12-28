@@ -7,18 +7,21 @@
 > the long-form checklist from the first review pass. Round-by-round history: `CHANGELOG.md` (one
 > line each) and `WORKLOG.md` (the reasoning). Findings: `REVIEW.md`.
 
-## S. State after round 18
+## S. State after round 19
 
-**Suites:** sorter **141**, librarian **63**, upscaler **40** (2 skipped). CI runs both offline
+**Suites:** sorter **153**, librarian **63**, upscaler **40** (2 skipped). CI runs both offline
 suites, pyflakes over the façade + `library_sorter/` + the tests, the review-page structure check
 (`tools/check_review_page.py`), the Colab download-list check (`tools/check_colab_packages.py`), and
 now `pip install -e library-app` + both console scripts, which is the only step that builds the
 manifest rather than reading it.
 
-Latest round (#15): `pyproject.toml` exists — stdlib-only dependencies, Pillow as the `images` extra,
-`library-sorter`/`library-librarian` console scripts — and `TestPackaging` (5 tests) fails if the file
-drifts from the directory, a script target stops resolving, or the README forgets the install.
-Round 17 (#14 stage 2) closed the split: the façade is 598 lines over a twelve-file package.
+Latest round: `--second-url`/`--second-api-key` split the model calls — the bulk pass stays on
+`--url`, the escalation pass (second opinion, re-ask, the slot's `/api/sort/mihon`) can run on a
+different server, with origin-bound credentials and a warn-only probe (`check_second`). It is the
+seam that makes "Q4 files the library, Q6 argues about the hard 5%" possible without a bigger GPU,
+and it is what Molmo-3-on-a-patched-fork or a detector sidecar would plug into. `MODEL.md` has the
+budget arithmetic (context → quant → second endpoint, in that order).
+Round 18 (#15) added the manifest; round 17 (#14 stage 2) closed the split.
 
 ### Done — the ask, delivered
 
@@ -57,11 +60,12 @@ Closed since the review was written: **all of #1–#24** (with #16 guarded rathe
 Colab cell still lists files, but a CI check keeps the list equal to the package). Open: the
 real-device pass, and nothing else.
 
-## U. Round 19 — the plan
+## U. Round 20 — the plan
 
 **There is no code item left on the review list.** #1–#24 are closed, the package is split, the
-manifest is tested, and the suites are 141 / 63 / 40. What remains is the **real-device pass**
-(section A, P0), and it is not something a patch can do:
+manifest is tested, the model calls are splittable across two endpoints, and the suites are
+153 / 63 / 40. What remains is the **real-device pass** (section A, P0), and it is not something a
+patch can do:
 
 1. One Colab session with the `Library Vision 8B (Library)` preset, the launch cell as shipped.
 2. `sorter.py media --limit 20 --dry-run` over a real picture folder; read the report rows and fix

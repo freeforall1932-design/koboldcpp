@@ -280,7 +280,13 @@ that away — it asks the model for the *evidence* and for the competing reading
 - `--escalate` (default on) re-asks only the unresolved items once, as a ranked shortlist with
   `most_likely_present` ("is the thing you named even in frame?"). A shortlist result replaces
   the first answer outright; `most_likely_present < 0.5` keeps the review flag;
-- `--no-escalate` trades that pass for tokens (one call per picture, ambiguous ones stay flagged).
+- `--no-escalate` trades that pass for tokens (one call per picture, ambiguous ones stay flagged);
+- `--second-url URL` (+ `--second-api-key`) sends *only* that escalation pass somewhere else: a
+  bigger model, a different quant, or a patched/experimental server, while the bulk pass stays on
+  `--url`. It is 5–10% of the items, so the second server never has to fit a full run — see
+  `MODEL.md` for the RAM/quant arithmetic. `serve` takes the same pair (the slot's "Re-ask model"
+  button and `/api/sort/mihon` both use it) and reports it in `/api/health` as
+  `second_endpoint` / `capabilities.second_opinion`.
 
 Both flows write the full audit trail — labels, evidence, shortlist, probabilities — into
 `sort-report.jsonl` and each `<file>.json` sidecar, so a wrongly bucketed picture can be traced
@@ -548,7 +554,7 @@ breaks and nothing is silent — `check_model` still reports what it has. `pytho
 the suites need no install at all:
 
 ```bash
-python -m unittest discover -s library-app/tests -t library-app   # both suites, 204 tests
+python -m unittest discover -s library-app/tests -t library-app   # both suites, 216 tests
 ```
 
 `TestPackaging` reads `pyproject.toml` and fails if it drifts: a script pointing at a function that
@@ -558,7 +564,7 @@ moved, a module missing from the manifest, or the README forgetting the extra.
 
 ```bash
 python3 library-app/tests/test_librarian.py   # 63 tests
-python3 library-app/tests/test_sorter.py      # 141 tests
+python3 library-app/tests/test_sorter.py      # 153 tests
 ```
 
 63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
@@ -574,7 +580,7 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
 containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
 7 image-dependent tests skip cleanly without it.
 
-`test_sorter.py` (141 tests, same mock-server approach) covers the protobuf codec (wire order and
+`test_sorter.py` (153 tests, same mock-server approach) covers the protobuf codec (wire order and
 unknown fields), gzip/zip/raw backup containers, category creation + membership merge +
 `favorite` defaulting, report/cache output, `--out == --backup` refusal, dangling-order
 tolerance, the rules engine (priority, tie-break, `all`/`none`, namespaces, `re:` terms, word
@@ -592,8 +598,10 @@ the `_ambiguous/` + `Needs review` yes/no review loop (media and Mihon) includin
 (health, auth, sort, dry-run, classify, review), and the layering of the split
 (all 163 `__all__` re-exports resolve, the façade and `library_sorter/` share the same objects, no
 moved definition is duplicated, and importing all eleven modules never drags in the entry point),
-and the packaging manifest (`pyproject.toml` parses, every console script resolves, the declared
-modules equal the directory, the README documents the extra).
+the packaging manifest (`pyproject.toml` parses, every console script resolves, the declared
+modules equal the directory, the README documents the extra), and the two-endpoint split
+(`--second-url` routing, per-endpoint bearers, a dead escalation endpoint leaving the first reading,
+and the slot forwarding the flags).
 
 ## Roadmap
 

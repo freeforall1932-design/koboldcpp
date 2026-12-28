@@ -18,20 +18,30 @@ from .common import (
     RETRY_SLEEP,
     die,
     now_iso,
+    warn,
 )
 
 
-def chat(base, messages, max_tokens=900, temperature=0.15, retries=1, timeout=600):
-    """POST /v1/chat/completions like librarian.chat_call, but raises on failure."""
+def chat(base, messages, max_tokens=900, temperature=0.15, retries=1, timeout=600,
+         api_key=None):
+    """POST /v1/chat/completions like librarian.chat_call, but raises on failure.
+
+    ``api_key`` is only for an endpoint that is *not* the selected one — the escalation
+    endpoint sends its own bearer, and `librarian.request_headers` still refuses to leak
+    the primary key across origins.
+    """
     payload = {"model": "koboldcpp", "messages": messages, "max_tokens": max_tokens,
                "temperature": temperature, "stream": True}
     url = base + "/v1/chat/completions"
     last = None
     for attempt in range(retries + 1):
         try:
+            headers = librarian.request_headers(url, accept="text/event-stream",
+                                                include_auth=not api_key)
+            if api_key:
+                headers["Authorization"] = "Bearer " + api_key
             req = urllib.request.Request(
-                url, data=json.dumps(payload).encode("utf-8"),
-                headers=librarian.request_headers(url, accept="text/event-stream"))
+                url, data=json.dumps(payload).encode("utf-8"), headers=headers)
             with librarian._open_url(req, timeout=timeout) as resp:
                 ctype = resp.headers.get("Content-Type", "")
                 if "event-stream" in ctype or "ndjson" in ctype:
@@ -68,6 +78,50 @@ def require_vision(base, needed=True):
 ABLITERATED_HINTS = ("abliterat", "uncensor", "unfiltered", "dolphin", "hermes",
                      "noromaid", "fimbulvetr", "tiger", "lexi", "amoral")
 
+
+
+def second_endpoint(args):
+    """Where the escalation pass goes: ``(base, api_key)``, or ``(None, None)``.
+
+    The bulk pass always uses ``--url``. ``--second-url`` is only for the expensive
+    re-read of the items that first pass could not settle, which is what lets a local or
+    heavily quantised model file the library and a bigger one argue about the leftovers.
+    """
+    if args is None:
+        return None, None
+    base = str(getattr(args, "second_url", None) or "").strip().rstrip("/")
+    if not base:
+        return None, None
+    return base, (getattr(args, "second_api_key", None) or None)
+
+
+def check_second(base, api_key=None, primary=None):
+    """Warn about an escalation endpoint that cannot answer; never stop the run.
+
+    A misconfigured second opinion must cost *review items*, not the sort: the escalation
+    loop already degrades one item at a time, so this only front-loads the diagnosis.
+    """
+    if not base:
+        return None
+    if primary and base == primary.rstrip("/"):
+        warn(f"--second-url is the same endpoint as --url ({base}); the escalation pass "
+             "will simply re-ask the same model")
+        return True
+    try:
+        info = librarian.http_json(base + "/api/extra/version", timeout=15,
+                                   include_auth=False)
+    except Exception as exc:  # noqa: BLE001 - an unreachable second is a warning
+        warn(f"escalation endpoint {base} is not reachable ({type(exc).__name__}: {exc}); "
+             "ambiguous items will keep their first reading")
+        return None
+    if info.get("vision") is False:
+        warn(f"escalation endpoint {base} reports vision=false — re-asking with a "
+             "text-only model will fail item by item")
+    if not api_key and primary and base != primary.rstrip("/"):
+        warn(f"escalation endpoint {base} is a different origin, so --api-key is not "
+             "sent to it; pass --second-api-key if it needs a token")
+    check_model(base)
+    return info
 
 
 def check_model(base, strict=False):

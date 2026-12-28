@@ -1130,3 +1130,55 @@ flags, both suites.
 
 Tests: 136 -> **141**. Nothing else in the tree changed, and the review list is now empty for the
 first time: #1–#24 are all closed, so the only thing left is the real-device pass.
+
+## A second endpoint for the hard 5%
+
+The sorter has always had two kinds of model call: the bulk pass that files everything, and the
+escalation that argues with the few items the first pass could not settle. It also only ever had one
+endpoint, which quietly coupled two decisions that have nothing to do with each other — "what do I
+run for 10,000 pictures" and "what do I run for the 5% I actually care about".
+
+`second_opinion(base, ...)` took the endpoint as a parameter from the day it was written; the CLI
+just never let you set it. So this round is mostly plumbing, and it is the plumbing that matters:
+`--second-url` / `--second-api-key` on `media`, `mihon` and `serve`. The bulk pass uses `--url`,
+full stop. Only the escalation goes elsewhere, and in the slot that means the "Re-ask model" button
+and the escalation inside `/api/sort/mihon`.
+
+**Credentials were the one real design question.** `librarian.request_headers` binds the API key to
+the origin it was resolved for — a rule added when the librarian learned not to forward Colab
+passwords across a redirect. A second endpoint on another origin therefore arrives *unauthenticated*,
+which is safe but useless if that endpoint wants a token. The fix is not to relax the binding: it is
+`chat(..., api_key=None)`, which builds headers with the origin check switched off and adds exactly
+the key the caller passed. `--second-api-key` is what passes it, and if it is missing for a
+cross-origin second endpoint the startup check says so in as many words.
+
+**A broken second endpoint must not cost the run.** `check_second()` probes once at startup and
+warns for the three ways this goes wrong — unreachable, `vision=false`, or the same URL as `--url`
+(which is not an error, just a pointless split) — and does not die. Per item, the escalation loop
+already had the right behaviour from round 9: a model error increments a counter, warns on the first
+and the last, and leaves the item with its first reading and its review flag. The new test asserts
+exactly that: a dead second endpoint still produces a sorted library, one flagged picture, and
+`bucket == "Objects"` from the first pass.
+
+**Why this is worth a round at all** — the answer to "why not just run Q4?":
+
+| Lever | Frees on a T4 (8B) | Costs |
+|---|---|---|
+| 32k -> 16k ctx | ≈2.2–2.4 GB | smaller batches |
+| Q6_K -> Q4_K_M | ≈1.7 GB | a re-download; label quality holds for 8-way buckets |
+| **a second endpoint** | **0 GB on the primary** | one more server, used for ~5% of items |
+
+Put the cheap model on the bulk pass and the good one behind `--second-url`: the escalation can be a
+Q8/f16 build, a 30B/32B on a paid GPU, a CPU-only model, or a patched fork nobody wants in the main
+path. That is also why this round came before any Molmo/detector work: those arrive as *a URL*, not
+as changes to the primary path, and now there is somewhere to put them. `MODEL.md` carries the
+arithmetic and the order to spend bytes in (context first, then quant, then a second endpoint; never
+quantise the mmproj — vision degrades first).
+
+**Tests (12 new, 141 -> 153).** Routing (the bulk pass must not touch the second), the default (one
+endpoint does both), per-endpoint bearers (primary key never crosses origins), a dead second
+endpoint, the Mihon escalation, the slot's health/re-ask/argv forwarding, flag presence on exactly
+the three commands that call a model, and one the live smoke produced: a slot started with *only*
+`--second-url` refused the re-ask, because the route still demanded a primary endpoint. Two mutations
+were checked: routing the escalation back to `base` fails three tests, and making the slot's re-ask
+ignore the second endpoint fails another.

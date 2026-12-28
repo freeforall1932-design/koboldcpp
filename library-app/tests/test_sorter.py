@@ -78,6 +78,7 @@ class MockKobold(BaseHTTPRequestHandler):
     chat_content = "{}"
     model_list = {"data": [{"id": "Qwen3-VL-8B-Instruct-abliterated-v2.Q6_K"}]}
     requests = []
+    auth_headers = []
 
     def log_message(self, *args):
         pass
@@ -111,6 +112,7 @@ class MockKobold(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         type(self).requests.append(payload)
+        type(self).auth_headers.append(self.headers.get("Authorization"))
         content = type(self).chat_content
         if isinstance(content, list):
             content = content.pop(0) if len(content) > 1 else content[0]
@@ -123,6 +125,14 @@ class MockKobold(BaseHTTPRequestHandler):
                 f"data: {json.dumps({'choices': [{'delta': {'content': chunk}}]})}\n\n".encode())
             self.wfile.flush()
         self.wfile.write(b"data: [DONE]\n\n")
+
+
+class MockSecondKobold(MockKobold):
+    """The escalation endpoint: same protocol, its own replies and request log."""
+
+    chat_content = "{}"
+    requests = []
+    auth_headers = []
 
 
 # --------------------------------------------------------------------------- #
@@ -222,6 +232,7 @@ class SorterTest(unittest.TestCase):
         MockKobold.chat_content = "{}"
         MockKobold.model_list = {"data": [{"id": "Qwen3-VL-8B-Instruct-abliterated-v2.Q6_K"}]}
         MockKobold.requests = []
+        MockKobold.auth_headers = []
         librarian.API_KEY = None
         librarian.API_ORIGIN = None
         self.tmp = tempfile.TemporaryDirectory()
@@ -827,6 +838,16 @@ MEDIA_REPLY_AMBIGUOUS = json.dumps({"items": [{
     "evidence": "bezel and a seam are visible; the rest is cut off",
     "alternatives": [{"subject": "scenery", "content": "photo", "p": 0.5}],
     "suggest_bucket": None}]})
+
+def second_opinion_reply(bucket):
+    """A shortlist reply: what `second_opinion` parses, as opposed to a batch envelope."""
+    return json.dumps({
+        "readings": [{"subject": "character", "content": "illustration",
+                      "dimension": "2d", "p": 0.8, "because": "character art cover"},
+                     {"subject": "text_document", "content": "cover", "dimension": "2d",
+                      "p": 0.1, "because": "title lettering"}],
+        "most_likely_present": 0.9, "bucket": bucket, "confidence": 0.85,
+        "evidence": "one character, illustrated cover"})
 
 SECOND_OPINION_REPLY = json.dumps({
     "readings": [
@@ -1702,6 +1723,236 @@ class TestSlot(SlotHTTPMixin, SorterTest):
         self.assertEqual(status, 200)
         backup = sorter.MihonBackup(sorter.unwrap_backup(payload)[0])
         self.assertEqual(len(backup.mangas), 1)
+
+
+class TestSecondEndpoint(SorterTest):
+    """`--second-url`: the escalation pass may run somewhere other than the bulk pass.
+
+    This is the seam that lets one model (or quant) file the library and another argue
+    about the leftovers, so the assertions are about *where the request went*: the bulk
+    pass must never touch the escalation endpoint, and a broken escalation endpoint must
+    cost review items, never the run.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.second = ThreadingHTTPServer(("127.0.0.1", 0), MockSecondKobold)
+        cls.second_thread = threading.Thread(target=cls.second.serve_forever, daemon=True)
+        cls.second_thread.start()
+        cls.second_base = f"http://127.0.0.1:{cls.second.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.second.shutdown()
+        cls.second.server_close()
+        super().tearDownClass()
+
+    def setUp(self):
+        super().setUp()
+        MockSecondKobold.requests = []
+        MockSecondKobold.auth_headers = []
+        MockSecondKobold.chat_content = SECOND_OPINION_REPLY
+        MockSecondKobold.version_payload = dict(MockKobold.version_payload)
+
+    def one_ambiguous(self):
+        folder = self.dir / "in"
+        folder.mkdir(exist_ok=True)
+        (folder / "pic.png").write_bytes(png_bytes(40, 40))
+        rules = write_rules(self.dir / "rules.json", [
+            {"name": "Objects", "priority": 20, "any": {"subject": ["object"]}},
+            {"name": "Scenes", "priority": 10, "any": {"subject": ["scenery"]}},
+        ])
+        return folder, rules
+
+    def sort_media(self, folder, rules, out, extra=()):
+        argv = ["media", "--input", str(folder), "--out", str(out), "--rules", str(rules),
+                "--mode", "auto", "--url", self.base, "--batch", "1"] + list(extra)
+        with self.quiet():
+            self.run_sorter(argv)
+
+    def test_the_escalation_goes_to_the_second_endpoint(self):
+        folder, rules = self.one_ambiguous()
+        out = self.dir / "out"
+        MockKobold.chat_content = MEDIA_REPLY_AMBIGUOUS
+        self.sort_media(folder, rules, out, ["--second-url", self.second_base])
+        self.assertEqual(len(MockKobold.requests), 1, "the bulk pass made more than one call")
+        self.assertEqual(len(MockSecondKobold.requests), 1, "the escalation never reached it")
+        self.assertTrue((out / "Objects" / "pic.png").is_file())
+        row = json.loads((out / sorter.REPORT_NAME).read_text().splitlines()[0])
+        self.assertTrue(row["source"].endswith("+2nd"), row["source"])
+        self.assertFalse(row["needs_review"])
+
+    def test_without_the_flag_the_primary_does_both_passes(self):
+        folder, rules = self.one_ambiguous()
+        out = self.dir / "out"
+        MockKobold.chat_content = [MEDIA_REPLY_AMBIGUOUS, SECOND_OPINION_REPLY]
+        self.sort_media(folder, rules, out)
+        self.assertEqual(len(MockKobold.requests), 2)
+        self.assertEqual(MockSecondKobold.requests, [])
+
+    def test_each_endpoint_gets_its_own_bearer(self):
+        folder, rules = self.one_ambiguous()
+        MockKobold.chat_content = MEDIA_REPLY_AMBIGUOUS
+        self.sort_media(folder, rules, self.dir / "out",
+                        ["--api-key", "primary-key",
+                         "--second-url", self.second_base,
+                         "--second-api-key", "second-key"])
+        self.assertEqual(MockKobold.auth_headers, ["Bearer primary-key"])
+        # the primary key is bound to the primary origin, so it is never sent here
+        self.assertEqual(MockSecondKobold.auth_headers, ["Bearer second-key"])
+
+    def test_a_dead_second_endpoint_keeps_the_first_reading(self):
+        folder, rules = self.one_ambiguous()
+        out = self.dir / "out"
+        MockKobold.chat_content = MEDIA_REPLY_AMBIGUOUS
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.sort_media(folder, rules, out, ["--second-url", "http://127.0.0.1:1"])
+        self.assertEqual(len(MockKobold.requests), 1)
+        self.assertIn("not reachable", err.getvalue())
+        row = json.loads((out / sorter.REPORT_NAME).read_text().splitlines()[0])
+        self.assertTrue(row["needs_review"], "a failed escalation must leave the item pending")
+        self.assertFalse(row["source"].endswith("+2nd"), row["source"])
+        self.assertEqual(row["bucket"], "Objects", "the first reading must survive")
+
+    def test_mihon_escalation_uses_the_second_endpoint(self):
+        rules = write_rules(self.dir / "rules.json",
+                            [{"name": "Manga", "priority": 5, "any": {"genre": ["manga"]}}])
+        mangas = [manga_bytes(url="m/1", title="Some Series", genres=["Drama"],
+                              thumb=f"{self.base}/thumb/1.png")]
+        blob, _proto = backup_bytes(mangas)
+        path = self.dir / "in.tachibk"
+        path.write_bytes(blob)
+        MockKobold.chat_content = json.dumps(
+            {"items": [{"index": 1, "bucket": "UNSURE", "confidence": 0.2,
+                        "why": "drama could be anything"}]})
+        MockSecondKobold.chat_content = second_opinion_reply("Manga")
+        out = self.dir / "out.tachibk"
+        with self.quiet():
+            self.run_sorter(["mihon", "--backup", str(path), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1", "--second-url", self.second_base])
+        # metadata pass + cover pass on the primary, the escalation on the second
+        self.assertGreaterEqual(len(MockKobold.requests), 2)
+        self.assertEqual(len(MockSecondKobold.requests), 1)
+        self.assertIn("readings", json.dumps(MockSecondKobold.requests[0]))
+        backup = sorter.MihonBackup(sorter.unwrap_backup(out.read_bytes())[0])
+        orders = {c.name: c.order for c in backup.categories}
+        self.assertIn(orders["Manga"], backup.mangas[0].categories)
+
+    def test_the_flags_are_offered_where_a_model_is_called(self):
+        parser = sorter.build_parser()
+        for cmd in ("media", "mihon", "serve"):
+            argv = {"media": ["media", "--input", "i", "--out", "o"],
+                    "mihon": ["mihon", "--backup", "b"],
+                    "serve": ["serve"]}[cmd]
+            args = parser.parse_args(argv)
+            self.assertIsNone(args.second_url, cmd)
+            args = parser.parse_args(argv + ["--second-url", "http://h:9"])
+            self.assertEqual(args.second_url, "http://h:9", cmd)
+        # the commands that never call a model do not pretend to take one
+        for cmd in ("review", "suggest", "init-rules"):
+            argv = {"review": ["review", "--out", "o"], "suggest": ["suggest"],
+                    "init-rules": ["init-rules", "--out", "r"]}[cmd]
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args(argv + ["--second-url", "http://h:9"])
+
+    def test_second_endpoint_resolution(self):
+        self.assertEqual(sorter.second_endpoint(None), (None, None))
+        args = sorter.build_parser().parse_args(["media", "--input", "i", "--out", "o"])
+        self.assertEqual(sorter.second_endpoint(args), (None, None))
+        args = sorter.build_parser().parse_args(
+            ["media", "--input", "i", "--out", "o",
+             "--second-url", "http://h:9/", "--second-api-key", "k"])
+        self.assertEqual(sorter.second_endpoint(args), ("http://h:9", "k"))
+
+    def test_a_second_endpoint_that_is_the_primary_is_called_out(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            sorter.check_second(self.base, None, primary=self.base)
+        self.assertIn("same endpoint", err.getvalue())
+
+
+class TestSecondEndpointSlot(SlotHTTPMixin, SorterTest):
+    """The slot's half: it must advertise the split and re-ask on the right server."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.second = ThreadingHTTPServer(("127.0.0.1", 0), MockSecondKobold)
+        cls.second_thread = threading.Thread(target=cls.second.serve_forever, daemon=True)
+        cls.second_thread.start()
+        cls.second_base = f"http://127.0.0.1:{cls.second.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.second.shutdown()
+        cls.second.server_close()
+        super().tearDownClass()
+
+    def setUp(self):
+        super().setUp()
+        MockSecondKobold.requests = []
+        MockSecondKobold.chat_content = SECOND_OPINION_REPLY
+        MockSecondKobold.version_payload = dict(MockKobold.version_payload)
+        root = self.dir / "out"
+        group = root / "Objects" / sorter.REVIEW_DIR
+        group.mkdir(parents=True)
+        (group / "odd.png").write_bytes(png_bytes(8, 8))
+        self.root = root
+
+    def test_health_advertises_the_escalation_endpoint(self):
+        for extra, expected in (([], ""), (["--second-url", self.second_base], self.second_base)):
+            port = self.start_slot(media_root=self.root, extra=extra)
+            status, _headers, body = self.call(port, "/api/health")      # a GET route
+            self.assertEqual(status, 200)
+            health = json.loads(body)
+            self.assertEqual(health["second_endpoint"], expected)
+            self.assertEqual(health["capabilities"]["second_opinion"], bool(expected))
+
+    def test_the_re_ask_uses_the_second_endpoint(self):
+        port = self.start_slot(media_root=self.root, extra=["--second-url", self.second_base])
+        status, _headers, body = self.call_json(port, "/api/media/recheck",
+                                                {"out": str(self.root), "limit": 5})
+        self.assertEqual(status, 200, body[:200])
+        data = json.loads(body)
+        self.assertEqual(data["asked"], 1)
+        self.assertEqual(len(MockSecondKobold.requests), 1)
+        self.assertEqual(MockKobold.requests, [])
+
+    def test_a_second_only_slot_can_re_ask(self):
+        """No primary model is a valid setup: the bulk pass is offline, the re-ask is not."""
+        port = self.start_slot(media_root=self.root, extra=["--second-url", self.second_base])
+        status, _headers, body = self.call_json(port, "/api/media/recheck",
+                                                {"out": str(self.root), "limit": 5})
+        self.assertEqual(status, 200, body[:200])
+        self.assertEqual(json.loads(body)["asked"], 1)
+        self.assertEqual(len(MockSecondKobold.requests), 1)
+
+    def test_the_sort_route_forwards_the_flags(self):
+        """`_slot_sort_mihon` shells out to the CLI, so the flags have to travel as argv."""
+        rules = write_rules(self.dir / "rules.json",
+                            [{"name": "Manga", "priority": 5, "any": {"genre": ["manga"]}}])
+        mangas = [manga_bytes(url="m/1", title="Some Series", genres=["Drama"],
+                              thumb=f"{self.base}/thumb/1.png")]
+        blob, _proto = backup_bytes(mangas)
+        backup = self.dir / "in.tachibk"
+        backup.write_bytes(blob)
+        MockKobold.chat_content = json.dumps(
+            {"items": [{"index": 1, "bucket": "UNSURE", "confidence": 0.2,
+                        "why": "drama could be anything"}]})
+        MockSecondKobold.chat_content = second_opinion_reply("Manga")
+        port = self.start_slot(rules=rules, extra=["--second-url", self.second_base])
+        body, ctype = self.multipart({"mode": "auto", "all_entries": "1"},
+                                     [("file", "in.tachibk", backup.read_bytes())])
+        status, _headers, payload = self.call(port, "/api/sort/mihon", body, ctype=ctype)
+        self.assertEqual(status, 200, payload[:200])
+        self.assertEqual(len(MockSecondKobold.requests), 1,
+                         "the escalation never reached the second endpoint")
+        backup_out = sorter.MihonBackup(sorter.unwrap_backup(payload)[0])
+        orders = {c.name: c.order for c in backup_out.categories}
+        self.assertIn(orders["Manga"], backup_out.mangas[0].categories)
 
 
 class TestMediaSlot(SlotHTTPMixin, SorterTest):

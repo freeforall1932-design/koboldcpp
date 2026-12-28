@@ -61,6 +61,10 @@ from .mihon import (
     review_mihon,
 )
 
+from .model import (
+    second_endpoint,
+)
+
 from .review import (
     Answers,
 )
@@ -102,12 +106,13 @@ def _parser():
 
 
 def slot_health(base, ruleset, model=None, vision=None, media_ruleset=None,
-                media_roots=()):
+                media_roots=(), second=""):
     return {
         "result": "LibrarySorter",
         "slot": SLOT_NAME,
         "version": SLOT_VERSION,
         "endpoint": base or "",
+        "second_endpoint": second or "",
         "model": model or "",
         "vision": bool(vision),
         "rules": {
@@ -125,6 +130,7 @@ def slot_health(base, ruleset, model=None, vision=None, media_ruleset=None,
         "capabilities": {
             "sort_mihon_backup": True,
             "classify_image": bool(base),
+            "second_opinion": bool(second),
             "media_review": bool(media_roots),
             "review_answers": True,
             "rules_json": True,
@@ -223,7 +229,7 @@ def _slot_ruleset(fields, fallback_path):
 
 
 
-def _slot_sort_mihon(fields, files, base, rules_path, work_dir):
+def _slot_sort_mihon(fields, files, base, rules_path, work_dir, second=None):
     backup_file = next((path for _name, path in files), None)
     if backup_file is None:
         raise SlotError("a backup file part is required")
@@ -239,6 +245,10 @@ def _slot_sort_mihon(fields, files, base, rules_path, work_dir):
             "--rules", str(rules_file), "--mode", mode, "--batch", "4"]
     if base:
         argv += ["--url", base]
+    if second and second[0]:
+        argv += ["--second-url", second[0]]
+        if second[1]:
+            argv += ["--second-api-key", second[1]]
     if str(fields.get("all_entries") or "").lower() in ("1", "true", "yes"):
         argv.append("--all-entries")
     # A slot must never sit waiting on stdin: suggestions are reported, not asked.
@@ -433,6 +443,7 @@ def cmd_serve(args):
     base = None
     model = None
     vision = None
+    second = second_endpoint(args)      # (url, key) or (None, None): escalation only
     jobs = OrderedDict()          # sorted-backup digest -> sort summary (bounded)
 
     media_roots = [Path(p).expanduser().resolve() for p in (args.media_root or [])]
@@ -555,9 +566,9 @@ def cmd_serve(args):
         root = checked_root(payload.get("out"))
         if not root.is_dir():
             raise SlotError(f"{root} is not a folder")
-        if base is None:
-            raise SlotError("no model endpoint: start the slot with --url and keep the "
-                            "model loaded, then re-ask")
+        if base is None and not second[0]:
+            raise SlotError("no model endpoint: start the slot with --url (or --second-url) "
+                            "and keep the model loaded, then re-ask")
         paths = payload.get("paths")
         if paths is not None and not isinstance(paths, list):
             raise SlotError("paths must be a JSON array")
@@ -567,10 +578,11 @@ def cmd_serve(args):
             raise SlotError("limit must be a number") from exc
         ruleset = (load_rules(str(payload["rules"]), "media") if payload.get("rules")
                    else ruleset_now("media"))
-        stats = media_recheck(root, base, paths=paths or None, ruleset=ruleset,
+        stats = media_recheck(root, second[0] or base, paths=paths or None, ruleset=ruleset,
                               model_name=model or "", limit=limit,
                               max_side=getattr(args, "max_side", 1024),
-                              retries=getattr(args, "retries", 3))
+                              retries=getattr(args, "retries", 3),
+                              api_key=second[1])
         queue = media_review_queue(root, ruleset)
         return {**stats, "remaining": queue["pending"], "items": queue["items"],
                 "staged": queue["staged"], "journal": queue["journal"]}
@@ -734,7 +746,8 @@ def cmd_serve(args):
                 return
             if parsed.path in ("/api/extra/version", "/api/health"):
                 self._json(200, slot_health(base, ruleset_now(), model, vision,
-                                            ruleset_now("media"), media_roots))
+                                            ruleset_now("media"), media_roots,
+                                            second[0] or ""))
             elif parsed.path == "/api/rules":
                 self._json(200, {"mihon": ruleset_now().spec,
                                  "media": ruleset_now("media").spec})
@@ -795,7 +808,8 @@ def cmd_serve(args):
                                                    ruleset_now("media"), work_dir))
                 elif parsed.path == "/api/sort/mihon":
                     out_path, summary = _slot_sort_mihon(fields, files, base,
-                                                         args.rules, work_dir)
+                                                         args.rules, work_dir,
+                                                         second=second)
                     if out_path is None:
                         self._json(200, summary)
                     else:

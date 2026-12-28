@@ -3,6 +3,28 @@
 Newest first. The reasoning behind each round lives in `WORKLOG.md`; this file is for skimming and
 for "when did that change?".
 
+## Round 19 — a second endpoint for the hard 5% (`--second-url`)
+- `--second-url` / `--second-api-key` (on `media`, `mihon` and `serve`): the bulk pass always uses
+  `--url`, and only the escalation pass — second opinion, and the slot's re-ask / `/api/sort/mihon`
+  — goes to the second one. 5-10% of items, so it can be a model that would never fit a full run:
+  a bigger quant, a 30B, a local CPU build, or a patched sidecar.
+- Credentials stay origin-bound: `--api-key` is never sent to another origin (that rule predates
+  this round), so `chat()` grew an explicit `api_key=` for the escalation request and
+  `--second-api-key` is what feeds it. A missing key warns at startup instead of failing per item.
+- A broken escalation endpoint costs review items, not the run: `check_second()` probes it once at
+  startup and only warns (unreachable, `vision=false`, or literally the same URL as `--url`), and
+  per-item failures still degrade to "keep the first reading".
+- The slot advertises the split: `/api/health` gains `second_endpoint` and
+  `capabilities.second_opinion`, `_slot_sort_mihon` forwards the flags as argv, and the re-ask route
+  prefers the second endpoint.
+- `MODEL.md` gained the budget section people actually need before reaching for Q5/Q4: context
+  first (~2.2-2.4 GB), then Q6 -> Q4 (~1.7 GB), then a second endpoint (0 GB on the primary);
+  quantising the mmproj is the one thing not to do, because vision degrades first.
+- Tests 141 -> 153 (routing, default, per-endpoint bearer, dead endpoint, Mihon escalation, slot
+  health / re-ask / argv forwarding, flag presence, and a slot with *no* primary model re-asking
+  through the second one). Mutation-checked: routing the escalation back to the primary fails three
+  of them; making the re-ask ignore the second fails another.
+
 ## Round 18 — a manifest, and a test that will not let it rot (review #15)
 - `library-app/pyproject.toml`: stdlib-only `dependencies`, the one extra `images = ["Pillow>=10"]`,
   console scripts `library-sorter` / `library-librarian`, and the installable surface

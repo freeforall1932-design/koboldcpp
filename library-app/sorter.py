@@ -145,7 +145,9 @@ from library_sorter.model import (  # noqa: E402
     cache_worthy as cache_worthy,
     chat as chat,
     check_model as check_model,
+    check_second as check_second,
     require_vision as require_vision,
+    second_endpoint as second_endpoint,
 )
 
 from library_sorter.suggest import (  # noqa: E402
@@ -441,7 +443,11 @@ __all__ = [
 
     "check_model",
 
+    "check_second",
+
     "require_vision",
+
+    "second_endpoint",
 
     # library_sorter.suggest
 

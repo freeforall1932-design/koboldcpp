@@ -59,7 +59,9 @@ from .model import (
     DecisionCache,
     chat,
     check_model,
+    check_second,
     require_vision,
+    second_endpoint,
 )
 
 from .review import (
@@ -374,11 +376,12 @@ def model_knob(args, name, default, **overrides):
 
 
 
-def second_opinion(base, path, ruleset, args=None, **model_kwargs):
+def second_opinion(base, path, ruleset, args=None, api_key=None, **model_kwargs):
     """Re-ask one ambiguous picture as a ranked shortlist (the 'multiple reading' pass).
 
     ``args`` is optional so the slot can ask for a fresh reading without fabricating
-    an argparse namespace; pass ``max_side``/``think``/``resize``/``retries`` to tune it.
+    an argparse namespace; pass ``max_side``/``think``/``resize``/``retries`` to tune it,
+    and ``api_key`` when ``base`` is the escalation endpoint rather than the primary one.
     """
     prompt = SECOND_OPINION_PROMPT.format(menu=_bucket_menu(ruleset))
     item = prepare_image_item(path, model_knob(args, "max_side", 1024, **model_kwargs))
@@ -387,7 +390,8 @@ def second_opinion(base, path, ruleset, args=None, **model_kwargs):
         resize=bool(model_knob(args, "resize", True, **model_kwargs)))
     messages = [{"role": "system", "content": SORT_PERSONA}, message]
     text = chat(base, messages, max_tokens=900, temperature=0.1,
-                retries=int(model_knob(args, "retries", 3, **model_kwargs)))
+                retries=int(model_knob(args, "retries", 3, **model_kwargs)),
+                api_key=api_key)
     parsed = librarian.extract_json(text)
     if not isinstance(parsed, dict):
         return None
@@ -529,10 +533,14 @@ def cmd_media(args):
 
     base = None
     model_name = ""
+    second_base, second_key = second_endpoint(args)
     if mode != "offline":
         base = librarian.resolve_endpoint(args)
         model_name = check_model(base, strict=args.require_abliterated) or ""
         require_vision(base, needed=mode in ("auto", "thumbnail"))
+        if second_base:
+            info(f"escalation endpoint: {second_base} (bulk pass stays on {base})")
+            check_second(second_base, second_key, primary=base)
 
     interactive = args.confirm or (not args.auto and sys.stdin.isatty())
     errors = 0
@@ -619,7 +627,8 @@ def cmd_media(args):
 
     # Second opinion: the deliberately expensive pass, only for pictures the first
     # pass could not settle (ambiguous, low confidence, or no usable answer).
-    if args.escalate and base and mode != "offline" and plan:
+    escalate_base = second_base or base
+    if args.escalate and escalate_base and mode != "offline" and plan:
         escalated = 0
         second_errors = 0
         revised = []
@@ -628,7 +637,8 @@ def cmd_media(args):
                 revised.append((path, digest, decision, probe))
                 continue
             try:
-                opinion = second_opinion(base, path, ruleset, args)
+                opinion = second_opinion(escalate_base, path, ruleset, args,
+                                        api_key=second_key)
                 second_errors = 0
             except ModelError as exc:
                 second_errors += 1
