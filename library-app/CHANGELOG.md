@@ -3,6 +3,26 @@
 Newest first. The reasoning behind each round lives in `WORKLOG.md`; this file is for skimming and
 for "when did that change?".
 
+## Round 23 — a too-strong claim corrected: offload, not "it doesn't fit"
+- Round 22 said a 30B on a T4 "does not fit". That was a statement about **full GPU residency**, and
+  as written it was wrong: `--gpulayers` (`-ngl`) defaults to **-1 = autofit**, so KoboldCpp fills
+  VRAM, keeps the KV cache there, and runs the remaining layers **on the CPU out of system RAM**.
+  Free Colab's combined budget (≈15 GB VRAM + ~12 GB RAM ≈ 27 GB) therefore holds a 30B-A3B at Q3 or
+  Q4 — it loads, partially. `--overridetensors NAME=CPU` (llama.cpp's `-ot`) is the efficient split
+  for a MoE: experts in RAM, attention on the GPU.
+- What actually rules it out of the **bulk pass** is prefill time, which is the wrong currency for a
+  job where one 1024 px picture is ≈1.3k tokens of prefill: 15–35 % of layers on the CPU lands
+  several times slower per picture, and the CPU-resident layers are slowest at exactly that step.
+- So the plan now separates the two shapes instead of banning the model: **full residency** = a
+  24 GB GPU; **partial residency** = a legitimate `--second-url` escalation server, where it only
+  sees the flagged 5–10 %. Phase 0's throughput line decides, and either outcome is a config change.
+- Still true and unchanged: Q2 weights are not a plan (the `items[]` arity fails before the accuracy
+  arrives), and a pruned/1-bit 30B is a different model to re-validate, not this one shrunk.
+- Docs: `MODEL.md` gains the offload table and the verdict table (bulk / escalation / full),
+  `README.md`'s VRAM-budget section states that a non-resident model still loads, `WORKLIST.md`
+  records "capacity is not the constraint, prefill time is" as settled plus a two-trigger row for the
+  30B, and the notebook's preset note says the same thing where the choice is actually made.
+
 ## Round 22 — the sidecar is named for the job, and the presets split per job
 - The Phase 1 item is a **sorting sidecar** now, everywhere (WORKLIST, MODEL, CHANGELOG, WORKLOG,
   REVIEW): it is named for the job it serves — sorting pictures into buckets by tag — not for the

@@ -27,6 +27,7 @@ here and stay as written; this is what "next" means.
 | packaging is metadata + a test, not a distribution | Colab downloads files; `pyproject.toml` is for a dev machine and CI |
 | one call path, two endpoints (`--url` / `--second-url`) | the bulk pass and the escalation have different budgets |
 | **two presets, one per job** — `Library Sort 8B` (16k ctx) / `Library Find 8B` (32k ctx), same Q6_K + mmproj | the sorter sends one 1024 px picture and gets ~200 tokens, the librarian sends five ≤448 px ones and writes descriptions: one context size wastes a T4 either way, and the quant stays Q6_K in both — no quality traded |
+| **capacity is not the constraint, prefill time is** | `--gpulayers` defaults to autofit, so a model that does not fit VRAM still loads by spilling layers to system RAM (a T4 ≈ 15 GB VRAM + ~12 GB RAM). Sorting is image-prefill-bound, so the spill costs seconds per picture: a bigger model belongs on `--second-url`, never in the bulk pass |
 | no llama.cpp patch in this fork | a vision arch is `tools/mtmd/models/<family>.cpp` (76 of them) and upstream owns it |
 | images only, no OCR, no extension in this repo | the UI is nh-dw-2.0's `library.html` |
 
@@ -89,7 +90,7 @@ a worksheet that estimates them is how an assumption gets mistaken for a measure
 |---|---|
 | **Molmo 3** (grounding, masks, occlusion, presence probability) | llama.cpp [ggml-org/llama.cpp#34191](https://github.com/ggml-org/llama.cpp/issues/34191) merges — the port works but needs a rebase onto the restructured `tools/mtmd/`; this fork then rebases and Molmo shows up as a second endpoint |
 | **Sorting sidecar** (Grounding DINO / SAM 2 / DINOv3 features) | Phase 1 step 4's condition; CPU-viable for the ambiguous set, no llama.cpp work |
-| **30B-A3B / 32B dense abliterated** | a **24 GB** GPU exists → `--second-url` points at it, zero code. Not a T4 item: at Q3_K_M the 30B is ≈16.3 GB with its mmproj and a 4k window, and a ~2-bit 30B loses the `items[]` schema before it gains accuracy. A pruned/1-bit ("bonsai") 30B would be a different model to re-validate, not this one shrunk — see `MODEL.md` |
+| **30B-A3B / 32B dense abliterated** | two triggers, two shapes. **Full residency:** a **24 GB** GPU exists → `--second-url` points at it, zero code. **Partial residency on a T4:** Phase 0's throughput line says a layer-offloaded 30B (`-ngl` autofit spills to system RAM) fits the time budget on the 5–10% escalation slice *and* fixes the misses the 8B makes — then it is a config change, still zero code. Never in the bulk pass; never at Q2 (the `items[]` arity goes before the accuracy arrives); a pruned/1-bit ("bonsai") 30B would be a different model to re-validate, not this one shrunk — see `MODEL.md` |
 | **Multi-view identity** (same object, two angles) | the sorting sidecar exists — it needs instance embeddings |
 | **Qwen3-VL-Embedding-2B** for `find --recall` | ~200 labelled pairs exist to validate it (assessment §9) |
 

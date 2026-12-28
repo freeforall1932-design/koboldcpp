@@ -1347,3 +1347,53 @@ Suites unchanged this round (no library code path changed): **162 / 63 / 40** (2
 under one discover; `colab.ipynb` is still valid JSON, `check_colab_packages` now reports
 "4 download list(s) match the packages, 2 library preset(s) complete and documented", and pyflakes is
 clean.
+
+## "It loads, it's just slow" — correcting a claim I had made too strong (round 23)
+
+Round 22 ended with "8B on a T4, 30B only when the machine is 24 GB", justified by arithmetic: 30B
+at Q3_K_M is ≈16.3 GB with its mmproj and a 4k window, a T4 has 15 GB, therefore it does not fit. The
+arithmetic is right and the conclusion was wrong, because the premise was "fits **in VRAM**" and
+nobody said that part out loud. The obvious question — "Colab has CPU and RAM too, can't they be
+combined?" — is the correction.
+
+**Yes, and it is not even an option you have to find.** `--gpulayers` (`-ngl`) defaults to `-1`,
+which is *autofit*: KoboldCpp fills VRAM with as many layers as fit, keeps the KV cache in VRAM, and
+runs the rest of the layers on the CPU with their weights coming from system RAM. `-ngl 0` is
+CPU-only; a positive number is a manual split. For a MoE there is also `--overridetensors` (`-ot`),
+which is llama.cpp's tensor-level override: keep the expert blocks in RAM, leave attention on the
+GPU. So a free Colab T4 — ≈15 GB VRAM plus ~12 GB of system RAM, ≈27 GB combined — does load a 30B:
+
+| Model | Total (weights + mmproj + 4k) | On GPU | In RAM |
+|---|---|---|---|
+| 8B Q6_K (`Library Sort`/`Find`) | ≈9.9–12.3 GB | all | 0 |
+| 30B-A3B Q4_K_M | ≈20.2 GB | ≈13.5 GB | ≈6.7 GB |
+| 30B-A3B Q3_K_M | ≈16.3 GB | ≈13.5 GB | ≈2.8 GB |
+| 32B dense Q3_K_M | ≈17.7 GB | ≈13.5 GB | ≈4.2 GB |
+
+**Why it still does not go in the bulk pass.** Not capacity — *prefill*. The sorter's unit of work is
+one 1024 px picture ≈ 1.3k tokens of prefill plus a ~200-token answer, and prefill is precisely the
+step where CPU-resident layers hurt most: the whole picture has to be pushed through every layer
+before a single token comes out. Moving 15–35 % of the layers to the CPU lands in "several times
+slower per picture" territory, and a run of 100+ pictures is then measured in an afternoon instead of
+minutes. That is the same trade as dropping `--max-side`, except with nothing to show for it on the
+quality side, because the 8B is already the model that gets most buckets right.
+
+**Why it does belong behind `--second-url`.** The escalation pass sees 5–10 % of items. There, "several
+times slower" is several times slower *on ten pictures*, which is affordable — and it is exactly the
+shape `--second-url` was built for in round 19: the bulk pass stays on the resident 8B, the leftovers
+go to a model that would never survive a whole run. So the 30B gets two triggers instead of one
+("a 24 GB GPU" for full residency, "Phase 0's seconds-per-100 says the offloaded one pays" for partial
+residency), and both are config changes rather than code.
+
+**What did not change.** Q2 weights are still not a plan: at that point the `items[]` arity goes
+before the accuracy arrives, and re-asks cost more than the bigger model saves. And "bonsai"-style
+pruning/1-bit re-parameterisation is still a different model with a different quality question to
+re-earn — that objection was about *the model changing shape*, not about capacity, so the offload
+correction does not touch it.
+
+The meta-lesson is worth keeping: "does it fit?" was the wrong question, and the docs now ask "what
+does it cost?" with a units column — VRAM, RAM, and seconds. All three appear in Phase 0's worksheet,
+which is why this costs a paragraph and a table rather than a rewrite.
+
+Suites unchanged (**162 / 63 / 40**, **225** under one discover), `colab.ipynb` valid JSON,
+`check_colab_packages` still reports 4 download lists + 2 complete presets, pyflakes clean.

@@ -172,38 +172,68 @@ That single fact rules several "best model" candidates in or out before benchmar
 
 | # | Option | Loads in this build? | What you gain | Cost |
 |---|---|---|---|---|
-| 1 | **Huihui-Qwen3-VL-30B-A3B-Instruct-abliterated** (`qwen3vlmoe`, MoE: 30B total / ~3B active) | **Yes** — arch is registered; imatrix GGUFs exist (Q4_K_M ≈ 18.7 GB, IQ4_XS ≈ 16.5 GB, Q3_K_M ≈ 14.8 GB) | Same family as the current pick, same prompt/schema, noticeably better spatial + 3D reasoning at roughly 8B-class speed because only ~3B params fire per token | needs ~24 GB VRAM (or a paid Colab GPU); abliterated text tower, image tower untouched |
+| 1 | **Huihui-Qwen3-VL-30B-A3B-Instruct-abliterated** (`qwen3vlmoe`, MoE: 30B total / ~3B active) | **Yes** — arch is registered; imatrix GGUFs exist (Q4_K_M ≈ 18.7 GB, IQ4_XS ≈ 16.5 GB, Q3_K_M ≈ 14.8 GB) | Same family as the current pick, same prompt/schema, noticeably better spatial + 3D reasoning at roughly 8B-class speed because only ~3B params fire per token | ~24 GB for full residency; on a T4 it loads only by offloading layers to system RAM (next section), which costs prefill time; abliterated text tower, image tower untouched |
 | 2 | **Huihui / prithivMLmods Qwen3-VL-32B abliterated** (`qwen3vl`) | **Yes** — mmproj-Q8_0 is ≈0.9 GB, Q4_K_M ≈ 19.9 GB, Q3_K_M ≈ 16.1 GB | Best dense quality in the family (Qwen3-VL-32B leads the 3D-grounding tables vs both 8B and 30B-A3B) | dense, so slower per image than the MoE; 24 GB card at Q4 |
 | 3 | **Molmo 3 (4B / 8B)** by Ai2 | **No, not today** | This is the model built for exactly this problem: native 2D/3D pointing, **segmentation masks**, depth + surface normals, cross-view point matching *including recognising when a point is occluded*, and a per-query **presence likelihood** you can threshold | GGUFs exist but need a **patched** llama.cpp — upstream support is still an open proposal ([llama.cpp #34191](https://github.com/ggml-org/llama.cpp/issues/34191)), so KoboldCpp cannot load the mmproj (`unknown projector type: molmo3`) |
 | 4 | **A sorting sidecar** (the specialist ensemble: Grounding DINO / SAM 3 for boxes+masks, DINOv3 features for instance matching and novelty, the VLM left to name and reason) — a helper for the *sorting* job, not a search feature | **No** — KoboldCpp exposes chat + text embeddings, not detection or image embeddings | The actual accuracy jump for "novel object, awkward angle": geometry models do not need to have seen the object, they segment what is there. (Published 3D-grounding numbers show specialists crushing general VLMs: e.g. N3D-VLM-7B 0.48 3D-IoU vs Qwen3-VL-30B-A3B 0.27 on RefCOCO-style sets.) | a second runtime/process; the same shape as the planned Qwen3-VL-Embedding "Phase 2" item |
 
-### Why a 30B is not a "just quantise it harder" upgrade for a T4
+### A bigger model on a T4: layer offload is the default, and it is not free
 
-The tempting reading of row 1 is "30B at Q3_K_M is 14.8 GB, a T4 has 15 GB, so it fits". It does
-not, and the arithmetic is worth writing down once:
+KoboldCpp **does** combine VRAM and system RAM, so "does it fit?" is the wrong question. It is
+"what does it cost?" — and the answer is time, not capacity:
 
-| Line | 30B-A3B, smallest sane quant | 32B dense, smallest sane quant |
-|---|---|---|
-| Weights, Q3_K_M | ≈14.8 GB | ≈16.1 GB |
-| Image projector, Q8_0 | +0.9 GB | +0.9 GB |
-| A 4k-token window (a 1024 px picture plus its answer) | +≈0.6 GB | +≈0.7 GB |
-| **Total** | **≈16.3 GB** | **≈17.7 GB** |
-| Free T4 | **15 GB** | **15 GB** |
+- `--gpulayers` (`-ngl`) defaults to **-1 = autofit**: as many layers as fit in VRAM, the KV cache
+  in VRAM, and **the remaining layers on the CPU**, taking their weights from system RAM. `-ngl 0`
+  is CPU-only; a positive number is a manual split.
+- `--overridetensors NAME=CPU` (llama.cpp's `-ot`) pins chosen tensors to the CPU — for a MoE that
+  means the expert blocks in RAM while attention stays on the GPU, which is the efficient way to run
+  a 30B-A3B partially. Weights are mmapped (`--nommap` exists but is not needed), so the RAM side is
+  partly page cache rather than anonymous memory.
 
-So on a T4 the 30B would need ~2-bit weights with no KV room, and Q2 on a 30B is not "a bit worse
-than Q4" — it is the JSON schema and the `items[]` arity going first, i.e. the re-asks that cost
-more than the model saves. Pruning or 1-bit/ternary re-parameterisation (the "bonsai" trick) does
-not dodge this either: it produces a *different* model with a *different* quality question, there is
-no vision-tower version of it for the mmproj to pair with, and it would have to be re-validated
-against the same confusion matrix Phase 0 produces. That is a research task, not a preset.
+Free Colab's combined budget is therefore roughly **15 GB VRAM + ~12 GB system RAM ≈ 27 GB**, and it
+holds a 30B:
 
-Conclusion: **8B on a T4, 30B only when the machine is 24 GB.** The 30B/32B rows stay in the table
-as *what a bigger GPU buys*, not as something to squeeze into this one.
+| Model | Weights + mmproj + 4k window | On the GPU (autofit) | Spilled to system RAM | Loads? |
+|---|---|---|---|---|
+| 8B Q6_K — the two library presets | ≈9.9–12.3 GB | all of it | 0 | **fully resident** |
+| 30B-A3B Q4_K_M | ≈20.2 GB | ≈13.5 GB | ≈6.7 GB | yes, partially |
+| 30B-A3B Q3_K_M | ≈16.3 GB | ≈13.5 GB | ≈2.8 GB | yes, partially |
+| 32B dense Q3_K_M | ≈17.7 GB | ≈13.5 GB | ≈4.2 GB | yes, partially |
+
+("≈13.5 GB on the GPU" = the T4's 15 GB minus the CUDA context and the projector; autofit reserves
+headroom for both. The point is the *shape*, not the third digit.)
+
+**What you pay is prefill time**, which is the worst possible currency for this job: the sorter's
+workload is image-heavy — one 1024 px picture is ≈1.3k tokens of prefill — and prefill is exactly
+what CPU-resident layers are slowest at. A model with 15–35 % of its layers on the CPU typically
+lands **several times slower per picture**; the honest range is "measure it", because the penalty
+depends on how much of the *active* computation sits on the CPU (a MoE whose experts are in RAM is a
+different animal from a dense model whose attention is in RAM). Phase 0's throughput line is what
+turns that range into a number for your library.
+
+So the honest summary, replacing "a 30B does not fit a T4":
+
+| | Verdict |
+|---|---|
+| **Bulk pass** (`media` over 100+ pictures) | 8B, fully resident. Offload turns an hour of sorting into an afternoon — the same trade as lowering `--max-side`, but with no quality gain to show for it |
+| **Escalation pass** (`--second-url`, 5–10 % of items) | a **partially offloaded 30B is a real option** — slow per item, and it only ever sees the leftovers. This is precisely the trade `--second-url` exists for; it is a config change, zero code |
+| **Full 30B quality on every item** | a 24 GB GPU (or a paid Colab tier). Unchanged: that is a different machine |
+
+Where it stops being worth it: **Q2 weights**. At that point the JSON schema and the `items[]` arity
+go first, so the model answers the wrong *number* of questions and the re-asks cost more than the
+bigger model saves. Pruning or 1-bit/ternary re-parameterisation ("bonsai"-style) does not dodge
+that either — it produces a *different* model with a *different* quality question, and it must
+re-earn its accuracy against the same confusion matrix Phase 0 produces.
+
+**So it is recorded as a measurement, not a preset:** Phase 0 gives the seconds-per-100 number; if a
+partially offloaded 30B on `--second-url` both fixes the misses the 8B makes *and* fits the time
+budget on those leftovers, it becomes a flag. If not, the 8B stays.
 
 ### Where the current 8B still wins
 
-- Fits a **free T4**: Q6_K 6.73 GB + mmproj 0.75 GB + 16k ctx ≈ **9.9 GB** (`Library Sort`) or
-  + 32k ctx ≈ **12.3 GB** (`Library Find`) — none of the 30B/32B options do.
+- Fits a **free T4 fully resident**: Q6_K 6.73 GB + mmproj 0.75 GB + 16k ctx ≈ **9.9 GB**
+  (`Library Sort`) or + 32k ctx ≈ **12.3 GB** (`Library Find`). The 30B/32B options only load by
+  spilling layers to system RAM (above), and this job is prefill-bound, which is where that hurts.
 - Already abliterated for captioning, so ecchi/explicit covers do not derail a run.
 - Sort decisions are coarse (character vs object vs manga page vs stock chart). The gap
   between 8B and 30B-A3B shows up in *fine* judgement — an occluded object's identity, the

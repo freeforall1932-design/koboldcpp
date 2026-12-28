@@ -577,9 +577,15 @@ bounded stages instead: offline tag/keyword filtering (exact, **zero tokens**, h
 `--rerank N` metadata windows (≤200 titles+tags ≈ ≤14k tokens each — size changes the *number*
 of cheap text calls, not their size) → vision scan of ≤`--scan` survivors (≤4 images/call).
 KV cache scales with context size: 32k ≈ 4.3–4.8 GB on an 8B-class model vs ≈ 2.2–2.4 GB at
-16k — drop `CustomCtxSize` to `16384` for pure index/find sessions, keep `32768` for
-`--jinja` Task mode. Full model menu + the contract for nh-dw-2.0:
-**`library-app/NHDW_HANDOFF.md`**.
+16k — which is the whole reason the notebook ships two presets (`Library Find` at 32768 for scans
+and `--jinja` Task mode, `Library Sort` at 16384 for `media`/`mihon`).
+
+**A model that does not fit in VRAM still loads.** `--gpulayers` defaults to `-1` (autofit): as many
+layers as fit in VRAM, the rest on the CPU out of system RAM, so a free Colab T4 (15 GB VRAM +
+~12 GB RAM) can hold a 30B — at Q3/Q4 with layers spilled. What that costs is *prefill time*, and
+this job is prefill-bound (one 1024 px picture ≈ 1.3k tokens), so a spilled model belongs behind
+`--second-url` where it only sees the hard 5–10%, never in the bulk pass. `MODEL.md` has the
+arithmetic. Full model menu + the contract for nh-dw-2.0: **`library-app/NHDW_HANDOFF.md`**.
 
 ## Install and tests — `pyproject.toml`
 
