@@ -35,10 +35,13 @@ slot (5010). ``--config`` reads the ``slot`` block from
   upscaler). Video jobs accept ``interpolate_mode``
   (none|ffmpeg-minterpolate|rve-model). One concurrent job.
 * ``GET /`` → the plan-builder + drive-thru page, no external assets.
-* **CORS on every response** (origin echoed, methods ``GET, POST,
-  OPTIONS``, headers ``Content-Type, X-Video-Enhancer-Token,
-  Authorization``); ``OPTIONS`` → 204 so ``chrome-extension://``
-  origins can call directly.
+* **CORS on every response** — ``Access-Control-Allow-Origin`` is
+  ``*`` by default (the API is token-gated and never sends credentials),
+  or the exact request origin when the operator passes
+  ``--cors-origin`` (repeatable); methods ``GET, POST, OPTIONS``,
+  headers ``Content-Type, X-Video-Enhancer-Token, Authorization``;
+  ``OPTIONS`` → 204 so ``chrome-extension://`` origins can call
+  directly.
 * **Optional auth**: with ``token`` set, every ``/api/*`` request
   requires ``X-Video-Enhancer-Token: <secret>`` (or ``?token=``) → 401.
 * Errors are JSON: ``{"error": "…"}`` — 400 bad request, 401 auth,
@@ -48,6 +51,7 @@ slot (5010). ``--config`` reads the ``slot`` block from
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
 import re
@@ -94,6 +98,11 @@ def cors_origin_value(origin, allowed=()):
     if origin and origin in allowed:
         return origin
     return ""
+
+
+def _loopback_bind(host) -> bool:
+    """True when *host* names only this machine (no DNS resolution)."""
+    return str(host or "").strip().lower() in ("127.0.0.1", "::1", "localhost")
 
 
 _CORS_HEADERS = {
@@ -801,7 +810,7 @@ class _Handler(BaseHTTPRequestHandler):
             return True
         supplied = self.headers.get("X-Video-Enhancer-Token") \
             or (query.get("token") or [None])[0]
-        return supplied == token
+        return bool(supplied) and hmac.compare_digest(str(supplied), str(token))
 
     def _read_json(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -1166,6 +1175,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"RealVideoEnhancer slot listening on {slot.base_url} "
           f"(slot={SLOT_NAME}, version={VERSION}, "
           f"token={'set' if args.token else 'none'})")
+    if not args.token and not _loopback_bind(args.host):
+        print("  WARNING: no --token set while bound to a non-loopback "
+              f"address ({args.host}) — every /api/* request is "
+              "unauthenticated. Set --token before exposing this "
+              "through a tunnel.", file=sys.stderr)
     print("health: GET /api/extra/version   lint: POST /api/lint   "
           "build: POST /api/build   encode: POST /api/encode   "
           "drive-thru: POST /api/jobs "

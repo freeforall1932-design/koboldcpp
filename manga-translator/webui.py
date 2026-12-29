@@ -23,6 +23,7 @@ rendered image/PDF outputs; preinstalled on Colab).
 
 import argparse
 import errno
+import hmac
 import json
 import os
 import re
@@ -51,6 +52,19 @@ MAX_REQUEST_BYTES = 64 * 1024 * 1024
 JOBS = {}          # job_id -> dict(state, files[], log[], thread, outdir, ...)
 JOBS_LOCK = threading.Lock()
 CONFIG_FILE = SCRIPT_DIR / "webui_config.json"
+
+
+def _token_matches(supplied, expected) -> bool:
+    """Constant-time token check (both sides must be present strings)."""
+    if not supplied or not expected:
+        return False
+    return hmac.compare_digest(str(supplied), str(expected))
+
+
+def _loopback_bind(host) -> bool:
+    """True when *host* names only this machine (no DNS resolution)."""
+    h = str(host or "").strip().lower()
+    return h in ("127.0.0.1", "::1", "localhost")
 
 
 # --------------------------------------------------------------------------- #
@@ -675,9 +689,9 @@ class Handler(BaseHTTPRequestHandler):
         tok = getattr(self.args, "token", None)
         if not tok:
             return True
-        if self.headers.get("X-Translator-Token") == tok:
+        if _token_matches(self.headers.get("X-Translator-Token"), tok):
             return True
-        return qs.get("token") == tok
+        return _token_matches(qs.get("token"), tok)
 
     def _query(self):
         values = urllib.parse.parse_qs(
@@ -1387,6 +1401,10 @@ def main():
     print(f"  koboldcpp endpoint: {ep or 'NOT FOUND — configure --url or the endpoint file'}", flush=True)
     if a.librarian:
         print(f"  library_dir: {cfg.get('library_dir', '(not configured — use --library-dir)')}", flush=True)
+    if not a.token and not _loopback_bind(a.bind):
+        print("  WARNING: no --token set while bound to a non-loopback address "
+              f"({a.bind}) — every /api/* request is unauthenticated. Set "
+              "--token before exposing this through a tunnel.", flush=True)
     ThreadingHTTPServer((a.bind, a.port), Handler).serve_forever()
 
 
