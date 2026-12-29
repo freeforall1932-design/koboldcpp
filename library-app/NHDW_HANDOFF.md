@@ -98,7 +98,7 @@ the only per-slot differences.
 ## 4. Verification
 
 ```bash
-python3 library-app/tests/test_librarian.py   # 46 offline tests, incl. the ≤448 guarantee
+python3 library-app/tests/test_librarian.py   # 63 offline tests, incl. the ≤448 guarantee
 ```
 
 `test_index_resizes_pack_pages_to_448` builds 1000×1400 pack pages and asserts every image
