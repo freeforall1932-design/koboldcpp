@@ -5,11 +5,13 @@ their bucket in `_ambiguous/` until a human answers yes/no.
 """
 
 import hashlib
+import ipaddress
 import json
 import librarian
 import os
 import re
 import shutil
+import ssl
 import struct
 import sys
 import urllib.request
@@ -190,9 +192,44 @@ def _download_warning(url, exc):
 
 
 
+def _blocked_cover_url(url):
+    """True for URLs a downloaded-from-a-backup cover must never fetch.
+
+    Cover URLs come from untrusted Mihon backup metadata, so this is the
+    sorter-side SSRF guard: anything `librarian._url_origin` rejects
+    (non-HTTP, embedded credentials, malformed) plus literal-IP hosts in
+    link-local (cloud metadata), multicast, reserved, or unspecified space.
+    Literal loopback stays allowed — cover servers on the operator's own
+    LAN/localhost are a legitimate shape. A public *hostname* resolving to a
+    private address (DNS rebinding) is deliberately not claimed here: the
+    response only ever lands in the local cover cache, never back to the
+    URL's author.
+    """
+    origin = librarian._url_origin(url)
+    if origin is None:
+        return True
+    try:
+        ip = ipaddress.ip_address(origin[1])
+    except ValueError:
+        return False
+    return ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+
+
+class _CoverRedirectHandler(librarian._OriginBoundRedirectHandler):
+    """Origin-bound redirects that also refuse to land on blocked hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _blocked_cover_url(newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch_thumbnail(url, cache_dir, max_bytes=6 << 20):
     """Download a cover for guessing. Never sends credentials, never fatal."""
     if not url or not url.lower().startswith(("http://", "https://")):
+        return None
+    if _blocked_cover_url(url):
+        _download_warning(url, "blocked non-public cover host")
         return None
     cache_dir = Path(cache_dir)
     try:
@@ -206,7 +243,10 @@ def fetch_thumbnail(url, cache_dir, max_bytes=6 << 20):
     request = urllib.request.Request(
         url, headers={"User-Agent": "librarian-sorter/1.0", "Accept": "image/*, */*"})
     try:
-        with urllib.request.build_opener().open(request, timeout=30) as resp:
+        opener = urllib.request.build_opener(
+            _CoverRedirectHandler(),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        with opener.open(request, timeout=30) as resp:
             data = resp.read(max_bytes + 1)
             ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
     except Exception as exc:  # network, DNS, 404, TLS — all the same to us
