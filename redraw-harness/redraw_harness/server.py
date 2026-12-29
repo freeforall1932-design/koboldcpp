@@ -11,8 +11,11 @@ contract mirrors ``koboldcpp/concedo/manga-translator``:
 * ``POST /api/redraw`` → multipart ``image`` + ``mask`` (+ optional
   ``context_px``/``margin_px``/``feather_px``) → ``image/png`` bytes
   (verified result; sources never involved)
-* **CORS on every response** (origin echoed, methods ``GET, POST, OPTIONS``,
-  headers ``Content-Type, X-Redraw-Token, Authorization``); ``OPTIONS`` → 204
+* **CORS on every response** — ``Access-Control-Allow-Origin`` is ``*``
+  by default (the API is token-gated and never sends credentials), or
+  the exact request origin when the operator passes ``--cors-origin``
+  (repeatable); methods ``GET, POST, OPTIONS``, headers
+  ``Content-Type, X-Redraw-Token, Authorization``; ``OPTIONS`` → 204
   so ``chrome-extension://`` origins can call directly
 * **Optional auth**: with ``token`` set, every ``/api/*`` request requires
   ``X-Redraw-Token: <secret>`` (or ``?token=<secret>``) → else 401
@@ -27,6 +30,7 @@ argument, so pointing it at the wrong model is never baked in.
 from __future__ import annotations
 
 import argparse
+import hmac
 import io
 import json
 import sys
@@ -58,6 +62,29 @@ _CORS_HEADERS = {
     "Access-Control-Allow-Headers": "Content-Type, X-Redraw-Token, Authorization",
     "Access-Control-Max-Age": "600",
 }
+
+
+def cors_origin_value(origin, allowed=()):
+    """Access-Control-Allow-Origin value for one request.
+
+    With no allowlist the value is ``"*"``: the API is token-gated and no
+    response ever sets Access-Control-Allow-Credentials, so a wildcard
+    grants nothing a same-origin page could not already read. When the
+    operator passes ``--cors-origin`` only those exact origins are echoed;
+    every other origin gets no allow header, so the browser blocks the read.
+    Never reflect an arbitrary Origin back — that turns every website into
+    an allowed caller.
+    """
+    if not allowed:
+        return "*"
+    if origin and origin in allowed:
+        return origin
+    return ""
+
+
+def _loopback_bind(host) -> bool:
+    """True when *host* names only this machine (no DNS resolution)."""
+    return str(host or "").strip().lower() in ("127.0.0.1", "::1", "localhost")
 
 
 def _parse_multipart(body: bytes, content_type: str) -> dict[str, bytes]:
@@ -104,6 +131,7 @@ class RedrawSlot:
         host: str = "127.0.0.1",
         port: int = 0,  # 0 = ephemeral (tests); owner names the real slot port
         token: str | None = None,
+        cors_origins=(),
         version: str = VERSION,
         context_px: int = 64,
         margin_px: int = 0,
@@ -113,6 +141,7 @@ class RedrawSlot:
         self.host = host
         self.port = port
         self.token = token
+        self.cors_origins = tuple(cors_origins or ())
         self.version = version
         self.context_px = int(context_px)
         self.margin_px = int(margin_px)
@@ -141,10 +170,11 @@ class RedrawSlot:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
-                origin = self.headers.get("Origin")
-                self.send_header(
-                    "Access-Control-Allow-Origin", origin if origin else "*"
-                )
+                acao = cors_origin_value(
+                    self.headers.get("Origin"), slot.cors_origins)
+                if acao:
+                    self.send_header("Access-Control-Allow-Origin", acao)
+                self.send_header("Vary", "Origin")
                 for key, value in _CORS_HEADERS.items():
                     self.send_header(key, value)
                 self.end_headers()
@@ -164,7 +194,8 @@ class RedrawSlot:
                 supplied = self.headers.get("X-Redraw-Token")
                 if not supplied:
                     supplied = (parse_qs(parsed.query).get("token") or [None])[0]
-                return supplied == slot.token
+                return bool(supplied) and hmac.compare_digest(
+                    str(supplied), str(slot.token))
 
             # -- verbs ------------------------------------------------------
 
@@ -322,6 +353,10 @@ def main(argv: list[str] | None = None) -> int:
                              "0 = ephemeral for dry runs)")
     parser.add_argument("--token", default=None,
                         help="optional shared secret (X-Redraw-Token)")
+    parser.add_argument("--cors-origin", action="append", default=None,
+                        metavar="ORIGIN",
+                        help="allow this exact browser origin (repeatable); "
+                             "default: '*' (token-gated, no credentials)")
     parser.add_argument("--context-px", type=int, default=64)
     parser.add_argument("--margin-px", type=int, default=0)
     parser.add_argument("--feather-px", type=float, default=0.0)
@@ -345,6 +380,7 @@ def main(argv: list[str] | None = None) -> int:
         host=args.host,
         port=args.port,
         token=args.token,
+        cors_origins=args.cors_origin or (),
         context_px=args.context_px,
         margin_px=args.margin_px,
         feather_px=args.feather_px,
@@ -353,6 +389,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"RedrawHarness slot listening on {slot.base_url} "
           f"(slot={SLOT_NAME}, version={VERSION}, "
           f"token={'set' if args.token else 'none'})")
+    if not args.token and not _loopback_bind(args.host):
+        print("  WARNING: no --token set while bound to a non-loopback "
+              f"address ({args.host}) — every /api/* request is "
+              "unauthenticated. Set --token before exposing this "
+              "through a tunnel.", file=sys.stderr)
     print("health: GET /api/extra/version   redraw: POST /api/redraw")
     try:
         threading.Event().wait()

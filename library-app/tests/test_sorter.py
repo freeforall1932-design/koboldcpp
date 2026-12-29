@@ -3697,5 +3697,51 @@ class TestLayering(unittest.TestCase):
         self.assertIn("ok", done.stdout)
 
 
+class TestFetchThumbnailHosts(unittest.TestCase):
+    """Cover downloads come from untrusted backup metadata: SSRF guard."""
+
+    def test_blocks_link_local_and_credential_urls_without_fetching(self):
+        with tempfile.TemporaryDirectory() as td:
+            for url in ("http://169.254.169.254/latest/meta-data/",
+                        "http://user:pass@127.0.0.1:9/cover.jpg",
+                        "ftp://127.0.0.1/cover.jpg"):
+                self.assertIsNone(sorter.fetch_thumbnail(url, td), url)
+            self.assertEqual(list(Path(td).glob("*")), [])
+
+    def test_redirect_to_link_local_literal_is_not_followed(self):
+        payload = b"\xff\xd8fake-jpeg-cover-bytes"
+
+        class CoverHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/jump":
+                    self.send_response(302)
+                    self.send_header("Location", "http://169.254.169.254/cover.jpg")
+                    self.end_headers()
+                elif self.path == "/cover.jpg":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_error(404)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), CoverHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            with tempfile.TemporaryDirectory() as td:
+                self.assertIsNone(sorter.fetch_thumbnail(base + "/jump", td))
+                got = sorter.fetch_thumbnail(base + "/cover.jpg", td)
+                self.assertIsNotNone(got)
+                self.assertEqual(Path(got).read_bytes(), payload)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

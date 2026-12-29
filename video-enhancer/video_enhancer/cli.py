@@ -345,7 +345,7 @@ def _cmd_split(args) -> int:
     executed = False
     if args.execute:
         Path(args.output_dir).mkdir(parents=True, exist_ok=True)
-        print(args_command(argv), file=sys.stderr)
+        print(shlex.join(argv), file=sys.stderr)
         rc = _run_argv(argv)
         executed = True
         if rc != 0:

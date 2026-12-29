@@ -38,6 +38,10 @@ jobs:
           python-version: "3.12"
       - name: Check the twin contract
         run: python3 tools/twin_sync.py check
+      - name: Static check (pyflakes)
+        run: |
+          python3 -m pip install --quiet pyflakes
+          python3 -m pyflakes tools/twin_sync.py tests/test_twin_sync.py
       - name: Self-test the gate
         # Proves the checker still fails on every mutation it claims to
         # catch (drifted policy, leaked still-image control, missing

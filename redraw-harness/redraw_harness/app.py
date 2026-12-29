@@ -208,7 +208,7 @@ def build_app_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--host", default="127.0.0.1",
                         help="bind address (default: %(default)s, local only)")
-    parser.add_argument("--port", type=int, default=5011,
+    parser.add_argument("--port", type=int, default=5014,
                         help="app port (default: %(default)s; 0 = ephemeral)")
     parser.add_argument("--no-browser", action="store_true",
                         help="do not open the browser automatically")

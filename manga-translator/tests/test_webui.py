@@ -306,10 +306,13 @@ def fake_poppler_shims(bin_dir):
     """Executable pdftotext/pdftoppm shims standing in for poppler-utils."""
     bin_dir.mkdir(parents=True, exist_ok=True)
     pt = bin_dir / "pdftotext"
-    pt.write_text("#!/usr/bin/env python3\nimport sys\nsys.stdout.write(%r)\n" % PDF_TEXT)
+    # Shebang the interpreter running this suite, not PATH's python3: under a
+    # venv/uv/conda python the shims must import the same Pillow the harness
+    # gated on (HAVE_PIL), or the fake poppler exits 1 and jobs spuriously fail.
+    pt.write_text("#!" + sys.executable + "\nimport sys\nsys.stdout.write(%r)\n" % PDF_TEXT)
     pp = bin_dir / "pdftoppm"
     pp.write_text(
-        "#!/usr/bin/env python3\n"
+        "#!" + sys.executable + "\n"
         "import sys\n"
         "prefix = sys.argv[-1]\n"
         "from PIL import Image\n"

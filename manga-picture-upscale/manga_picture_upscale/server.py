@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -294,6 +295,11 @@ def cors_origin_value(origin, allowed=()):
     if origin and origin in allowed:
         return origin
     return ""
+
+
+def _loopback_bind(host) -> bool:
+    """True when *host* names only this machine (no DNS resolution)."""
+    return str(host or "").strip().lower() in ("127.0.0.1", "::1", "localhost")
 
 
 class MangaPictureUpscaleSlot:
@@ -724,6 +730,11 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         parser.error(str(exc))
     print(f"manga-picture-upscale slot: {slot.base_url}")
+    if not token and not _loopback_bind(host):
+        print("  WARNING: no --token set while bound to a non-loopback "
+              f"address ({host}) — every /api/* request is "
+              "unauthenticated. Set --token before exposing this "
+              "through a tunnel.", file=sys.stderr)
     print("health: GET /api/extra/version; upscale: POST /api/upscale")
     try:
         slot._thread.join()

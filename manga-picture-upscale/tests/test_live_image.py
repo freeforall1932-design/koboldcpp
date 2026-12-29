@@ -50,7 +50,7 @@ class TestLiveImage(unittest.TestCase):
 
     def test_single_verify_and_batch_cbz(self):
         first = self.make_image("001.png", "320x200")
-        second = self.make_image("002.png", "320x200", "red")
+        self.make_image("002.png", "320x200", "red")
         output = self.root / "single.png"
         self.run_cli(["image", "-i", str(first), "-o", str(output),
                       "--scale", "2", "--ffmpeg", FFMPEG, "--execute"])

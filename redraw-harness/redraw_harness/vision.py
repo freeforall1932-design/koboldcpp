@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from PIL import Image, ImageDraw
 
 from .adapters import _b64_png, _check_cancel, _http_json, _reject_from_payload
-from .errors import EndpointProtocolError, EndpointRejected
+from .errors import EndpointProtocolError
 
 __all__ = ["Region", "VisionSuggester", "VisionSuggestion"]
 

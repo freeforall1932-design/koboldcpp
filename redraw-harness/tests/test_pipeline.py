@@ -7,7 +7,6 @@ from pathlib import Path
 from PIL import Image
 
 from redraw_harness import MaskError, verify
-from redraw_harness.composite import PreservationError
 from redraw_harness.endpoints import FakeEndpoint, NoopEndpoint, RogueEndpoint
 from redraw_harness.mask import expand, from_rectangle
 from redraw_harness.pipeline import PipelineError, repair_file, repair_image

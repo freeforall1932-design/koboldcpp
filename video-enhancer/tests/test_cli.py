@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -190,6 +191,38 @@ class TestSplitConcatCommands(unittest.TestCase):
         self.assertFalse(payload["executed"])
         self.assertIn("1:a?", payload["remux"]["command"])
         self.assertTrue(payload["remux"]["command"].endswith("split/output.mkv"))
+
+    def test_split_execute_prints_and_runs_command(self):
+        # Regression: the --execute branch printed via a nonexistent
+        # `args_command` name and crashed before running anything.
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "split"
+            with mock.patch.object(cli, "_run_argv", return_value=0) as run:
+                rc, out, err = run_cli(["split", "-i", "in.mkv", "--duration", "100",
+                                        "-o", str(out_dir), "--execute"])
+            self.assertEqual(rc, 0, err)
+            run.assert_called_once()
+            argv = run.call_args.args[0]
+            self.assertIn("-segment_times", argv)
+            self.assertIn("-segment_times 50.000", err)
+            self.assertTrue(out_dir.is_dir())
+
+    def test_split_execute_propagates_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(cli, "_run_argv", return_value=3):
+                rc, _out, _err = run_cli(["split", "-i", "in.mkv", "--duration", "100",
+                                          "-o", str(Path(td) / "split"), "--execute"])
+            self.assertEqual(rc, 3)
+
+    def test_concat_execute_runs_command(self):
+        with tempfile.TemporaryDirectory() as td:
+            merged = Path(td) / "merged.mkv"
+            with mock.patch.object(cli, "_run_argv", return_value=0) as run:
+                rc, out, err = run_cli(["concat", "--part", "a.mkv", "--part", "b.mkv",
+                                        "-o", str(merged), "--execute", "--json"])
+            self.assertEqual(rc, 0, err)
+            run.assert_called_once()
+            self.assertTrue(json.loads(out)["executed"])
 
     def test_concat_requires_exactly_two_parts(self):
         rc, _, err = run_cli(["concat", "--part", "a.mkv", "-o", "m.mkv"])

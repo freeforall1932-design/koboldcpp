@@ -153,9 +153,10 @@ mocked probes; it needs no network, model, GPU, or FFmpeg installation.  Two
 optional live tests run when an external FFmpeg binary is available.  In this
 session, a test-only `imageio-ffmpeg` n9.0.2 binary passed the live
 tests, including **320×200 → 640×400** single-image scaling and an overlapped
-**320×2400 → 640×4800** strip plus batch/CBZ verification.  The base Python
-run reports **38 tests, OK, 2 skipped** (the two live tests need an ffmpeg
-binary on PATH / `$FFMPEG_BIN`); CI runs the same suite green.
+**320×2400 → 640×4800** strip plus batch/CBZ verification.  A base Python
+run without ffmpeg reports **40 tests, OK, 2 skipped** (the two live tests
+need an ffmpeg binary on PATH / `$FFMPEG_BIN`); CI apt-installs ffmpeg so
+the live tests run there too.
 
 External RVE/learned upscaler backends, model downloads/integrity, GPU memory
 use, and live nh-dw extension wiring remain to be verified on the operator's

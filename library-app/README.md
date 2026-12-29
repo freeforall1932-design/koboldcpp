@@ -734,7 +734,7 @@ breaks and nothing is silent — `check_model` still reports what it has. `pytho
 the suites need no install at all:
 
 ```bash
-python -m unittest discover -s library-app/tests -t library-app   # both suites, 225 tests
+python -m unittest discover -s library-app/tests -t library-app   # both suites, 268 tests
 ```
 
 `TestPackaging` reads `pyproject.toml` and fails if it drifts: a script pointing at a function that
@@ -744,7 +744,7 @@ moved, a module missing from the manifest, or the README forgetting the extra.
 
 ```bash
 python3 library-app/tests/test_librarian.py   # 63 tests
-python3 library-app/tests/test_sorter.py      # 203 tests
+python3 library-app/tests/test_sorter.py      # 205 tests
 ```
 
 63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
@@ -760,7 +760,7 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
 containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
 7 image-dependent tests skip cleanly without it.
 
-`test_sorter.py` (203 tests, same mock-server approach) covers the protobuf codec (wire order and
+`test_sorter.py` (205 tests, same mock-server approach) covers the protobuf codec (wire order and
 unknown fields), gzip/zip/raw backup containers, category creation + membership merge +
 `favorite` defaulting, report/cache output, `--out == --backup` refusal, dangling-order
 tolerance, the rules engine (priority, tie-break, `all`/`none`, namespaces, `re:` terms, word

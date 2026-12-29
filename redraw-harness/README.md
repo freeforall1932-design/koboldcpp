@@ -160,7 +160,7 @@ result with its original **one page at a time**, flag what's wrong, and
 ```sh
 redraw-review <in_dir> -o <out_dir> \
   --url http://127.0.0.1:5001 [--vision-url http://127.0.0.1:5001/v1]
-# then open http://127.0.0.1:5011/ (opened automatically; --no-browser to skip)
+# then open http://127.0.0.1:5014/ (opened automatically; --no-browser to skip)
 ```
 
 Tools in the browser (nothing leaves your machine — stdlib server, D-11):

@@ -109,6 +109,29 @@ class TestLoadSlotDefaults(unittest.TestCase):
                 load_slot_defaults(path)
         self.assertIn("slot.port", str(ctx.exception))
 
+    def test_slot_cors_origin_parsed(self):
+        with TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "c.json", {
+                "slot": {"cors_origin": ["chrome-extension://abc"]},
+            })
+            defaults = load_slot_defaults(path)
+        self.assertEqual(defaults["cors_origin"], ["chrome-extension://abc"])
+
+    def test_slot_cors_origin_string_wrapped(self):
+        with TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "c.json", {
+                "slot": {"cors_origin": "chrome-extension://abc"},
+            })
+            defaults = load_slot_defaults(path)
+        self.assertEqual(defaults["cors_origin"], ["chrome-extension://abc"])
+
+    def test_slot_cors_origin_invalid_rejected(self):
+        with TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "c.json", {"slot": {"cors_origin": []}})
+            with self.assertRaises(ConfigError) as ctx:
+                load_slot_defaults(path)
+        self.assertIn("slot.cors_origin", str(ctx.exception))
+
 
 class TestConfigThroughMain(unittest.TestCase):
     """End-to-end: config applies, explicit flags win, errors exit 2.

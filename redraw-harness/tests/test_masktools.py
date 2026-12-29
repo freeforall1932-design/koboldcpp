@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import unittest
 
-from PIL import Image
-
 from redraw_harness.masktools import (
     MaskHistory,
     blank,
