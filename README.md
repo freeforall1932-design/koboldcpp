@@ -149,6 +149,9 @@ For cross-origin browser clients, pass `--cors-origin <origin>` once per trusted
 (repeat the option as needed). Same-origin browser access is allowed by default; arbitrary
 Origins are not reflected unless an operator explicitly configures an allowlist.
 
+Fork rules for merging, syncing upstream, and adding features (keeping syncs
+conflict-free): see [`UPSTREAM-SYNC-RULES.md`](UPSTREAM-SYNC-RULES.md).
+
 Image, speech, embedding and music generation require the corresponding models to be loaded. Replace the host and port when connecting to a remote server or using a custom `--port`. For other apps, select a compatible API type and point the app at your running KoboldCpp server.
 
 ### KoboldCpp and KoboldAI API Documentation

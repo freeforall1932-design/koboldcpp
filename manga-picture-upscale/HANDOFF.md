@@ -21,12 +21,13 @@ The requested split is implemented in this branch:
 
 ## Verified locally
 
-- `cd manga-picture-upscale && python3 -m unittest discover -s tests -t .` — **34 tests,
+- `cd manga-picture-upscale && python3 -m unittest discover -s tests -t .` — **38 tests,
   OK, 2 skipped** under the base Python (the two optional live FFmpeg tests
   skip when no binary is available).
 - With a test-only `imageio-ffmpeg` n9.0.2 binary in the ignored venv, the same
-  suite passed **34/34**, including real single-image, overlapped-strip, batch,
-  verification, and CBZ checks.
+  suite passes in full, including real single-image, overlapped-strip, batch,
+  verification, and CBZ checks (CI runs the offline suite; the live
+  tests skip there without an ffmpeg binary).
 - The legacy RVE suite was run with both package directories on `PYTHONPATH`:
   **236 tests, OK, 14 skipped** under base Python, and **236/236** with the
   test-only FFmpeg binary available.
