@@ -1,6 +1,8 @@
 
-# Standalone manga/manhwa still-image package CI.  The suite is offline: no
-# FFmpeg, model weights, GPU, or network service is required.
+# Standalone manga/manhwa still-image package CI.  The suite is offline apart
+# from a real FFmpeg binary (apt-installed below so the live tests run instead
+# of silently skipping — the lesson from video-enhancer's stale-test incident);
+# no model weights, GPU, or network service is required.
 name: manga-picture-upscale
 
 on:
@@ -34,14 +36,24 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Install ffmpeg (makes the live image tests run, not skip)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          ffmpeg -version | head -1
       - name: Install standalone package
         working-directory: manga-picture-upscale
         run: |
           python -m pip install --upgrade pip
           python -m pip install .
-      - name: Offline unit and HTTP contract tests
+      - name: Offline unit and HTTP contract tests (incl. live FFmpeg stills)
         working-directory: manga-picture-upscale
         run: python -m unittest discover -s tests -t . -v
+      - name: Static check (pyflakes)
+        working-directory: manga-picture-upscale
+        run: |
+          python -m pip install --quiet pyflakes
+          python -m pyflakes manga_picture_upscale tests
       - name: Console entry points and example config
         working-directory: manga-picture-upscale
         run: |

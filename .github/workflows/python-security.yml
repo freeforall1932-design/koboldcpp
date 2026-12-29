@@ -11,6 +11,11 @@ on:
       - "library-app/**"
       - "manga-translator/**"
       - "tests/**"
+      - "tools/sync_preflight.py"
+      - "tools/sync_triage.py"
+      - "tools/conflict_report.py"
+      - "tools/check_colab_packages.py"
+      - "tools/check_review_page.py"
       - "colab.ipynb"
       - ".github/workflows/python-security.yml"
   pull_request:
@@ -20,6 +25,11 @@ on:
       - "library-app/**"
       - "manga-translator/**"
       - "tests/**"
+      - "tools/sync_preflight.py"
+      - "tools/sync_triage.py"
+      - "tools/conflict_report.py"
+      - "tools/check_colab_packages.py"
+      - "tools/check_review_page.py"
       - "colab.ipynb"
       - ".github/workflows/python-security.yml"
   workflow_dispatch:
@@ -59,18 +69,24 @@ jobs:
       - name: Core and agent security regressions
         run: python tests/test_security_regressions.py
 
+      - name: Sync-tool offline suites (preflight, triage, conflict report)
+        run: |
+          python tests/test_sync_preflight.py
+          python tests/test_sync_triage.py
+          python tests/test_conflict_report.py
+
       - name: Librarian offline suite
         run: python library-app/tests/test_librarian.py
 
       - name: Sorter offline suite (rules, review loop, both slots)
         run: python library-app/tests/test_sorter.py
 
-      - name: Static check of the sorter and librarian modules
+      - name: Static check (pyflakes) of fork Python in this workflow's scope
         run: |
           python -m pip install --quiet pyflakes
-          python -m pyflakes library-app/sorter.py library-app/librarian.py \
-            library-app/library_sorter/*.py library-app/tools/*.py \
-            library-app/tests/test_sorter.py library-app/tests/test_librarian.py
+          python -m pyflakes library-app manga-translator tests \
+            tools/sync_preflight.py tools/sync_triage.py tools/conflict_report.py \
+            tools/twin_sync.py tools/check_colab_packages.py tools/check_review_page.py
 
       - name: Packaging manifest installs, and both entry points run
         run: |
@@ -85,6 +101,11 @@ jobs:
         run: python -m json.tool colab.ipynb > /dev/null
 
       - name: Colab download lists match the packages
+        run: python tools/check_colab_packages.py
+
+      - name: "Page structure (review + start: ids, links, script syntax)"
+        run: python tools/check_review_page.py
+load lists match the packages
         run: python tools/check_colab_packages.py
 
       - name: "Page structure (review + start: ids, links, script syntax)"
