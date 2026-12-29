@@ -35,9 +35,9 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -54,7 +54,7 @@ jobs:
       - name: Static check (pyflakes)
         working-directory: redraw-harness
         run: |
-          python -m pip install --quiet pyflakes
+          python -m pip install --quiet 'pyflakes>=3,<4'
           python -m pyflakes redraw_harness tests
 
       - name: Console entry points respond
