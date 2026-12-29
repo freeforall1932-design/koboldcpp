@@ -86,6 +86,7 @@ __pycache__
 dist
 
 dist/
+*.egg-info/
 *.spec
 
 zig-out/
