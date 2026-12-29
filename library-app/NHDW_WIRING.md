@@ -25,6 +25,16 @@ Both slots share the same contract shape, which is the whole point of this docum
 
 ---
 
+> **2026-12-29 update:** `library-app/NHDW_UPDATE-HANDOFF.md` is now the
+> consolidated nh-dw update plan — it adds the **video-enhancer (5011)**
+> wiring plan, the **librarian Chat/Task alignment** (nh-dw plan §5/Phases
+> 9–10 vs the shipped backend, incl. reconciliations R1–R5), and the
+> **hardening sequence** (token/CORS/bind fixes, phased both-sides-safe)
+> that this doc's shared contract below must ship through. This file remains
+> the normative detailed contract for the sorter (§3) and upscaler (§4)
+> endpoints; read the update handoff first for sequencing, then this file
+> for field-level detail.
+
 ## 1. Start both slots (operator host, behind your tunnel)
 
 ```sh
