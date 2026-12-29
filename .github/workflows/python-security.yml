@@ -88,14 +88,18 @@ jobs:
             tools/sync_preflight.py tools/sync_triage.py tools/conflict_report.py \
             tools/twin_sync.py tools/check_colab_packages.py tools/check_review_page.py
 
-      - name: Packaging manifest installs, and both entry points run
+      - name: Packaging manifest installs, and entry points run
         run: |
           python -m pip install --quiet -e library-app
           library-sorter --help > /dev/null
           library-librarian --help > /dev/null
+          python -m pip install --quiet -e manga-translator
+          manga-translator --help > /dev/null
 
       - name: Manga translator offline suite with real Poppler coverage
-        run: python manga-translator/tests/test_webui.py
+        run: |
+          python manga-translator/tests/test_webui.py
+          python manga-translator/tests/test_packaging.py
 
       - name: Launcher notebook JSON validation
         run: python -m json.tool colab.ipynb > /dev/null
@@ -105,8 +109,6 @@ jobs:
 
       - name: "Page structure (review + start: ids, links, script syntax)"
         run: python tools/check_review_page.py
-load lists match the packages
-        run: python tools/check_colab_packages.py
 
-      - name: "Page structure (review + start: ids, links, script syntax)"
-        run: python tools/check_review_page.py
+      - name: Gate-script unit tests (the checks above test themselves)
+        run: python tests/test_gate_scripts.py
