@@ -5,7 +5,7 @@
     "host": "127.0.0.1",
     "port": 5010,
     "token": null,
-    "note": "redraw_harness.server listen address (D-6); nh-dw pastes http://host:port as its Redraw slot; --token enables X-Redraw-Token auth"
+    "note": "redraw_harness.server listen address (D-6); nh-dw pastes http://host:port as its Redraw slot; --token enables X-Redraw-Token auth. Optional slot keys: cors_origin (exact browser origin(s); default '*')."
   },
   "endpoints": {
     "vision": {

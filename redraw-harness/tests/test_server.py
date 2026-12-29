@@ -120,9 +120,28 @@ class TestRedrawSlot(unittest.TestCase):
         )
         self.assertEqual(status, 204)
         self.assertEqual(body, b"")
+        # No allowlist configured: wildcard, never an echoed arbitrary origin.
+        self.assertEqual(headers["Access-Control-Allow-Origin"], "*")
+        self.assertIn("POST", headers["Access-Control-Allow-Methods"])
+
+    def test_cors_allowlist_echoes_only_listed_origin(self):
+        slot = self._slot(cors_origins=("chrome-extension://abc",))
+        status, _, headers = _request(
+            f"{slot.base_url}/api/redraw",
+            data=b"", method="OPTIONS",
+            headers={"Origin": "chrome-extension://abc"},
+        )
+        self.assertEqual(status, 204)
         self.assertEqual(headers["Access-Control-Allow-Origin"],
                          "chrome-extension://abc")
-        self.assertIn("POST", headers["Access-Control-Allow-Methods"])
+        # An unlisted origin gets no allow header: the browser blocks it.
+        status, _, headers = _request(
+            f"{slot.base_url}/api/redraw",
+            data=b"", method="OPTIONS",
+            headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(status, 204)
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
 
     def test_unknown_route_is_404_json(self):
         slot = self._slot()

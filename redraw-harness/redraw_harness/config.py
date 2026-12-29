@@ -53,7 +53,7 @@ _KNOWN_TOP = (
     | _FLAT_STR | _FLAT_INT | _FLAT_FLOAT | _FLAT_BOOL
 )
 _KNOWN_NESTED = {
-    "slot": {"host", "port", "token", "note"},
+    "slot": {"host", "port", "token", "cors_origin", "note"},
     "endpoints": {"vision", "inpaint"},
     "endpoints.inpaint": {"url", "adapter", "optional", "workflow",
                           "image_node", "output_node", "prompt_node", "prompt"},
@@ -227,8 +227,8 @@ def load_cli_defaults(path: Path | str) -> dict[str, Any]:
 def load_slot_defaults(path: Path | str) -> dict[str, Any]:
     """Return ``{argparse-default: value}`` for ``redraw_harness.server``.
 
-    Reads the ``slot`` block (host/port/token, decision D-6); flat
-    ``host``/``port``/``token``/``url`` keys override it.
+    Reads the ``slot`` block (host/port/token/cors_origin, decision
+    D-6); flat ``host``/``port``/``token``/``url`` keys override it.
     """
     data = _read(path)
     _reject_unknown(data, "<top>")
@@ -249,6 +249,15 @@ def load_slot_defaults(path: Path | str) -> dict[str, Any]:
         if token is not None and (not isinstance(token, str) or not token):
             raise ConfigError("slot.token must be a non-empty string or null")
         out["token"] = token
+    if "cors_origin" in slot:
+        origins = slot["cors_origin"]
+        if isinstance(origins, str):
+            origins = [origins]
+        if not isinstance(origins, list) or not origins \
+                or not all(isinstance(o, str) and o for o in origins):
+            raise ConfigError("slot.cors_origin must be a non-empty list "
+                              "of origin strings")
+        out["cors_origin"] = list(origins)
 
     if "host" in data:
         out["host"] = _str(data, "host", "<top>")
