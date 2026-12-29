@@ -1,0 +1,39 @@
+# Packaging metadata for manga-translator — the last fork package without one
+# (F12), mirroring library-app/pyproject.toml: flat top-level modules instead
+# of a package directory, because webui.py + translate.py are downloaded
+# individually by the Colab cells and run in place.
+#
+# What this file is for: making the directory installable
+# (`pip install -e manga-translator`) so the entry point has a real name and
+# `webui`/`translate` import without the tests' sys.path bootstrap. The
+# source tree stays the primary way to run this code — the notebook downloads
+# the two files straight from GitHub, it does not install anything.
+# tests/test_packaging.py fails if the py-modules list drifts from the
+# directory or if the script target stops resolving.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "manga-translator"
+version = "0.1.0"
+description = "Manga Translator web UI (go-in/go-out translation workflow) and the search-only Librarian slot, over translate.py"
+readme = "README.md"
+requires-python = ">=3.11"   # `TestPackaging` reads this file with `tomllib`; CI matrix starts at 3.11
+# No required dependencies: translate.py is stdlib-only (plus optional OCR
+# backends it probes for), and Pillow is used opportunistically by webui.py
+# for rendered outputs — the tools run without it.
+dependencies = []
+
+[project.optional-dependencies]
+images = ["Pillow>=10"]
+# `pip install -e '.[images]'` is the only extra there is: the tests are stdlib `unittest`.
+
+[project.scripts]
+manga-translator = "webui:main"
+
+[tool.setuptools]
+# Everything that is a module at this level, named explicitly: the tests fail
+# if this list drifts from the directory (see tests/test_packaging.py).
+py-modules = ["webui", "translate"]
