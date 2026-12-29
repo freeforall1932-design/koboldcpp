@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from PIL import Image, ImageOps
+from PIL import Image
 
 from redraw_harness.benchmark import (
     PSNR_CAP_DB,
@@ -33,7 +33,6 @@ from redraw_harness.fixtures import (
     blob_mask,
     blur_damage,
     default_specs,
-    make_fixture,
     mosaic_damage,
 )
 

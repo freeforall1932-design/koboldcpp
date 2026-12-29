@@ -22,12 +22,10 @@ rendered image/PDF outputs; preinstalled on Colab).
 """
 
 import argparse
-import base64
 import errno
 import json
 import os
 import re
-import shutil
 import ssl
 import stat
 import sys
@@ -1031,9 +1029,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def _pillow_available():
     try:
-        import PIL  # noqa: F401
-        return True
-    except ImportError:
+        import importlib.util
+        return importlib.util.find_spec("PIL") is not None
+    except (ImportError, ValueError):
         return False
 
 

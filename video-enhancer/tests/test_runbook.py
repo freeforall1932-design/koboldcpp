@@ -76,7 +76,7 @@ class TestEnumsMatchTheRunbook(unittest.TestCase):
         lines = self.text.splitlines()
         start = 0
         for index, line in enumerate(lines):
-            if line.startswith("## ") and f"2." in line[:6]:
+            if line.startswith("## ") and "2." in line[:6]:
                 start = index
                 break
         for index in range(start, len(lines)):
