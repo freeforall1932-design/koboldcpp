@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """librarian.py — Vision indexer & lost-title finder (headless sidecar for nh-dw-2.0).
 
-Talks to a KoboldCpp server (vision LLM + mmproj, e.g. the "Library Vision 8B (Library)"
-or default "Gemma4 E4B Uncensored (General)" Colab preset) over its OpenAI-compatible API.
+Talks to a KoboldCpp server (vision LLM + mmproj, e.g. the "Library Find 8B (Library)" or
+"Library Sort 8B (Library)" Colab preset — Sort is the notebook's default, Find is the one for
+`index`/`find`) over its OpenAI-compatible API.
 Standard library only — no pip dependencies (Pillow, if installed, enables <=448px JPEG
 resizing for batched find scans and the fast RGB color-layout pre-check).
 
@@ -391,7 +392,7 @@ def chat_call(base, messages, max_tokens=700, temperature=0.2, retries=2, timeou
 
 def strip_think(text):
     # thinking models may inline <think>...</think> — remove it
-    out, low = [], text
+    low = text
     start = low.find("<think>")
     while start != -1:
         end = low.find("</think>", start)
@@ -634,22 +635,53 @@ def encode_image(path, resize=False, root=None):
     return encode_image_bytes(data, mime)
 
 
-def _shrink_to_448_jpeg(img):
-    """Pillow Image -> <=448px JPEG bytes, or None on failure.
+def shrink_jpeg(img, max_side=448, quality=85):
+    """Pillow Image -> <=max_side JPEG bytes, or None on failure.
 
     Bounding every image we send is the context-budget guarantee: image token
-    cost scales with pixel area, so <=448px keeps a 5-image VLM request in the
-    low thousands of tokens no matter how big the source page was.
+    cost scales with pixel area. 448 px is the *indexing* budget (up to five
+    pictures per request); the sorter sends one picture per question and uses a
+    larger budget because small text is the evidence it classifies on.
     """
     try:
-        img.thumbnail((448, 448))
+        img.thumbnail((int(max_side), int(max_side)))
         if img.mode != "RGB":
             img = img.convert("RGB")
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=85)
+        img.save(buf, format="JPEG", quality=int(quality))
         return buf.getvalue()
     except Exception:
         return None
+
+
+def _shrink_to_448_jpeg(img):
+    """Backwards-compatible 448 px limit used by the index/find paths."""
+    return shrink_jpeg(img, 448, 85)
+
+
+def prepare_image(path, max_side=448, quality=85):
+    """The one image-preparation path shared by librarian.py and sorter.py.
+
+    Returns ``("bytes", data, "image/jpeg")`` when the picture is larger than
+    ``max_side`` and Pillow can shrink it, else the original path as ``str``
+    (never a broken payload: an unreadable image keeps its original bytes so the
+    server, not this helper, produces the error).
+    """
+    if not max_side or int(max_side) <= 0:
+        return str(path)
+    Image = _pil()
+    if Image is None:
+        return str(path)
+    try:
+        with Image.open(path) as img:
+            if max(img.size) <= int(max_side):
+                return str(path)
+            data = shrink_jpeg(img, max_side, quality)
+    except Exception:
+        return str(path)
+    if not data:
+        return str(path)
+    return ("bytes", data, "image/jpeg")
 
 
 def _image_item_to_url(item, resize=False, root=None):

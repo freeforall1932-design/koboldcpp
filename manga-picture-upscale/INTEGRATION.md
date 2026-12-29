@@ -188,6 +188,16 @@ Errors are JSON `{"error": "..."}`:
 A missing FFmpeg/upscaler is a runtime configuration problem, not a reason to
 claim that learned upscaling is self-contained.
 
+## Two-slot sessions (sorter + upscaler)
+
+`library-app/sorter.py` exposes a sibling slot on port **5013** (`library-sorter`) that sorts
+Mihon backups and classifies pictures. Both slots use the same identity/health, token, CORS and
+error shape, so wire them in one pass: see
+[`../library-app/NHDW_WIRING.md`](../library-app/NHDW_WIRING.md). That document also records the
+one behaviour change here: a **JSON body on `POST /api/upscale` is now 400** (a caller that
+posted JSON used to receive `executed: false` with status 200 and could report a successful
+upscale that never happened). Dry-run plans belong to `POST /api/build`.
+
 ## nh-dw implementation checklist
 
 1. Add a Manga Upscale slot setting (URL + optional token) without changing the

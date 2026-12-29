@@ -173,6 +173,15 @@ class TestSlot(unittest.TestCase):
         self.assertEqual(headers["X-Manga-Upscale-Scale"], "2")
         self.assertEqual(headers["Content-Type"], "image/png")
 
+    def test_json_body_is_not_a_silent_no_op_upscale(self):
+        """A JSON POST to /api/upscale must not answer 200 with an unexecuted plan."""
+        status, _, raw = request(
+            self.base, "POST", "/api/upscale", headers=self.auth,
+            content_type="application/json",
+            body=json.dumps({"input": "in.png", "output": "out.png"}).encode())
+        self.assertEqual(status, 400)
+        self.assertIn("multipart", json.loads(raw)["error"])
+
     def test_client_cannot_supply_command_or_unknown_model(self):
         body = multipart({"upscale_command": "rm -rf /"})
         status, _, raw = request(self.base, "POST", "/api/upscale", body=body,

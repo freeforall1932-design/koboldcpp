@@ -1,0 +1,46 @@
+# Packaging metadata for library-app (review #15).
+#
+# What this file is for: declaring the one optional dependency (Pillow), giving the two entry
+# points real names, and making the directory installable so `sorter`/`librarian`/`library_sorter`
+# can be imported without the tests' `sys.path` bootstrap.
+#
+# What it deliberately is **not**: a fix for the Colab cell. That cell downloads the files with the
+# GitHub contents API instead of installing anything (it has to — the notebook runs from a bare
+# checkout of whatever branch the user picked), so the source tree stays the primary way to run
+# this code. `pip install -e .` is for a developer's machine and for the CI job that proves the
+# entry points below actually resolve.
+#
+# The review page (`web/review.html`) lives beside these modules rather than inside
+# `library_sorter/`, because `sorter.py` is the entry point and the slot reads it from
+# `SCRIPT_DIR/web/`. An editable install therefore serves it; a plain wheel would need the file
+# moved into the package, which is a change to the slot's layout, not to packaging.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "library-app"
+version = "0.1.0"
+description = "Rule-first sorter for Mihon backups and picture folders, plus the nh-dw librarian"
+readme = "README.md"
+requires-python = ">=3.11"   # `TestPackaging` reads this file with `tomllib`; CI matrix starts at 3.11
+license = { text = "AGPL-3.0-or-later" }
+# No required dependencies: both tools are standard library only. Pillow is optional and used for
+# exact image dimensions and cheap pre-checks; without it everything still runs (sorter falls back
+# to the file header probe, librarian to whatever the sidecars already say).
+dependencies = []
+
+[project.optional-dependencies]
+images = ["Pillow>=10"]
+# `pip install -e '.[images]'` is the only extra there is: the tests are stdlib `unittest`.
+
+[project.scripts]
+library-sorter = "sorter:main"
+library-librarian = "librarian:main"
+
+[tool.setuptools]
+# Everything that is a module or a package at this level, named explicitly: the tests fail if this
+# list drifts from the directory (see `TestPackaging` in tests/test_sorter.py).
+py-modules = ["sorter", "librarian"]
+packages = ["library_sorter"]

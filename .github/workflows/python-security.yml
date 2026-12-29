@@ -62,8 +62,30 @@ jobs:
       - name: Librarian offline suite
         run: python library-app/tests/test_librarian.py
 
+      - name: Sorter offline suite (rules, review loop, both slots)
+        run: python library-app/tests/test_sorter.py
+
+      - name: Static check of the sorter and librarian modules
+        run: |
+          python -m pip install --quiet pyflakes
+          python -m pyflakes library-app/sorter.py library-app/librarian.py \
+            library-app/library_sorter/*.py library-app/tools/*.py \
+            library-app/tests/test_sorter.py library-app/tests/test_librarian.py
+
+      - name: Packaging manifest installs, and both entry points run
+        run: |
+          python -m pip install --quiet -e library-app
+          library-sorter --help > /dev/null
+          library-librarian --help > /dev/null
+
       - name: Manga translator offline suite with real Poppler coverage
         run: python manga-translator/tests/test_webui.py
 
       - name: Launcher notebook JSON validation
         run: python -m json.tool colab.ipynb > /dev/null
+
+      - name: Colab download lists match the packages
+        run: python tools/check_colab_packages.py
+
+      - name: "Page structure (review + start: ids, links, script syntax)"
+        run: python tools/check_review_page.py

@@ -1,7 +1,21 @@
-# SESSION HANDOFF — read this first
+# SESSION HANDOFF (historical) — the PR #4 era, kept for archaeology
 
-Handoff document for the koboldcpp fork + library-app project. If you (or a fresh agent session)
-are picking this up, everything important is here.
+> **Do not treat this file as current.** It was written when the sorter was a 4.9 k-line script on
+> `arena/a9d15bb6-koboldcpp` (PR #4, base `a94c793`), before the review rounds, the package split,
+> the two-endpoint split and the manifest. Its §2 "current state" table is wrong in almost every
+> row: branch, PR number, test counts, file layout.
+>
+> **Current state:** [`WORKLIST.md`](WORKLIST.md) §S (suites, what is open), its leading
+> "The plan now" section (the phases and their gates), and [`WORKLOG.md`](WORKLOG.md) (why each
+> round happened). This file is still useful for one thing: the cross-repo history of PRs #1–#4 and
+> the upstream-sync/collab-specific notes in §1b, which nothing else records.
+>
+> **One datum expired since:** the `Library Vision 8B (Library)` preset this file describes is now
+> two presets, `Library Find 8B (Library)` (32k ctx) and `Library Sort 8B (Library)` (16k ctx) —
+> same Q6_K weights + mmproj, one per job. The rerun recipe below still applies verbatim, with the
+> old name replaced by either.
+
+Handoff document for the koboldcpp fork + library-app project, as of PR #4.
 
 ---
 
@@ -38,6 +52,14 @@ connects to the Colab `*.trycloudflare.com` URL via standard browser CORS — no
    optional `samples/*.pack` and writes the additive visual sidecar
    `library/visual-tags/<site>.jsonl` (stage-then-promote), plus lost-title `find` with
    `--exclude-tags` / batched ≤448px SSE scoring. Vision only, NEVER OCR.
+   Beside it, **`sorter.py`** (same endpoint, same preset, same stdlib-only style) files a
+   library instead of searching it: `sort mihon` reads a `.tachibk` backup, decides a Mihon
+   **category** per entry (rules → metadata model → cover vision → default) and writes a new
+   backup with categories added, memberships merged, output re-parsed/validated, plus optional
+   `ComicInfo.xml` merges for Local Source folders; `sort media` classifies arbitrary pictures
+   (subject / 2D-3D-real dimension / content incl. manga-page vs stock-chart vs UI screenshot /
+   nsfw + tags) and copies them into `out/<bucket>/` with sidecars, sha256 dedupe and a
+   resumable manifest. Rules JSON is the policy; the abliterated VLM is only the perception.
    See `library-app/README.md` for the full cross-repo data contract,
    `library-app/MODEL.md` for model choice & alternatives.
 
@@ -121,6 +143,19 @@ compile(py, 'c3', 'exec')
 print('colab.ipynb custom pieces intact')
 EOF
 ```
+
+## 2. What landed in this pass
+
+- `sorter.py` gained the **yes/no review loop** (`review` subcommand, `<bucket>/_ambiguous/`
+  groups, `Needs review` Mihon category, `review-answers.jsonl`) and an **HTTP slot**
+  (`serve`, port 5013, identity `LibrarySorter`) for nh-dw-2.0.
+- `librarian.prepare_image()` is now the single image-preparation path shared with the sorter
+  (448 px stays the indexer's policy, 1024 px the sorter's).
+- `NHDW_WIRING.md` is the combined briefing for the **sorter slot (5013)** and the
+  **upscaler slot (5012)** — one session wires both; `manga-picture-upscale/INTEGRATION.md`
+  points at it.
+- `manga-picture-upscale/` review fixed three defects (JSON body to `/api/upscale` now 400,
+  no second response after headers, batch output-name collisions for same-stem inputs).
 
 ## 2. Current state (as of this handoff)
 

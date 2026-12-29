@@ -192,6 +192,25 @@ def _cmd_image(args) -> int:
     return 0
 
 
+def _unique_output_name(src, fmt, taken) -> str:
+    """Batch output filename that cannot collide with another input.
+
+    ``page.jpg`` and ``page.png`` in one folder both wanted ``page.png``: the
+    second overwrote the first (or was skipped as "already done" on a re-run).
+    The original extension is kept as a disambiguator, which is stable across
+    runs.
+    """
+    candidate = f"{src.stem}.{fmt}"
+    if candidate in taken:
+        candidate = f"{src.stem}{src.suffix.lower()}.{fmt}"
+    counter = 2
+    while candidate in taken:
+        candidate = f"{src.stem}{src.suffix.lower()}-{counter}.{fmt}"
+        counter += 1
+    taken.add(candidate)
+    return candidate
+
+
 def _cmd_images(args) -> int:
     fmt = (args.format or "png").lower().lstrip(".")
     if fmt not in img.IMAGE_OUTPUT_FORMATS:
@@ -210,8 +229,9 @@ def _cmd_images(args) -> int:
         return 1
     out_dir = Path(args.output_dir)
     entries: list[dict] = []
+    taken: set[str] = set()
     for src in sources:
-        dst = out_dir / f"{src.stem}.{fmt}"
+        dst = out_dir / _unique_output_name(src, fmt, taken)
         entry = {"input": str(src), "output": str(dst), "status": "planned",
                  "commands": []}
         if dst.exists() and not args.force:
