@@ -192,6 +192,38 @@ class ReviewPageGateTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
 
 
+class NotebookCorsParamTests(unittest.TestCase):
+    """K2: every cell that launches a server which accepts --cors-origin
+    must expose the CorsOrigins param and actually wire it — a param that
+    exists but is never passed (or passed to a server that rejects it)
+    would silently do nothing for the extension."""
+
+    # launch-needle -> label; the core cell launches the KoboldCpp binary
+    NEEDLES = {
+        'cmd = ["./koboldcpp_linux"]': "core KoboldCpp launch cell",
+        '"/content/webui.py"': "translator/librarian cell",
+        '"-m", "redraw_harness.server"': "redraw cell",
+        '"-m", "video_enhancer.server"': "video cell",
+        '"-m", "manga_picture_upscale.server"': "manga cell",
+        '"sorter.py", "serve"': "sorter cell",
+    }
+
+    def test_every_launch_cell_exposes_and_wires_cors_origins(self):
+        sources = ["".join(cell.get("source") or [])
+                   for cell in colab.notebook_cells()
+                   if cell.get("cell_type") == "code"]
+        for needle, label in self.NEEDLES.items():
+            with self.subTest(cell=label):
+                matching = [s for s in sources if needle in s]
+                self.assertTrue(matching, f"no code cell launches {label}")
+                for source in matching:
+                    self.assertRegex(
+                        source, r'CorsOrigins\s*=\s*""\s*#\s*@param',
+                        f"{label}: no CorsOrigins param")
+                    self.assertIn("--cors-origin", source,
+                                  f"{label}: CorsOrigins never wired")
+
+
 class CloudflaredPinTests(unittest.TestCase):
     """F11: no slot cell may download cloudflared from releases/latest,
     and every pinned copy must agree on version + SHA256."""

@@ -32,15 +32,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Check the twin contract
         run: python3 tools/twin_sync.py check
       - name: Static check (pyflakes)
         run: |
-          python3 -m pip install --quiet pyflakes
+          python3 -m pip install --quiet 'pyflakes>=3,<4'
           python3 -m pyflakes tools/twin_sync.py tests/test_twin_sync.py
       - name: Self-test the gate
         # Proves the checker still fails on every mutation it claims to
