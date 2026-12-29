@@ -1,5 +1,11 @@
 # Code review — video vs. manga from the previous PR
 
+> Historical record (PR #8, 2026-12-27): the packages under review were the
+> pre-split `real-video-enhancer/` + `manga-upscale/` diff. The split has since
+> landed as `video-enhancer/` + `manga-picture-upscale/`; `split/patches/` and
+> `split/MANIFEST.md` were removed 2026-12-27. Living docs: the package
+> HANDOFFs and `UPSTREAM-SYNC-RULES.md`.
+
 Reviewed the two feature packages extracted from the previous-PR patch
 (`fbcbea81c37c`). Line references are to the post-image of that patch unless
 noted. Test counts come from running the suites in a clean venv.

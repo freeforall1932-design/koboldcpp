@@ -89,6 +89,66 @@ class IntactTests(RepoCase):
         self.assertEqual(report["modified"], [])
 
 
+class UpstreamDeletionTests(RepoCase):
+    """Paths upstream itself deleted must not count as fork losses when the
+    upstream ref is supplied (the 2026-12-27 sync false positive: 47 such
+    paths). Fork-added paths are never discounted."""
+
+    def _fork_plus_upstream_deleting_shared(self) -> Path:
+        repo = self.make_repo()  # base tree: shared.txt only
+        self.commit(repo, {"a.txt": "a\n"}, "fork work")
+        git(repo, "tag", "-a", "pre-sync", "-m", "anchor")
+        git(repo, "checkout", "-b", "upstream", "main~1")
+        git(repo, "rm", "-q", "shared.txt")
+        git(repo, "commit", "-m", "upstream drops shared.txt")
+        git(repo, "checkout", "main")
+        git(repo, "merge", "--no-edit", "upstream")
+        return repo
+
+    def test_upstream_deletion_is_not_a_loss_with_upstream_ref(self):
+        repo = self._fork_plus_upstream_deleting_shared()
+        report = sync_triage.analyse(repo, "pre-sync", "main",
+                                     upstream="upstream")
+        self.assertEqual(report["verdict"], "intact")
+        self.assertEqual(report["lost"], [])
+        self.assertEqual(report["upstream_deleted"], ["shared.txt"])
+        self.assertEqual(report["deleted"], ["shared.txt"])
+
+    def test_upstream_deletion_counts_without_upstream_ref(self):
+        repo = self._fork_plus_upstream_deleting_shared()
+        report = sync_triage.analyse(repo, "pre-sync", "main")
+        self.assertEqual(report["verdict"], "partial")
+        self.assertEqual(report["lost"], ["shared.txt"])
+        self.assertEqual(report["upstream_deleted"], [])
+
+    def test_fork_added_deletion_still_counts_with_upstream_ref(self):
+        repo = self.fork_with_work()
+        git(repo, "checkout", "-b", "upstream", "main~1")
+        self.commit(repo, {"shared.txt": "upstream\n"}, "upstream work")
+        git(repo, "checkout", "main")
+        git(repo, "rm", "-q", "a.txt")
+        git(repo, "commit", "-m", "drop a.txt")
+        git(repo, "merge", "--no-edit", "upstream")
+        report = sync_triage.analyse(repo, "pre-sync", "main",
+                                     upstream="upstream")
+        self.assertEqual(report["verdict"], "partial")
+        self.assertEqual(report["lost"], ["a.txt"])
+        self.assertEqual(report["upstream_deleted"], [])
+
+    def test_reset_discounts_only_upstream_deletions(self):
+        repo = self.fork_with_work()
+        git(repo, "checkout", "-b", "upstream", "main~1")
+        git(repo, "rm", "-q", "shared.txt")
+        git(repo, "commit", "-m", "upstream drops shared.txt")
+        git(repo, "checkout", "main")
+        git(repo, "reset", "--hard", "upstream")
+        report = sync_triage.analyse(repo, "pre-sync", "main",
+                                     upstream="upstream")
+        self.assertEqual(report["verdict"], "reset")
+        self.assertEqual(report["lost"], ["a.txt", "b.txt"])
+        self.assertEqual(report["upstream_deleted"], ["shared.txt"])
+
+
 class PartialTests(RepoCase):
     def test_file_deleted_after_anchor_is_partial(self):
         repo = self.fork_with_work()
@@ -126,7 +186,7 @@ class ResetTests(RepoCase):
         self.assertFalse(report["good_is_ancestor"])
         self.assertTrue(report["head_equals_upstream"])
         self.assertEqual(report["lost"], ["a.txt", "b.txt"])
-        self.assertTrue(any("01-fork-base-and-split.patch" in line
+        self.assertTrue(any("UPSTREAM-SYNC-RULES.md" in line
                             for line in report["advice"]))
 
     def test_reset_without_upstream_ref_still_detected(self):

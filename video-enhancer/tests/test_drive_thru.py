@@ -482,21 +482,19 @@ class TestDriveThruLive(SlotFixture):
         self.assertNotIn("bitrate", final["fields"])
         self.assertEqual(final["probe"]["codec_name"], "h264")
 
-    def test_image_drive_thru_roundtrip(self):
+    def test_image_upload_is_rejected_video_only(self):
+        # Post-split contract: still images belong to the
+        # manga-picture-upscale package; the video slot must refuse them
+        # at upload time (400), not accept and fail mid-job. This replaces
+        # the pre-split roundtrip (201 / kind=image), which only ran when
+        # an ffmpeg binary was present — local suites skipped it, CI's
+        # deliberate apt-ffmpeg step exposed it.
         status, payload = post_job(
             self.base, {"scale": "2", "format": "png"},
             "page.png", self.page.read_bytes())
-        self.assertEqual(status, 201, payload)
-        self.assertEqual(payload["kind"], "image")
-        final = wait_job(self.base, payload["id"])
-        self.assertEqual(final["state"], "done", final)
-        self.assertEqual(final["output_name"], "page_upscaled.png")
-        status, raw = self._download(payload["id"], final["output_name"])
-        self.assertEqual(status, 200)
-        out = Path(self.assets) / "page_downloaded.png"
-        out.write_bytes(raw)
-        info = enc.probe_output(FFMPEG, out)
-        self.assertEqual((info["width"], info["height"]), (640, 400))
+        self.assertEqual(status, 400, payload)
+        self.assertIn("video-only", payload["error"])
+        self.assertIn("manga-picture-upscale", payload["error"])
 
 
 class TestDrivePickingUX(SlotFixture):

@@ -85,11 +85,13 @@ translation + search fallback UIs).
 
 ### 1b. `colab.ipynb` maintenance contract — expect to re-align it after EVERY upstream sync
 
-Upstream edits `colab.ipynb` **constantly** (model presets come and go — proven twice already:
-the Nov sync swapped the music-model UI, the pending Dec sync touches the notebook again).
-Our fork carries **5 custom pieces** upstream doesn't know about, so every Sync fork will
-conflict in exactly this file (`library-app/` can never conflict — upstream doesn't have it).
-On conflict, keep upstream's new content **and** re-apply/preserve these pieces:
+Upstream edits `colab.ipynb` repeatedly (model presets come and go — the Nov sync swapped
+the music-model UI). Our fork carries **5 custom pieces** upstream doesn't know about.
+**Update 2026-12-27:** the Dec sync to upstream `e44117d` did *not* touch `colab.ipynb`
+(last touched upstream 2026-12-02) and merged with zero conflicts — see
+`UPSTREAM-SYNC-RULES.md`. If a future sync does conflict here, keep upstream's new content
+**and** re-apply/preserve these pieces: (`library-app/` itself can never conflict —
+upstream doesn't have it.)
 
 1. **Preset dropdown entry** `Library Vision 8B (Library)` — appears in TWO places: the
    `Template = ... # @param [...]` list (second entry; `Gemma4 E4B Uncensored (General)` is
@@ -161,6 +163,7 @@ EOF
 
 | Thing | Value |
 |---|---|
+| **Update 2026-12-27** | PRs #3–#8 all merged; `concedo` at `a891071` after a clean upstream sync to `e44117d` (642 commits, 0 conflicts). Sync/merge rules: `UPSTREAM-SYNC-RULES.md`. Rows below are the Dec-15 handoff state. |
 | Working branch | `arena/a9d15bb6-koboldcpp` → **PR #4** (https://github.com/freeforall1932-design/koboldcpp/pull/4) — manga-translator + two-slot web UI; **based on post-#3 `concedo`** (`a94c793`, PR #3 merged Dec 15). |
 | PR #3 branch (merged) | `arena/8ce23fba-koboldcpp` — librarian hardening session, **merged into `concedo` at `a94c793`**. Earlier PR branches (`arena/e3c891f5` #1, `arena/4ff7e0b2` #2) also merged. |
 | Fork default branch | `concedo` at `a94c793` = PR #3 merge on top of the user's manual sync `37d258b` (upstream `bc74893`). All 5 custom colab.ipynb hooks intact (§1b integrity check re-run post-merge). |
@@ -189,8 +192,8 @@ Same for PR #4: `https://github.com/freeforall1932-design/koboldcpp/pull/4.diff`
 `.../pull/4.patch` / `gh pr diff 4`.
 
 (PR #3's diff above is authoritative for the library-app half; PR #4's diff is authoritative
-for `manga-translator/` + colab cell 6. The older `library-app/patches/` offline copies predate
-both and cover the PR-#1-era commits only.)
+for `manga-translator/` + colab cell 6. The older `library-app/patches/` offline copies
+were deleted after PR #1 merged (see WORKLOG) and covered the PR-#1-era commits only.)
 
 ## 4. CRITICAL: the sandbox resets itself
 
