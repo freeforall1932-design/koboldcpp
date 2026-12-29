@@ -742,5 +742,111 @@ class AgentTLSTests(unittest.TestCase):
         run_agent.assert_called_once()
 
 
+def _extract_handler(relative: str, class_name: str, helper_name: str):
+    """AST-load one fork redirect handler + its origin helper (F9 pin).
+
+    The four copies use different class/helper names but must keep the
+    same security semantics; extracting them the same way core_namespace()
+    does lets one battery pin all four without importing heavy modules.
+    """
+    tree = ast.parse((ROOT / relative).read_text(encoding="utf-8"))
+    names = {class_name, helper_name}
+    nodes = [node for node in tree.body
+             if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+             and node.name in names]
+    found = {node.name for node in nodes}
+    if found != names:
+        raise AssertionError(f"{relative}: expected {sorted(names)}, "
+                             f"found {sorted(found)}")
+    namespace = {"urllib": urllib}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), relative, "exec"),
+         namespace)
+    return namespace[class_name]
+
+
+class ForkRedirectHandlerPinTests(unittest.TestCase):
+    """F9: the origin-bound redirect handler exists in four copies
+    (koboldcpp.py, kcpp_agent.py, librarian.py, translate.py) plus the
+    sorter's subclass. Individual suites spot-check their own copy; this
+    battery pins the shared contract so weakening one copy fails here."""
+
+    def _handlers(self) -> dict[str, type]:
+        return {
+            "koboldcpp.py": core_namespace()["OriginBoundRequestRedirect"],
+            "kcpp_agent.py": kcpp_agent._OriginBoundAPIRedirectHandler,
+            "librarian.py": _extract_handler(
+                "library-app/librarian.py",
+                "_OriginBoundRedirectHandler", "_url_origin"),
+            "translate.py": _extract_handler(
+                "manga-translator/translate.py",
+                "_OriginBoundRedirectHandler", "_http_origin"),
+        }
+
+    def _request(self, url="http://api.example/start", **kwargs):
+        headers = kwargs.pop("headers", {
+            "Authorization": "Bearer secret", "Cookie": "session=secret",
+            "X-Api-Key": "secret", "User-Agent": "pin-test",
+            "Accept": "application/json"})
+        return urllib.request.Request(url, headers=headers, **kwargs)
+
+    def test_non_http_and_credentialed_origins_are_refused(self):
+        for name, cls in self._handlers().items():
+            handler = cls()
+            with self.subTest(handler=name):
+                for target in ("ftp://api.example/data",
+                               "file:///etc/passwd",
+                               "http://user:secret@api.example/final"):
+                    self.assertIsNone(handler.redirect_request(
+                        self._request(), None, 302, "Found", {}, target))
+
+    def test_same_origin_redirect_keeps_credentials(self):
+        for name, cls in self._handlers().items():
+            handler = cls()
+            with self.subTest(handler=name):
+                redirected = handler.redirect_request(
+                    self._request(), None, 302, "Found", {},
+                    "http://api.example/final")
+                self.assertIsNotNone(redirected)
+                lowered = {key.lower() for key in redirected.headers}
+                self.assertIn("authorization", lowered)
+                self.assertIn("cookie", lowered)
+
+    def test_cross_origin_redirect_strips_to_public_headers(self):
+        for name, cls in self._handlers().items():
+            handler = cls()
+            with self.subTest(handler=name):
+                redirected = handler.redirect_request(
+                    self._request(), None, 302, "Found", {},
+                    "http://other.example/final")
+                self.assertIsNotNone(redirected)
+                for attr in ("headers", "unredirected_hdrs"):
+                    kept = {key.lower()
+                            for key in getattr(redirected, attr)}
+                    self.assertTrue(
+                        kept <= {"user-agent", "accept", "accept-encoding"},
+                        f"{attr} leaked {kept}")
+                self.assertIn("user-agent",
+                              {key.lower() for key in redirected.headers})
+
+    def test_cross_origin_body_bearing_redirect_is_refused(self):
+        # 307/308 preserve the body in urllib; forwarding prompts or
+        # payloads to another origin must be refused, not stripped.
+        # Refusal may be by returning None (handler check) or by HTTPError
+        # (older Pythons raise from super().redirect_request for 307
+        # before the handler's own body check runs) — either way, never
+        # a forwardable body-carrying Request to another origin.
+        for name, cls in self._handlers().items():
+            handler = cls()
+            with self.subTest(handler=name):
+                request = self._request(data=b'{"prompt": "secret"}')
+                try:
+                    redirected = handler.redirect_request(
+                        request, None, 307, "Temporary Redirect", {},
+                        "http://other.example/final")
+                except urllib.error.HTTPError:
+                    redirected = None
+                self.assertIsNone(redirected)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
