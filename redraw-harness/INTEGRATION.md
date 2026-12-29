@@ -98,7 +98,7 @@ default; unknown config keys exit 2 (B-4/D-8).
 
 The slot **always requires an explicit `mask` part** — batch suggestion
 authorization (D-10, `--authorize-suggested-masks`) and the local review
-app (D-11, `redraw-review` on port 5011) are standalone CLI features and
+app (D-11, `redraw-review` on port 5014) are standalone CLI features and
 do not change this API; callers here own their masks.
 
 **Auth** (only when started with `--token`): every `/api/*` request needs
