@@ -2,6 +2,11 @@
 
 `serve` has no model of its own for the review routes; it wraps the flows above behind a
 token, a `--media-root` allow-list and an error log, and serves `web/review.html` from disk.
+
+Three navigation surfaces live here on purpose, so nh-dw never has to shell out to find out
+what is going on: `GET /start` is the page that links every Phase 0 tool, `GET /docs/<name>`
+serves the allow-listed markdown beside this package as plain text, and `GET /api/doctor` is
+`sorter.py doctor` as JSON (the same checks, so the page and the CLI cannot disagree).
 """
 
 import argparse
@@ -379,33 +384,100 @@ def _slot_review(fields, files, work_dir, reject_bucket, journal_dir=None):
 
 
 
-# `library-app/`, one level up from this package: the page lives in library-app/web/
+# `library-app/`, one level up from this package: the pages live in library-app/web/
 REVIEW_PAGE = SCRIPT_DIR / "web" / "review.html"
+START_PAGE = SCRIPT_DIR / "web" / "start.html"
 
 
+# Only these documents are readable over HTTP: a name allow-list, never a path.
+DOCS = ("README.md", "MODEL.md", "WORKLIST.md", "REVIEW.md", "CHANGELOG.md",
+        "NHDW_HANDOFF.md", "NHDW_WIRING.md", "WORKLOG.md")
 
-_REVIEW_PAGE_CACHE = {"mtime": None, "html": ""}
+_PAGE_CACHE = {}
 
 
-
-def review_page_html(path=None):
-    """Serve the two-pane page from `web/review.html` instead of a Python string.
+def _page_html(page, label):
+    """Serve an HTML page from `web/` and re-read it when the file changes.
 
     A 24 KB page inside a module cannot be linted, syntax-checked or reviewed like
     code. Re-read when the file changes, so editing it never needs a slot restart.
     """
-    page = Path(path) if path is not None else REVIEW_PAGE
+    page = Path(page)
+    key = str(page)
+    cached = _PAGE_CACHE.setdefault(key, {"mtime": None, "html": ""})
     try:
         mtime = page.stat().st_mtime
     except OSError as exc:
-        raise SlotError(f"review page missing: {page} ({exc})") from exc
-    if _REVIEW_PAGE_CACHE["mtime"] != mtime or not _REVIEW_PAGE_CACHE["html"]:
+        raise SlotError(f"{label} page missing: {page} ({exc})") from exc
+    if cached["mtime"] != mtime or not cached["html"]:
         try:
-            _REVIEW_PAGE_CACHE["html"] = page.read_text(encoding="utf-8")
+            cached["html"] = page.read_text(encoding="utf-8")
         except OSError as exc:
-            raise SlotError(f"cannot read the review page {page}: {exc}") from exc
-        _REVIEW_PAGE_CACHE["mtime"] = mtime
-    return _REVIEW_PAGE_CACHE["html"]
+            raise SlotError(f"cannot read the {label} page {page}: {exc}") from exc
+        cached["mtime"] = mtime
+    return cached["html"]
+
+
+def review_page_html(path=None):
+    return _page_html(path if path is not None else REVIEW_PAGE, "review")
+
+
+def start_page_html(path=None):
+    """`GET /start`: the map nh-dw links to (doctor, pane, worksheet, demo, docs)."""
+    return _page_html(path if path is not None else START_PAGE, "start")
+
+
+def doc_text(name):
+    """`GET /docs/<name>`: allow-listed markdown from `library-app/`, as plain text."""
+    name = str(name or "").strip()
+    if name not in DOCS:
+        raise SlotError(f"unknown document {name!r}; try {', '.join(DOCS)}")
+    page = SCRIPT_DIR / name
+    try:
+        return page.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SlotError(f"cannot read {page}: {exc}") from exc
+
+
+# The doctor hits the endpoint several times; a page reloaded in a loop must not turn into
+# a stream of probes against a Colab VM that is already paying for tokens.
+DOCTOR_TTL = 30.0
+_DOCTOR_CACHE = {"at": 0.0, "payload": None}
+
+
+def doctor_args(base="", api_key="", rules=None, media_rules=None, session_dir=None,
+                second_url="", second_api_key="", kind=None):
+    """The namespace `doctor.doctor_report` expects, built from slot settings.
+
+    Only what the slot genuinely knows: no `--input`/`--out` (the slot has no run folder of
+    its own), so those rows come back `skip` — which is the honest answer, not a guess.
+    """
+    # Imported here: `doctor` reads rules and backups at call time, and this keeps the slot's
+    # import graph free of a cycle if doctor ever grows a slot dependency.
+    return argparse.Namespace(
+        url=base or "", api_key=api_key or "", kind=kind or "",
+        rules=rules or None, media_rules=media_rules or None,
+        session_dir=session_dir or None, second_url=second_url or "",
+        second_api_key=second_api_key or "", backup=None, input=None, out=None,
+        json=True, no_recursive=True)
+
+
+def doctor_payload(base="", api_key="", rules=None, media_rules=None, session_dir=None,
+                   second_url="", second_api_key="", cache=True):
+    """`GET /api/doctor`: the CLI's report, cached for a few seconds."""
+    now = time.time()
+    if cache and _DOCTOR_CACHE["payload"] is not None \
+            and now - _DOCTOR_CACHE["at"] < DOCTOR_TTL:
+        return _DOCTOR_CACHE["payload"]
+    from .doctor import doctor_report
+    namespace = doctor_args(base, api_key, rules, media_rules, session_dir, second_url,
+                            second_api_key)
+    payload = doctor_report(namespace)
+    payload["checked_at"] = now_iso()
+    payload["source"] = "slot"
+    if cache:
+        _DOCTOR_CACHE.update({"at": now, "payload": payload})
+    return payload
 
 
 
@@ -699,6 +771,20 @@ def cmd_serve(args):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_html(self, loader, label):
+            """Serve an HTML page; a missing/broken page is a 500 with the reason."""
+            try:
+                raw = loader().encode("utf-8")
+            except SlotError as exc:
+                self._json(500, {"error": str(exc)})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self._cors()
+            self.end_headers()
+            self.wfile.write(raw)
+
         def _bytes(self, path, filename, summary, extra=None):
             raw = Path(path).read_bytes()
             self.send_response(200)
@@ -754,18 +840,38 @@ def cmd_serve(args):
             elif parsed.path == "/api/models":
                 self._json(200, {"endpoint": base or "", "model": model or "",
                                  "vision": bool(vision)})
-            elif parsed.path in ("/", "/review"):
+            elif parsed.path == "/api/doctor":
                 try:
-                    raw = review_page_html().encode("utf-8")
+                    payload = doctor_payload(base or "", args.api_key or "",
+                                             args.rules, args.media_rules,
+                                             args.session_dir, second[0] or "",
+                                             second[1] or "")
+                except Exception as exc:  # a probe must never take the slot down
+                    self._json(500, {"error": f"doctor failed: {exc}"})
+                    return
+                self._json(200, payload)
+            elif parsed.path in ("/start", "/start.html"):
+                self._send_html(start_page_html, "start page")
+            elif parsed.path == "/docs":
+                docs = "".join(f'<li><a href="/docs/{name}">{name}</a></li>' for name in DOCS)
+                self._send_html(lambda: "<!doctype html><meta charset=utf-8>"
+                                        "<title>library-app docs</title>"
+                                        f"<h1>library-app</h1><ul>{docs}</ul>"
+                                        '<p><a href="/start">start page</a></p>', "docs")
+            elif parsed.path.startswith("/docs/"):
+                try:
+                    raw = doc_text(parsed.path[len("/docs/"):]).encode("utf-8")
                 except SlotError as exc:
-                    self._json(500, {"error": str(exc)})
+                    self._json(404, {"error": str(exc)})
                     return
                 self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self._cors()
                 self.end_headers()
                 self.wfile.write(raw)
+            elif parsed.path in ("/", "/review"):
+                self._send_html(review_page_html, "review page")
             else:
                 self._json(404, {"error": "not found"})
         def do_POST(self):

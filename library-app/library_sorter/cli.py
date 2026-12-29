@@ -13,6 +13,12 @@ Two modes, one engine:
           manga pages, stock charts, UI screenshots) and copy each one into
           `out/<bucket>/` using the same rules, with a JSON sidecar and a
           resumable manifest.
+  doctor  Check everything a real run needs *before* it reads a single item:
+          the endpoint and where its URL came from, vision/model/context from
+          the endpoint itself, the escalation endpoint, Pillow, the rules file,
+          the input's item count, free space at the destination and the session
+          folder. One line per check, a fix in every red one, exit 1 on a hard
+          failure; `--json` for a notebook or the slot's /api/doctor.
 
 Design rules:
   * rules first (offline, zero tokens) -> model second -> default bucket last.
@@ -27,6 +33,7 @@ Examples:
   python3 sorter.py mihon --backup mihon.tachibk --out sorted.tachibk --rules rules.json --confirm
   python3 sorter.py media --input ~/Pictures/unsorted --out ~/Pictures/sorted --auto
   python3 sorter.py suggest --backup mihon.tachibk --out rules.json
+  python3 sorter.py doctor --url http://127.0.0.1:5001 --input ~/Pictures/unsorted --out ~/Pictures/sorted
 
 The model half is the same abliterated vision preset librarian.py uses (see
 MODEL.md): refusals on ecchi/explicit covers would break a bulk run, so
@@ -43,6 +50,10 @@ import json
 
 from collections import Counter
 from pathlib import Path
+
+from .doctor import (
+    cmd_doctor,
+)
 
 from .common import (
     MANIFEST_NAME,
@@ -288,6 +299,30 @@ def build_parser():
     media.add_argument("--manifest", help=f"manifest path (default: <out>/{MANIFEST_NAME})")
     media.add_argument("--report", help=f"report path (default: <out>/{REPORT_NAME})")
     media.set_defaults(func=cmd_media)
+
+    doctor = sub.add_parser(
+        "doctor",
+        help="preflight a real run: endpoint, model, vision, context, rules, folders",
+        description="Check everything a run needs before it reads a single picture: the "
+                    "endpoint and its capabilities, the model's abliterated guard, the real "
+                    "context window, the escalation endpoint, Pillow, the rules file, the "
+                    "input's item count, free space at the destination, and the session "
+                    "folder. Prints one line per check and exits 1 on a hard failure; "
+                    "`--json` gives the same data to a notebook or a UI.")
+    doctor.add_argument("--url", help="KoboldCpp endpoint base URL (or $KCPP_URL / "
+                                      "koboldcpp_endpoint.json)")
+    doctor.add_argument("--api-key", dest="api_key", help="Bearer token (Colab ApiPassword)")
+    doctor.add_argument("--rules", help="rules JSON the run will use (default: built-in)")
+    doctor.add_argument("--kind", choices=("media", "mihon"),
+                        help="which taxonomy to check (default: mihon with --backup, else media)")
+    doctor.add_argument("--input", help="picture folder the run would sort")
+    doctor.add_argument("--out", help="destination the run would write")
+    doctor.add_argument("--backup", help="Mihon backup the run would sort")
+    doctor.add_argument("--session-dir", metavar="DIR",
+                        help="resumable review state folder (Mihon staging survives a restart)")
+    doctor.add_argument("--json", action="store_true", help="machine-readable report")
+    _second(doctor)
+    doctor.set_defaults(func=cmd_doctor, mode=None, no_recursive=False)
 
     serve = sub.add_parser(
         "serve", help="run the nh-dw HTTP slot (sort/review/classify) on port 5013")

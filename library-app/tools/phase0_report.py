@@ -93,7 +93,13 @@ def find_file(root, name, wanted=None):
 
 
 def key_of(row):
-    for name in ("src", "path", "source", "id", "key"):
+    """The item's identity, in the order the artefacts actually carry it.
+
+    Never `source`: in a report row that field is the *decider* ("model", "rule", "default"),
+    not a path — reading it as a key silently collapses every rule-decided item into one row.
+    Media rows carry `src`/`path`; Mihon rows carry `key` and `title`.
+    """
+    for name in ("src", "path", "key", "id", "title"):
         value = row.get(name)
         if value:
             return str(value)
@@ -101,24 +107,31 @@ def key_of(row):
 
 
 def index_by_path(rows, key_names=("id", "path", "key", "src")):
-    """Map input path -> row, plus a basename index for the rows whose basename is unique."""
-    by_path, by_name = {}, Counter()
+    """Map input path -> row, a basename index, and a title index (Mihon labels use titles)."""
+    by_path, by_name, titles = {}, Counter(), Counter()
     for row in rows:
         key = key_of(row)
-        if not key:
-            continue
-        by_path[key] = row
-        by_name[Path(key).name] += 1
+        if key:
+            by_path[key] = row
+            by_name[Path(key).name] += 1
+        title = str(row.get("title") or "")
+        if title:
+            titles[title] += 1
     unique = {Path(key).name: row for key, row in by_path.items()
               if by_name[Path(key).name] == 1}
-    return by_path, unique
+    by_title = {str(row.get("title")): row for row in rows
+                if row.get("title") and titles[str(row["title"])] == 1}
+    return by_path, unique, by_title
 
 
-def lookup(by_path, unique, key):
+def lookup(by_path, unique, key, by_title=None):
     row = by_path.get(key)
     if row is not None:
         return row
-    return unique.get(Path(key).name)
+    row = unique.get(Path(key).name)
+    if row is not None:
+        return row
+    return by_title.get(key) if by_title else None
 
 
 def reviewed_truth(root):
@@ -200,10 +213,21 @@ def percent(part, whole):
     return f"{100.0 * part / whole:.1f}%" if whole else "—"
 
 
-def build_report(root, labels_path=None):
-    root = Path(root).expanduser()
-    report_path = find_file(root, REPORT_NAME) or find_file(root, "sort-report.jsonl")
-    rows = read_jsonl(report_path) if report_path else []
+def build_report(root, labels_path=None, *, rows=None, truth=None, truth_source="",
+                 kind="media", source_label=None):
+    """The numbers, from a media folder or from rows a caller already read.
+
+    ``rows``/``truth`` are how the Mihon half reuses this: the aggregation is identical, only
+    where it comes from differs, and duplicating the arithmetic is how two halves of one gate
+    end up disagreeing.
+    """
+    root = Path(root).expanduser() if root else None
+    if rows is None:
+        report_path = (find_file(root, REPORT_NAME) or find_file(root, "sort-report.jsonl")
+                       if root else None)
+        rows = read_jsonl(report_path) if report_path else []
+    else:
+        report_path = source_label
     if not rows:
         raise SystemExit(f"no rows to read: expected a {REPORT_NAME} under {root}")
 
@@ -228,23 +252,26 @@ def build_report(root, labels_path=None):
             sources[base or "?"] += 1
     reviewed_flag = [row for row in rows if row.get("needs_review")]
 
-    truth, truth_source = reviewed_truth(root)
+    if truth is None:
+        truth, truth_source = reviewed_truth(root)
+    truth = dict(truth)
     hand = hand_labels(root, labels_path) if labels_path else {}
     if hand:
         truth.update(hand)
         truth_source = (truth_source + " + " + Path(labels_path).name) if truth_source \
             else Path(labels_path).name
 
-    by_path, unique = index_by_path(rows)
+    by_path, unique, by_title = index_by_path(rows)
     judged = []          # (predicted, final, kept)
     judged_buckets = Counter()
     for key, answer in truth.items():
-        row = lookup(by_path, unique, key)
+        row = lookup(by_path, unique, key, by_title)
         if row is None:
             continue
         predicted = str(row.get("bucket") or "?")
         final = answer.get("bucket") or predicted
-        kept = answer.get("to") is None and (final == predicted or final in ("", "kept"))
+        named_the_same = final == predicted
+        kept = named_the_same or (answer.get("to") is None and final in ("", "kept"))
         judged.append({"key": key, "predicted": predicted, "final": final,
                        "kept": kept, "from": answer.get("from")})
         judged_buckets[predicted] += 1
@@ -266,7 +293,7 @@ def build_report(root, labels_path=None):
         })
 
     stamped = []
-    for row in read_jsonl(find_file(root, MANIFEST_NAME)):
+    for row in read_jsonl(find_file(root, MANIFEST_NAME) if root else None):
         text = str(row.get("ts") or "")
         if len(text) >= 19:
             stamped.append(text)
@@ -298,8 +325,9 @@ def build_report(root, labels_path=None):
                              "ok": escalation <= 0.20},
     }
     return {
-        "root": str(root),
-        "report": str(report_path),
+        "kind": kind,
+        "root": str(root) if root else "",
+        "report": str(report_path or ""),
         "items": items,
         "buckets": [{"bucket": name, "items": count, "share": percent(count, items)}
                     for name, count in buckets.most_common()],
@@ -321,6 +349,104 @@ def build_report(root, labels_path=None):
     }
 
 
+MIHON_REPORT_SUFFIX = ".report.jsonl"
+MIHON_QUEUE_SUFFIX = ".review.jsonl"
+
+
+def mihon_report_path(backup, report=None):
+    """`--report`, a report path passed directly, or `<backup>.report.jsonl`."""
+    if report:
+        return Path(report).expanduser()
+    path = Path(backup).expanduser()
+    if path.name.endswith(MIHON_REPORT_SUFFIX):
+        return path
+    return path.with_name(path.name + MIHON_REPORT_SUFFIX)
+
+
+def mihon_index(rows):
+    """Rows by the key the report carries, and by title (the pane journals titles)."""
+    by_key, by_title, titles = {}, {}, Counter()
+    for row in rows:
+        key = key_of(row)
+        title = str(row.get("title") or "")
+        if key:
+            by_key[key] = row
+        if title:
+            titles[title] += 1
+    for row in rows:
+        title = str(row.get("title") or "")
+        if title and titles[title] == 1:
+            by_title[title] = row
+    return by_key, by_title
+
+
+def mihon_truth(rows, session_dir=None):
+    """Where each reviewed entry ended up, from hand labels first, then the pane's journal.
+
+    A Mihon pass has no `review-answers.jsonl`: the CLI writes the backup and asks for an
+    answers file, and the two-pane review journals a `commit` with the titles it moved. So the
+    journal is the honest *observed* source; `--labels` (hand audit) is merged by the caller,
+    which keeps the provenance string honest instead of naming it twice.
+    """
+    truth, source = {}, ""
+    if session_dir:
+        journal_path = Path(session_dir).expanduser() / REVIEW_JOURNAL
+        by_key, by_title = mihon_index(rows)
+        for record in read_jsonl(journal_path):
+            if record.get("event") != "commit" or record.get("dry"):
+                continue
+            for change in record.get("changes") or []:
+                if not isinstance(change, dict):
+                    continue
+                name = str(change.get("id") or change.get("name") or "")
+                row = by_key.get(name) or by_title.get(name)
+                if row is None:
+                    continue
+                key = key_of(row)
+                moved_to = str(change.get("to") or "").strip()
+                kept = moved_to in ("", "kept")
+                truth.setdefault(key, {"to": None if kept else moved_to,
+                                       "bucket": "" if kept else moved_to,
+                                       "from": "journal"})
+        if truth:
+            source = f"{journal_path.name} (session dir)"
+    return truth, source
+
+
+def build_mihon_report(backup, labels_path=None, session_dir=None, report=None):
+    """Score the ≥50-entry half of Phase 0 with the same arithmetic as the picture half."""
+    path = mihon_report_path(backup, report)
+    rows = read_jsonl(path)
+    if not rows:
+        raise SystemExit(f"no rows to read: expected {path}\n"
+                         "run `sorter.py mihon --backup ... --out ...` first (it writes "
+                         "<out>.report.jsonl next to the backup)")
+    truth, truth_source = mihon_truth(rows, session_dir=session_dir)
+    return build_report(None, labels_path, rows=rows, truth=truth,
+                        truth_source=truth_source, kind="mihon",
+                        source_label=str(path))
+
+
+def write_mihon_audit(backup, count, seed=None, report=None, session_dir=None):
+    """`--audit N` for a Mihon run: titles to check by hand, verdicts empty."""
+    path = mihon_report_path(backup, report)
+    rows = read_jsonl(path)
+    truth, _source = mihon_truth(rows, session_dir=session_dir)
+    answered = set(truth) | {Path(key).name for key in truth}
+    pending = [row for row in rows if key_of(row) not in answered]
+    rng = random.Random(seed)
+    sample = rng.sample(pending, min(count, len(pending))) if count else pending
+    out = path.with_name(AUDIT_NAME)
+    with open(out, "w", encoding="utf-8") as handle:
+        for row in sample:
+            handle.write(json.dumps({
+                "key": key_of(row), "title": row.get("title"),
+                "bucket": row.get("bucket"), "confidence": row.get("confidence"),
+                "why": row.get("why"), "verdict": "",
+            }, ensure_ascii=False) + "\n")
+    return out, len(sample), len(pending)
+
+
 def write_audit(root, count, seed=None):
     """Skeleton labels for the unreviewed items: the only way to measure the whole run."""
     root = Path(root).expanduser()
@@ -335,19 +461,25 @@ def write_audit(root, count, seed=None):
     with open(out, "w", encoding="utf-8") as handle:
         for row in sample:
             handle.write(json.dumps({
-                "src": key_of(row), "bucket": row.get("bucket"),
-                "confidence": row.get("confidence"), "why": row.get("why"),
-                "verdict": "",
+                "src": key_of(row), "title": row.get("title"),
+                "bucket": row.get("bucket"), "confidence": row.get("confidence"),
+                "why": row.get("why"), "verdict": "",
             }, ensure_ascii=False) + "\n")
     return out, len(sample), len(pending)
 
 
 def render(data):
     """Markdown, because the output belongs in a WORKLOG entry."""
-    lines = [f"## Phase 0 — `{data['root']}`", ""]
-    lines.append(f"**{data['items']} items** from `{Path(data['report']).name}`.")
+    mihon = data.get("kind") == "mihon"
+    where = data.get("root") or data.get("report") or "?"
+    run = "Mihon run" if mihon else "picture run"
+    lines = [f"## Phase 0 — {run}, `{where}`", ""]
+    lines.append(f"**{data['items']} {'entries' if mihon else 'items'}** from "
+                 f"`{Path(data['report']).name}`.")
     lines.append("")
-    lines += ["| Bucket | Items | Share | Reviewed | Miss rate |", "|---|---|---|---|---|"]
+    head = "Category" if mihon else "Bucket"
+    lines += [f"| {head} | {'Entries' if mihon else 'Items'} | Share | Reviewed | Miss rate |",
+              "|---|---|---|---|---|"]
     for row in data["per_bucket"]:
         lines.append(f"| {row['bucket']} | {row['items']} | {row['share']} | "
                      f"{row['reviewed']} | {row['miss_rate']} |")
@@ -393,8 +525,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Phase 0 worksheet: the measurements a real sorting run has to produce.",
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
-    parser.add_argument("--out", required=True, metavar="DIR",
-                        help="the folder `sorter.py media --out` wrote")
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--out", metavar="DIR",
+                       help="the folder `sorter.py media --out` wrote")
+    which.add_argument("--mihon", metavar="BACKUP",
+                       help="a sorted Mihon backup (scores <backup>.report.jsonl), so both "
+                            "halves of Phase 0 come out the same way")
+    parser.add_argument("--session-dir", metavar="DIR",
+                        help="the slot's --session-dir: its journal is what a Mihon review "
+                             "pass leaves behind")
+    parser.add_argument("--report", metavar="FILE",
+                        help="explicit report path (default: <out>/sort-report.jsonl or "
+                             "<backup>.report.jsonl)")
     parser.add_argument("--labels", metavar="FILE",
                         help=f"hand-labelled rows from `--audit` (default: {AUDIT_NAME} if it "
                              "has verdicts)")
@@ -407,7 +549,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     if args.audit:
-        path, sampled, pending = write_audit(args.out, args.audit, args.seed)
+        if args.mihon:
+            path, sampled, pending = write_mihon_audit(args.mihon, args.audit, args.seed,
+                                                      report=args.report,
+                                                      session_dir=args.session_dir)
+        else:
+            path, sampled, pending = write_audit(args.out, args.audit, args.seed)
         print(f"wrote {path}: {sampled} of {pending} unreviewed item(s) to label "
               f"(fill `verdict` with `ok` or the bucket it should have been, then rerun with "
               f"--labels {path})")
@@ -415,11 +562,17 @@ def main(argv=None):
     labels = args.labels
     if labels is None:
         # the audit file is the obvious default, but only once someone filled it in
-        candidate = Path(args.out).expanduser() / AUDIT_NAME
+        folder = (mihon_report_path(args.mihon, args.report).parent if args.mihon
+                  else Path(args.out).expanduser())
+        candidate = folder / AUDIT_NAME
         if candidate.is_file() and any(row.get("verdict")
                                        for row in read_jsonl(candidate)):
             labels = candidate
-    data = build_report(args.out, labels)
+    if args.mihon:
+        data = build_mihon_report(args.mihon, labels, session_dir=args.session_dir,
+                                  report=args.report)
+    else:
+        data = build_report(args.out, labels)
     if args.json:
         print(json.dumps(data, indent=1, ensure_ascii=False))
     else:

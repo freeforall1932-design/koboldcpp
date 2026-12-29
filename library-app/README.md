@@ -142,6 +142,33 @@ credentials are bound to the selected origin and are not forwarded by cross-orig
    describes your picture with the VLM once, embeds that caption, and runs the same funnel
    (implies `--recall 60`). Library size changes call counts, never per-request context.
 
+## Navigating from nh-dw — the whole Phase 0 surface, in one page
+
+nh-dw-2.0 does not shell out: it links. So the slot serves its own map, and every Phase 0 tool
+is one click from the extension's UI:
+
+| Where | What it is | Why nh-dw links it |
+|---|---|---|
+| `GET /start` | **the start page**: doctor (live), review pane, worksheet commands, the demo, the docs | the one link the extension needs; it carries the token through (`/start?token=…`) |
+| `GET /review` | the two-pane review page (Persian, RTL) | the actual work: one yes/no question per guess |
+| `GET /api/doctor` | `sorter.py doctor` as JSON (`{ok, kind, failures, warnings, checks[], next}`) | render green/red without parsing text; cached 30 s so a polling tab cannot hammer the VM |
+| `GET /docs/<name>` | allow-listed markdown from this folder, as `text/plain` | the docs are clickable in the browser instead of living only in the repo |
+| `sorter.py doctor …` | the same checks on the command line | the pre-flight before a real run (see below) |
+| `tools/phase0_report.py` | the worksheet, both halves | the numbers the gate is judged on |
+| `tools/demo_run.py` | a whole run with **no model** | try the pane + worksheet before spending a Colab session |
+
+`/start` and `/docs/` are outside `/api/`, so they load without the token; `/api/doctor` is
+inside it and needs the same token as every other `/api/` route. The allow-list is a list of
+file **names** (`DOCS` in `library_sorter/slot.py`), never a path — `/docs/../sorter.py` is a
+404, and the tests pin that.
+
+```bash
+python3 sorter.py serve --host 127.0.0.1 --port 5013 --token '<secret>' \
+  --media-root ~/Pictures/sorted --session-dir ./state --url '<colab-url>'
+# → http://127.0.0.1:5013/start    the map
+# → http://127.0.0.1:5013/review   the pane
+```
+
 ## Sorter (`sorter.py`) — file a library into buckets, no guessing by hand
 
 `librarian.py` answers *"which one was that title?"*. `sorter.py` answers *"where does this
@@ -170,19 +197,21 @@ python3 sorter.py serve --port 5013 --token '<secret>' --url "$KCPP_URL" \
     --session-dir ~/.sorter-slot            # keeps Mihon review state across restarts
 # a non-loopback --host without --token is refused (this slot can move files);
 # pass --allow-anonymous only if that exposure is intended
-# then open http://127.0.0.1:5013/ — the two-pane review page
+# then open http://127.0.0.1:5013/start — the map (doctor, pane, worksheet, docs);
+#                http://127.0.0.1:5013/review — the two-pane page itself
 ```
 
 ### Layout — `sorter.py` is a façade over `library_sorter/`
 
 | Path | Lines | What lives there |
 |---|---|---|
-| `sorter.py` | ~600 | the entry point: `sys.path` bootstrap, the re-exports, `python3 sorter.py serve` |
-| `library_sorter/cli.py` | ~350 | `build_parser`, `main`, `review`/`suggest`/`init-rules` |
+| `sorter.py` | ~700 | the entry point: `sys.path` bootstrap, the re-exports, `python3 sorter.py serve` |
+| `library_sorter/cli.py` | ~400 | `build_parser`, `main`, `doctor`/`review`/`suggest`/`init-rules` |
+| `library_sorter/doctor.py` | ~460 | the pre-flight: `CHECKS`, `doctor_report`, `render`, `cmd_doctor` |
 | `library_sorter/media.py` | ~1,100 | the picture flow: probing, thumbnails, batching, second opinion, the review queue, re-ask |
 | `library_sorter/mihon.py` | ~810 | the backup flow: ComicInfo.xml, the classify passes, the review queue |
-| `library_sorter/slot.py` | ~850 | `serve`: routes, token, containment, body drains, the page |
-| `library_sorter/rules.py` | ~720 | buckets, rule matching, prompts, label canonicalisation, ambiguity |
+| `library_sorter/slot.py` | ~970 | `serve`: routes (`/start`, `/docs`, `/api/doctor`), token, containment, the pages |
+| `library_sorter/rules.py` | ~780 | buckets (+ their filter `tags`), rule matching, taxonomy, prompts, ambiguity |
 | `library_sorter/protobuf.py` | ~350 | protobuf codec, gzip/zip/raw containers, `MihonManga`/`MihonBackup` |
 | `library_sorter/review.py` | ~260 | answers file, destinations, `ReviewOptions` |
 | `library_sorter/common.py` | ~260 | errors, logging, text/slug helpers, atomic writes, sidecar moves |
@@ -194,7 +223,7 @@ The modules are leaves in dependency order (`sorter.__all_modules__` lists them)
 `library_sorter/` imports `sorter.py`, and the one borrowed name (`slot` uses `build_parser`) is
 imported inside the function that needs it. `sorter.py` imports every public name back
 (`sorter.pb_fields`, `sorter.RuleSet`, …), so existing scripts, `from sorter import …` and the whole
-test suite kept working through the split; `--help` is byte-identical to the pre-split CLI. Four
+test suite kept working through the split; `--help` is byte-identical to the pre-split CLI. Five
 tests in `tests/test_sorter.py::TestLayering` hold that contract in place. `REVIEW.md` #14 is closed.
 
 ### `mihon` — sort a Mihon/Tachiyomi backup into categories
@@ -391,6 +420,38 @@ checks its ids and script in CI, and the Colab cell downloads it with the module
 Media routes are **off** unless the slot is started with `--media-root DIR` (repeatable) and refuse
 any path outside those roots — the slot never wanders the filesystem on a caller's word.
 
+### `doctor` — the pre-flight, so a run fails before it starts
+
+A Colab session is the expensive part. `doctor` answers *"is this setup able to run at all?"*
+in one command, with a row per thing that has to be true:
+
+```bash
+python3 sorter.py doctor --url http://127.0.0.1:5001 \
+  --input ~/Pictures/unsorted --out ~/Pictures/sorted
+python3 sorter.py doctor --backup lib.tachibk --rules rules.json --json
+python3 sorter.py doctor --url ... --second-url ... --session-dir ./state
+```
+
+| Row | Green means | Red means |
+|---|---|---|
+| `endpoint` | `/api/extra/version` answered, with the base **and** where it came from (`--url`, `$KCPP_URL`, `koboldcpp_endpoint.json`) | no URL configured, unreachable, or not the KoboldCpp port |
+| `capabilities` | the build reports `vision: true` | `vision: false` — a text-only load (the presets name the fix) |
+| `model` | the model name looks abliterated/uncensored | a general-chat model: it will refuse, and a refusal breaks the JSON contract |
+| `context` | reported by `/api/extra/true_max_context_length` | `< 2048` tokens; `< 8192` is a warning (`--batch 1`) |
+| `escalation` | `--second-url` is up, vision-capable, and has its own key | it is the primary endpoint again, unreachable, or unauthenticated |
+| `pillow` | exact dimensions and ≤448 px downscaling | missing (still works, but probe costs more) |
+| `rules` | the rules file (or the built-in taxonomy) loads, with bucket count and mode | missing, unreadable, or one bucket |
+| `input` | the folder has pictures / the backup opens | nothing found, wrong format |
+| `output` | writable, and ≥1 GiB free for a copy-only sort | unwritable, or the run would fill the disk |
+| `overlap` | `--out` and `--input` are separate trees | the output is inside the input: it will be re-scanned |
+| `session` | `--session-dir` is writable | staged review answers would be lost on a restart |
+
+Every red row carries the command that fixes it, `WARN` rows are survivable, and `SKIP` rows
+mean "you did not ask that question" (`--out` missing → no free-space row) — a skip is never a
+pass. `--json` prints `{ok, kind, failures, warnings, checks[], next}` and exits 1 when anything
+is `FAIL`, so it can gate a notebook cell. Run it **before** the first sort, and again after
+switching presets.
+
 ### The Phase 0 worksheet — turn a run into numbers, not impressions
 
 `WORKLIST.md` makes one real-device pass the gate for everything else, and a gate is only a gate
@@ -433,6 +494,47 @@ times would report four items of truth. `--audit N` closes that hole: it writes
 `phase0-audit.jsonl` with `verdict` empty for N seeded-random **unreviewed** items — fill in `ok`
 or the bucket it should have been, and the next run folds them in automatically (no `--labels`
 needed) as if they had been reviewed.
+
+#### The Mihon half — the same worksheet, for categories
+
+Phase 0 is two runs, not one: ≥50 picture items **and** ≥50 Mihon entries. The Mihon run leaves
+`<backup>.report.jsonl` next to the backup, so the same tool scores it:
+
+```bash
+sorter.py mihon --backup lib.tachibk --out lib.sorted.tachibk --limit 50
+python3 tools/phase0_report.py --mihon lib.sorted.tachibk --session-dir ./state
+python3 tools/phase0_report.py --mihon lib.sorted.tachibk --audit 20 --seed 1
+```
+
+Same bars, same table — the only differences are the nouns (`Category` instead of `Bucket`,
+entries instead of items) and where the truth comes from. A Mihon pass has no
+`review-answers.jsonl`: the CLI writes the backup and asks for an answers file, while the pane
+journals a `commit` with the titles it moved. So the truth order is **the pane's journal
+(`--session-dir`) → `phase0-audit.jsonl`** (hand labels, picked up automatically once filled
+in). Categories touched, review volume, escalation share and per-category miss rate all come
+out the same way — including the `Where the misses went` line
+(`Scenery -> Charts & Data (1)`).
+
+`--audit N` for the Mihon half writes `phase0-audit.jsonl` **next to the backup** with the
+entry's `key` **and** its `title`, because nobody can label a row made of `1:m/1234` by hand.
+
+### The demo run — the whole pipeline with no model at all
+
+Before a Colab session exists, `tools/demo_run.py` builds the **artefacts** a finished run
+leaves behind (pictures, sidecars, report, manifest, taxonomy, review answers, hand audit) so
+the pane and the worksheet can be exercised for free:
+
+```bash
+python3 tools/demo_run.py --out demo-run              # write the demo library
+python3 tools/phase0_report.py --out demo-run/out     # the worksheet, all bars PASS
+python3 tools/demo_run.py --out demo-run --serve      # /start and /review on 5013
+```
+
+12 synthetic pictures go into 7 buckets, 2 land in `_ambiguous/`, one hand-labelled miss stays
+visible, and every Phase 0 bar passes — so `--strict` exits 0 and a *broken* worksheet tool
+shows up as a failing demo instead of a bad surprise on a T4. Nothing talks to KoboldCpp;
+`/api/doctor` from that server is red on the endpoint row, which is the correct answer for a
+demo with no VM. `demo-run/DEMO.md` repeats the commands with that run's paths.
 
 ### Perception is cached, policy is not
 
@@ -492,6 +594,32 @@ prefers accurate attribute extraction).
 - Before a run that will send pictures, the tool asks `/api/extra/version` and **refuses to
   start** on a text-only endpoint (`vision=false`) instead of failing item by item.
 - `--require-abliterated` turns the model-name warning into a hard stop.
+
+### Filter tags — what nh-dw's `library.html` filters on
+
+Every bucket publishes `tags`: short, lowercase chips that a browser page can build its filter
+from without understanding the rules engine. They come from the bucket's `"tags"` list when the
+rules file gives one, otherwise from its own match terms plus its name, so a rules file that
+never mentions tags still produces a usable filter.
+
+They land in three places, all written by the run:
+
+| File | Field | Use |
+|---|---|---|
+| `taxonomy.json` (in `--out`) | `buckets[].tags` | one small file for the whole taxonomy: build the chip list once, no sidecar reads |
+| `<file>.png.json` (sidecar) | `bucket_tags` | the stable half — the chips this picture's bucket publishes |
+| `<file>.png.json` (sidecar) | `tags` | `bucket_tags` first, then the model's own visual tags for this picture |
+| `sort-report.jsonl` (a row) | `tags` | the same list, so the worksheet and a JSON consumer see it too |
+
+```json
+{"bucket": "Scenery",
+ "bucket_tags": ["scenery", "landscape", "background"],
+ "tags": ["scenery", "landscape", "background", "rain", "street"]}
+```
+
+Tags are **filter chips, not match conditions**: adding `"tags": ["portrait"]` to a bucket does
+not make the rule fire on portraits — `any`/`all`/`none` still decide. That split is deliberate:
+renaming a chip must never change where a file goes.
 
 ### Rules file
 
@@ -616,7 +744,7 @@ moved, a module missing from the manifest, or the README forgetting the extra.
 
 ```bash
 python3 library-app/tests/test_librarian.py   # 63 tests
-python3 library-app/tests/test_sorter.py      # 162 tests
+python3 library-app/tests/test_sorter.py      # 203 tests
 ```
 
 63 offline tests — no network, no model: a local `ThreadingHTTPServer` mocks KoboldCpp's
@@ -632,7 +760,7 @@ vector-recall ordering (embed-before-vision, catalog order never wins over cosin
 containment, and symlink-safe sidecar/vector/index writes. With Pillow installed all 63 pass; the
 7 image-dependent tests skip cleanly without it.
 
-`test_sorter.py` (162 tests, same mock-server approach) covers the protobuf codec (wire order and
+`test_sorter.py` (203 tests, same mock-server approach) covers the protobuf codec (wire order and
 unknown fields), gzip/zip/raw backup containers, category creation + membership merge +
 `favorite` defaulting, report/cache output, `--out == --backup` refusal, dangling-order
 tolerance, the rules engine (priority, tie-break, `all`/`none`, namespaces, `re:` terms, word
@@ -678,7 +806,7 @@ filled-in audit file being picked up without `--labels`).
 - [x] **Sorter** (`sorter.py` → `library_sorter/`): rule-first bucketing for Mihon backups
       (categories + ComicInfo.xml, add-only, validated rewrite) and for arbitrary picture folders
       (2D/3D/real, character vs object vs screenshot vs chart), with model fallback, suggestion
-      confirm/auto, resume, a two-pane review loop with a journal, an HTTP slot, and 162 offline
+      confirm/auto, resume, a two-pane review loop with a journal, an HTTP slot, a pre-flight doctor, and 203 offline
       tests. The escalation pass can run on a second endpoint (`--second-url`), and
       `tools/phase0_report.py` turns a real run into the seven Phase 0 numbers.
 - [ ] Sorter: validate a rewritten `.tachibk` on a real phone restore (Mihon + a TachiyomiSY

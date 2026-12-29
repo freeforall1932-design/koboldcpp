@@ -87,5 +87,5 @@ jobs:
       - name: Colab download lists match the packages
         run: python tools/check_colab_packages.py
 
-      - name: Review page structure (ids + script syntax)
+      - name: Page structure (review + start: ids, links, script syntax)
         run: python tools/check_review_page.py

@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>کتابخانه — نقشهٔ کار (start)</title>
+<style>
+  :root {
+    --bg: #10131a; --panel: #171b24; --line: #2a3140; --ink: #e8ecf3;
+    --dim: #98a3b5; --ok: #37b76a; --warn: #d9a13b; --fail: #e0556d; --skip: #6b7688;
+    --accent: #6ea8fe;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 18px 16px 40px; background: var(--bg); color: var(--ink);
+    font: 15px/1.7 "Vazirmatn", "Segoe UI", Tahoma, system-ui, sans-serif;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--dim); font-size: 13px; margin-bottom: 18px; }
+  .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+  section {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px 16px;
+  }
+  section h2 { font-size: 15px; margin: 0 0 10px; display: flex; gap: 8px; align-items: center; }
+  section h2 span.n { color: var(--dim); font-weight: 400; font-size: 12px; }
+  p { margin: 6px 0; }
+  code, pre { font-family: ui-monospace, "Cascadia Mono", Menlo, monospace; direction: ltr; }
+  pre {
+    background: #0d1017; border: 1px solid var(--line); border-radius: 8px;
+    padding: 9px 11px; overflow-x: auto; font-size: 12.5px; text-align: left; unicode-bidi: plaintext;
+  }
+  a { color: var(--accent); }
+  .row { display: flex; gap: 10px; align-items: center; padding: 5px 0; border-bottom: 1px solid #1e2431; }
+  .row:last-child { border-bottom: 0; }
+  .name { width: 96px; color: var(--dim); font-size: 12.5px; direction: ltr; text-align: left; }
+  .pill {
+    font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor;
+    min-width: 46px; text-align: center;
+  }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .fail { color: var(--fail); }
+  .skip { color: var(--skip); }
+  .detail { flex: 1; font-size: 12.5px; color: var(--ink); }
+  .hint { font-size: 12px; color: var(--dim); }
+  button {
+    background: #1f2634; color: var(--ink); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 12px; cursor: pointer; font: inherit; font-size: 13px;
+  }
+  button:hover { border-color: var(--accent); }
+  ul { margin: 6px 0; padding-inline-start: 18px; }
+  li { margin: 3px 0; }
+  .muted { color: var(--dim); font-size: 12.5px; }
+</style>
+</head>
+<body>
+<h1>نقشهٔ کار کتابخانه</h1>
+<div class="sub">
+  هر چیزی که برای «فاز ۰» لازم است، از همین‌جا باز می‌شود. این صفحه از اسلاتِ
+  <code>library-sorter</code> سرو می‌شود، پس هر لینکی که nh-dw به آن بدهد کار می‌کند.
+</div>
+
+<div class="grid">
+
+  <section>
+    <h2>۱ · وضعیت (doctor) <span class="n">/api/doctor</span></h2>
+    <p class="muted">همان بررسی‌هایی که <code>sorter.py doctor</code> انجام می‌دهد: نقطهٔ پایانی، مدل،
+      abliterated، vision، طول متن، escalation، Pillow، قواعد، پوشهٔ خروجی، فضای آزاد.</p>
+    <p><button id="doctor-refresh">بررسی کن</button>
+      <span class="hint" id="doctor-stamp"></span></p>
+    <div id="doctor-rows"><p class="muted">هنوز بررسی نشده.</p></div>
+  </section>
+
+  <section>
+    <h2>۲ · بازبینی <span class="n">/review</span></h2>
+    <p>صفحهٔ دو-پنلی (فارسی، راست‌به‌چپ): برای هر تصویر یا عنوانِ مشکوک یک سؤال بله/خیر،
+      و هیچ فایلی بدون تأیید شما جابه‌جا نمی‌شود.</p>
+    <p><a id="review-link" href="/review">رفتن به صفحهٔ بازبینی ←</a></p>
+    <p class="muted">برای فعال‌شدن باید اسلات با <code>--media-root</code> (تصاویر) یا
+      <code>--backup</code> (میهون) اجرا شده باشد؛ وگرنه صفحه باز می‌شود ولی صف خالی است.</p>
+  </section>
+
+  <section>
+    <h2>۳ · کاربرگ فاز ۰ <span class="n">tools/phase0_report.py</span></h2>
+    <p>دو نیمهٔ گیت، با یک ابزار:</p>
+<pre># نیمهٔ تصاویر
+python3 tools/phase0_report.py --out out/
+
+# نیمهٔ میهون (فایل بکاپ مرتب‌شده)
+python3 tools/phase0_report.py --mihon lib.sorted.tachibk \
+    --session-dir state/
+
+# همان اعداد به‌صورت JSON و به‌صورت دروازه (exit 1)
+python3 tools/phase0_report.py --out out/ --json
+python3 tools/phase0_report.py --out out/ --strict</pre>
+    <p class="muted">معیارها: حجم بازبینی ≤۲۰٪ · درستیِ حدسِ پیش‌فرض ≥۸۰٪ · سهم escalation ≤۲۰٪.</p>
+  </section>
+
+  <section>
+    <h2>۴ · دمو بدون مدل <span class="n">tools/demo_run.py</span></h2>
+    <p>یک کتابخانهٔ ساختگی می‌سازد، درخت مرتب‌شده و sidecar و گزارش را می‌نویسد، و صفحهٔ
+      بازبینی و کاربرگ را پر می‌کند — بدون GPU و بدون تماس با KoboldCpp.</p>
+<pre>python3 tools/demo_run.py --out demo-run
+python3 tools/demo_run.py --out demo-run --serve --port 5013</pre>
+    <p class="muted">بعد از اجرا، <code>demo-run/DEMO.md</code> دقیقاً همین چهار قدم را تکرار می‌کند.</p>
+  </section>
+
+  <section>
+    <h2>۵ · راهنما <span class="n">/docs/…</span></h2>
+    <ul>
+      <li><a href="/docs/README.md">README — شروع سریع و ارجاع</a></li>
+      <li><a href="/docs/MODEL.md">MODEL — کدام مدل، با چه بودجه‌ای</a></li>
+      <li><a href="/docs/WORKLIST.md">WORKLIST — گیت فاز ۰ و کارهای باز</a></li>
+      <li><a href="/docs/REVIEW.md">REVIEW — چرا این‌طور بازبینی می‌کنیم</a></li>
+      <li><a href="/docs/NHDW_WIRING.md">NHDW_WIRING — قرارداد اسلات</a></li>
+      <li><a href="/docs/">همهٔ فایل‌ها</a></li>
+    </ul>
+  </section>
+
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var token = new URLSearchParams(location.search).get("token") || "";
+  function headers() {
+    return token ? { "X-Library-Sorter-Token": token } : {};
+  }
+  function withToken(path) {
+    return token ? path + (path.indexOf("?") < 0 ? "?" : "&") + "token=" +
+                   encodeURIComponent(token) : path;
+  }
+  document.getElementById("review-link").href = withToken("/review");
+
+  var labels = {
+    endpoint: "نقطهٔ پایانی", capabilities: "قابلیت‌ها", model: "مدل", context: "طول متن",
+    escalation: "escalation", pillow: "Pillow", rules: "قواعد", input: "ورودی",
+    output: "خروجی", overlap: "هم‌پوشانی", session: "نشست"
+  };
+  var statusFa = { ok: "سبز", warn: "هشدار", FAIL: "قرمز", skip: "رد" };
+
+  function render(data) {
+    var rows = document.getElementById("doctor-rows");
+    rows.textContent = "";
+    (data.checks || []).forEach(function (check) {
+      var line = document.createElement("div");
+      line.className = "row";
+      var name = document.createElement("div");
+      name.className = "name";
+      name.textContent = labels[check.name] ? labels[check.name] + " · " + check.name
+                                            : check.name;
+      var pill = document.createElement("span");
+      pill.className = "pill " + (check.status === "FAIL" ? "fail" : check.status);
+      pill.textContent = statusFa[check.status] || check.status;
+      var detail = document.createElement("div");
+      detail.className = "detail";
+      detail.textContent = check.detail || "";
+      if (check.hint) {
+        var hint = document.createElement("div");
+        hint.className = "hint";
+        hint.textContent = check.hint;
+        detail.appendChild(hint);
+      }
+      line.appendChild(name); line.appendChild(pill); line.appendChild(detail);
+      rows.appendChild(line);
+    });
+    var stamp = document.getElementById("doctor-stamp");
+    var failed = (data.failures || 0), warned = (data.warnings || 0);
+    stamp.textContent = (failed ? failed + " قرمز" : "بدون قرمز") +
+      (warned ? " · " + warned + " هشدار" : "") +
+      (data.next ? " · قدم بعدی: " + data.next
+                 : (failed ? " · اول ردیف‌های قرمز را درست کنید" : ""));
+  }
+
+  function run() {
+    var rows = document.getElementById("doctor-rows");
+    rows.textContent = "در حال بررسی…";
+    fetch("/api/doctor", { headers: headers() })
+      .then(function (response) {
+        if (!response.ok) { throw new Error("HTTP " + response.status); }
+        return response.json();
+      })
+      .then(render)
+      .catch(function (error) {
+        rows.textContent = "";
+        var note = document.createElement("p");
+        note.className = "muted";
+        note.textContent = "بررسی نشد: " + error.message +
+          " (اگر اسلات توکن دارد، ?token=… را به آدرس این صفحه اضافه کنید)";
+        rows.appendChild(note);
+      });
+  }
+  document.getElementById("doctor-refresh").addEventListener("click", run);
+  run();
+})();
+</script>
+</body>
+</html>

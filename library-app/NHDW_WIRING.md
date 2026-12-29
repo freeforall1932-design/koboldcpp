@@ -202,6 +202,61 @@ header from the sort. Response **200** `application/json`:
 
 Use it to render a category picker instead of hard-coding bucket names in the extension.
 
+### 3.4b `GET /start`, `GET /docs/<name>`, `GET /api/doctor` — navigation and pre-flight
+
+nh-dw links; it does not shell out. So the slot serves the map, and the extension only has to put
+**one** link in its navigation:
+
+| Route | Auth | Answer |
+|---|---|---|
+| `GET /start` (alias `/start.html`) | none | the start page: doctor (live), review pane, worksheet commands (both halves), the no-model demo, the docs. Carries `?token=` through to `/review` |
+| `GET /review` (= `/`) | none | the two-pane review page |
+| `GET /docs` | none | an index of the allow-listed documents |
+| `GET /docs/<name>` | none | that document as `text/plain`. `name` must be in `DOCS` (`README.md`, `MODEL.md`, `WORKLIST.md`, `REVIEW.md`, `CHANGELOG.md`, `NHDW_HANDOFF.md`, `NHDW_WIRING.md`, `WORKLOG.md`); anything else — including `../` — is a **404** |
+| `GET /api/doctor` | **slot token** | `sorter.py doctor` as JSON (below), cached 30 s |
+
+```json
+{"ok": false, "kind": "media", "failures": 1, "warnings": 0,
+ "checks": [{"name": "endpoint", "status": "FAIL", "detail": "no endpoint configured",
+             "hint": "pass --url http://..."}, …],
+ "next": "python3 sorter.py media --limit 5 --dry-run …",
+ "checked_at": "2026-12-27T10:00:00+00:00", "source": "slot"}
+```
+
+`status` is `ok` / `warn` / `FAIL` / `skip`. Render all four differently: **`skip` means "not
+asked", not "fine"** — the slot has no run folder of its own, so `input`/`output`/`overlap` come back
+`skip` until the operator runs the CLI with `--input`/`--out`. Every `FAIL`/`warn` carries a `hint`
+with the command that fixes it, and `failures > 0` is the only thing worth blocking on.
+
+Two integration notes:
+
+- **Do not poll faster than the cache.** The answer is cached for 30 s; a UI that refreshes on tab
+  focus is fine, a `setInterval(…, 1000)` just re-renders the same payload.
+- **The page needs the token to fetch the doctor** but not to load. If the slot has a token, deep-link
+  `/start?token=<secret>` and the page passes it to `/api/doctor` (header) and `/review` (query).
+
+### 3.4c `taxonomy.json` and sidecar `tags` — what `library.html` filters on
+
+A sorted folder carries `<out>/taxonomy.json` (written by every `sorter.py media` run) and one
+sidecar per picture. Both publish the same per-bucket chips:
+
+```json
+{"version": 1, "mode": "auto", "default_bucket": "Other",
+ "buckets": [{"bucket": "Scenery", "priority": 20, "description": "…",
+              "catch_all": false, "tags": ["scenery", "landscape", "background"]}, …]}
+```
+
+```json
+{"bucket": "Scenery",
+ "bucket_tags": ["scenery", "landscape", "background"],
+ "tags": ["scenery", "landscape", "background", "rain", "street"]}
+```
+
+Build the filter from `taxonomy.json` once (no per-file reads), then filter files by their sidecar
+`tags` (bucket chips first, then the model's own visual tags). Tags are **chips, not match
+conditions**: they never decide where a file went, so a UI can rename or group them without touching
+the sorter's behaviour.
+
 ### 3.5 What the sorter will never do
 
 - touch or delete the input backup, `ComicInfo.xml` of unrelated folders, or the source images;
@@ -400,6 +455,8 @@ upscaler changes pixels. Do not merge their settings; do reuse one slot-URL/toke
 
 ## 6. Verification checklist for the combined session (do it in one pass)
 
+0. Open `<sorter>/start` and confirm the doctor renders (a red `endpoint` row is correct before a
+   model is up), `/review` shows the pane, and `/docs/README.md` loads as text.
 1. Start both slots with tokens; `GET /api/extra/version` on each returns the expected
    `result`/`slot`.
 2. Wrong token on each slot → **401** with `{"error": …}`; `OPTIONS /api/upscale` and

@@ -1434,3 +1434,97 @@ the product.** The prose-heavy docs were describing a repo whose first click loa
 Suites unchanged (**162 / 63 / 40**, **225** under one discover); `colab.ipynb` valid JSON;
 `check_colab_packages` reports "4 download list(s) match the packages, 2 library preset(s) complete
 and documented (default: Library Sort 8B (Library))"; pyflakes clean.
+
+## Reachable, measurable, and demonstrable — round 25
+
+Round 24 fixed the first click. Round 25 answers the question the gate was dodging: *can anyone
+find and run the gate?* Four tools, one rule — if nh-dw cannot link to it, it does not exist.
+
+### 1. `doctor`, because a Colab session is the expensive part
+
+`tools/phase0_report.py` measures a run that happened. Nothing measured the ten minutes before it:
+wrong preset, a text-only load (`vision: false`), a general-chat model that refuses on the first
+ecchi cover and breaks the JSON contract, a 2048-token context, an endpoint that is up but on the
+*review* port, `--out` inside `--input` (which re-scans the output on the next run), a full disk on a
+copy-only sort. Every one of those is a five-second check and a wasted session otherwise.
+
+`sorter.py doctor` is eleven rows, each `ok`/`warn`/`FAIL`/`skip`, and the two design decisions that
+mattered:
+
+- **It probes the endpoint itself, never `resolve_endpoint`.** The resolver is allowed to fall back
+  to a placeholder; a doctor that reports green because of a fallback is worse than no doctor. A dead
+  VM must read red.
+- **`skip` is not a pass.** No `--out` means no free-space row, and the row *says* "pass --out PATH",
+  because the failure mode of a checklist is a row that nobody can distinguish from success.
+
+Every red row carries the command that fixes it, and `--json` exits 1 on any `FAIL` so a notebook can
+gate. The same rows are served at `/api/doctor` (below) — one implementation, two faces.
+
+### 2. The Mihon half was unmeasurable
+
+`WORKLIST.md` has said "≥50 picture items **and** ≥50 Mihon entries" for rounds. Only the picture
+half had a worksheet. The Mihon run leaves `<backup>.report.jsonl`; what it does not leave is
+`review-answers.jsonl`, because a Mihon review pass journals into `--session-dir` instead.
+
+So `--mihon BACKUP` reads the report and takes truth from the pane's journal, then from a hand audit
+written next to the backup — and reuses `build_report`'s arithmetic rather than a copy of it, because
+two implementations of one bar is how the two halves of a gate start disagreeing. Two bugs found on
+the way, both from assuming the picture half's field names:
+
+- `key_of()` read `source` as an identity. In a *report row* `source` is the **decider**
+  (`model`/`rule`/`default`), so every rule-decided entry collapsed onto one key and the reviewed
+  counts came out wrong. Identity is now `src`/`path`/`key`/`id`/`title`, never `source`.
+- Hand labels use titles, and the first version indexed rows by path only. A label naming the
+  bucket an item already landed in also counted as a miss — it does not; naming the same bucket is a
+  pass, which is what a human means by it.
+
+### 3. Tags, for the page that has to filter 3,000 files
+
+nh-dw-2.0's `library.html` needs chips, and asking it to parse `rules.json` (with `any`/`all`/`none`
+and namespaces) would couple the UI to the rules engine forever. So a bucket now publishes `tags`:
+explicit `"tags": [...]` if the rules file has it, else derived from its own match terms. They travel
+in `<out>/taxonomy.json` (one file for the whole taxonomy), in each sidecar (`bucket_tags` = the
+stable half; `tags` = that plus the model's visual tags for the picture) and in the report rows.
+
+The line I did not blur: **tags are filter chips, not match conditions.** Adding `"tags": ["portrait"]`
+does not make the rule fire on portraits. If chips decided matches, renaming a chip for the UI would
+move files — the worst possible coupling between a display concern and a filesystem one.
+
+### 4. A demo run, so the tools are tested before the GPU bill
+
+Twelve synthetic PNGs (hand-rolled zlib/struct writer — the sorter reads dimensions from the header,
+so Pillow is not needed), sorted into seven buckets, two parked in `_ambiguous/`, answers in the pane's
+log, one hand-labelled miss. Every Phase 0 bar passes, so `--strict` exiting 0 is a test of the
+*tooling*: if the demo goes red, the worksheet broke, not the model. `--serve` starts the slot on those
+artefacts, so `/start` and `/review` are clickable with no endpoint at all.
+
+`DEMO.md` is written with that run's paths, because a demo whose instructions say `demo-run/out` while
+you ran `--out /tmp/x` is a demo that teaches you to distrust it.
+
+### 5. Navigation — the part the ask was actually about
+
+"Make sure nh-dw can navigate through all of this." nh-dw links; it does not shell out. So the slot
+serves the map:
+
+- `GET /start` — the page: doctor live (fetches `/api/doctor`), the pane, the worksheet commands
+  (both halves, plus `--strict`), the demo, and the docs. Persian, RTL, same visual language as the
+  review pane, and it carries `?token=` through to the pane link so a token-protected slot is still
+  usable.
+- `GET /api/doctor` — the CLI's report as JSON, behind the slot token, cached 30 s. A polling tab
+  must not turn into a stream of probes against a Colab VM that is already paying for tokens.
+- `GET /docs/<name>` — allow-listed markdown as `text/plain`. The allow-list is a list of **names**
+  (`DOCS`), never a path: `/docs/../sorter.py` is a 404 and a test pins it. `/start` and `/docs/` sit
+  outside `/api/`, so the map loads without a token; the doctor behind it does not.
+
+The page lives in `web/start.html`, next to `web/review.html` — a file, not a Python string, for the
+same reason the pane became a file: a 16 KB page inside a module cannot be linted or reviewed. Both
+are re-read on change, so editing one never needs a slot restart.
+
+The Colab cell now prints the `/start` link next to the auth reminder, and its fallback download list
+carries `web/start.html`, `library_sorter/doctor.py` and `tools/demo_run.py` — a file the notebook
+does not fetch is a feature the Colab user does not have.
+
+Suites: **203 / 63 / 40** (sorter +18 doctor, +7 Mihon worksheet, +6 tags/taxonomy, +10 demo/start),
+**225** under one discover; pyflakes clean; `colab.ipynb` valid JSON and byte-stable under its own
+dumper; `check_colab_packages` unchanged ("4 download list(s) match …, default: Library Sort 8B
+(Library)").

@@ -24,6 +24,7 @@ LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "")
 
 REPORT_NAME = "sort-report.jsonl"
 MANIFEST_NAME = "sort-manifest.jsonl"
+TAXONOMY_NAME = "taxonomy.json"
 
 
 REVIEW_DIR = "_ambiguous"

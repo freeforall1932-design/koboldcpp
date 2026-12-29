@@ -1,6 +1,6 @@
 # WORKLIST — remaining tasks, review checklist, known limitations
 
-> **Where the build stands:** every *code* item the ask needed is in and tested — 162 sorter tests,
+> **Where the build stands:** every *code* item the ask needed is in and tested — 203 sorter tests,
 > a package instead of a 4.9 k-line script, a tested manifest, and one model-call path that can
 > span two endpoints. **The review list is empty (#1–#24).** What is left is the real-device pass:
 > the first real Colab run, prompt tuning on the actual model, one real library slice, one phone
@@ -22,7 +22,7 @@ here and stay as written; this is what "next" means.
 | Decision | Why it is settled |
 |---|---|
 | rules → model → default; ambiguity is never auto-resolved | one unclassifiable item can never stop a run; `<bucket>/_ambiguous/` + one yes/no question is the contract |
-| `sorter.py` is a 598-line façade over twelve modules | review #14, both stages; pinned by `TestLayering`, `--help` byte-identical |
+| `sorter.py` is a 701-line façade over twelve modules | review #14, both stages; pinned by `TestLayering`, `--help` byte-identical |
 | the parser lives in `library_sorter/cli.py`, the entry point stays `sorter.py` | the Colab cell runs `python3 sorter.py serve` |
 | packaging is metadata + a test, not a distribution | Colab downloads files; `pyproject.toml` is for a dev machine and CI |
 | one call path, two endpoints (`--url` / `--second-url`) | the bulk pass and the escalation have different budgets |
@@ -31,6 +31,8 @@ here and stay as written; this is what "next" means.
 | **capacity is not the constraint, prefill time is** | `--gpulayers` defaults to autofit, so a model that does not fit VRAM still loads by spilling layers to system RAM (a T4 ≈ 15 GB VRAM + ~12 GB RAM). Sorting is image-prefill-bound, so the spill costs seconds per picture: a bigger model belongs on `--second-url`, never in the bulk pass |
 | no llama.cpp patch in this fork | a vision arch is `tools/mtmd/models/<family>.cpp` (76 of them) and upstream owns it |
 | images only, no OCR, no extension in this repo | the UI is nh-dw-2.0's `library.html` |
+| **navigation lives in the slot** (`/start`, `/docs/<name>`, `/api/doctor`) | nh-dw links, it does not shell out; the docs allow-list is names, never paths, and `/api/doctor` answers the *same* checks as the CLI so the page and the terminal cannot disagree |
+| **tags are filter chips, not match conditions** | `any`/`all`/`none` decide where a file goes; `"tags"` only decides what a browser page can filter by, so renaming a chip can never move a file |
 
 ### Phase 0 — the gate: one real-device pass (nothing else ships before it)
 
@@ -47,12 +49,19 @@ is chosen from those numbers.
 | one restored `.tachibk` | Mihon + a TachiyomiSY fork on a phone | restores, categories intact |
 | wall clock + tokens per 100 items, VRAM headroom | the worksheet, the slot's log, `nvidia-smi` | fits a T4 with room to spare |
 
-**The numbers come out of one command now, not out of memory.** After the run and the review loop:
+**The gate is now three commands, and none of them needs a GPU to be useful.** Run `doctor` first,
+then the two halves of the worksheet:
 
 ```bash
+python3 sorter.py doctor --url <colab-url> --input ~/Pictures/unsorted --out ~/Pictures/sorted
+# every red row names its fix; doctor --json exits 1 on a FAIL, so a cell can gate on it
+
 python3 tools/phase0_report.py --out ~/Pictures/sorted --audit 40   # worksheet + a sample to label
 # fill in phase0-audit.jsonl by hand ("ok", or the bucket it should have been), then:
 python3 tools/phase0_report.py --out ~/Pictures/sorted --strict     # exit 1 if a bar fails
+
+python3 tools/phase0_report.py --mihon lib.sorted.tachibk --session-dir ./state --audit 20
+python3 tools/phase0_report.py --mihon lib.sorted.tachibk --session-dir ./state --strict
 ```
 
 It reads `sort-report.jsonl`, `sort-manifest.jsonl` and the review artefacts (no model, no network)
@@ -61,6 +70,17 @@ see: VRAM headroom, the phone restore and tokens/100 come out as blanks to fill 
 a worksheet that estimates them is how an assumption gets mistaken for a measurement.
 `--strict` is what turns "I think it went well" into a pass/fail. The output is markdown, so the
 `WORKLOG.md` entry is a paste, not a transcription.
+
+The **Mihon half** is scored by the same tool (`--mihon BACKUP`, truth from the pane's
+`--session-dir` journal or a hand audit written next to the backup), so "≥50 picture items **and**
+≥50 Mihon entries" is one table shape, not two. And `tools/demo_run.py` builds a complete run with
+no model at all: if the demo's `--strict` exits 0 and the real run's does not, the difference is the
+model, which is the only thing Phase 0 is supposed to be measuring.
+
+**Reachable, not just written down.** nh-dw-2.0 does not shell out, so every surface above is one
+click from the slot: `/start` (doctor live, pane, worksheet commands, demo, docs),
+`/api/doctor` (same checks, JSON, token-gated, cached 30 s), `/docs/<name>` (allow-listed markdown).
+A Phase 0 tool nobody can find from the UI is a tool that does not get used at 3 a.m.
 
 ### Phase 1 — the quality loop, cheapest first (each step chosen by Phase 0)
 
@@ -323,11 +343,11 @@ VLM+Embeddings backend (`colab.ipynb`) + (b) zero-dependency headless Python bat
   round-14 smoke test): the session's `committed` list stores the destination a "no" landed in, and
   answer rows that name no key are a 400 instead of a no-op Finish.
 - [x] **A package behind the façade (review #14, stages 1–2, done)**: `sorter.py` went 4,908 →
-  **598 lines**; everything it held is now twelve modules in `library_sorter/` (5,242 lines) —
-  `common`, `protobuf`, `rules`, `journal`, `model`, `suggest`, `review`, `media`, `mihon`, `slot`,
-  `cli`. The façade keeps the `sys.path` bootstrap, 165 re-exports and `python3 sorter.py serve`;
-  `TestLayering` (5 tests) pins that no module imports it back, `--help` is byte-identical, and the
-  Colab cell downloads the package.
+  **701 lines**; everything it held is now twelve modules in `library_sorter/` (6,029 lines) —
+  `common`, `protobuf`, `rules`, `journal`, `model`, `suggest`, `review`, `media`, `mihon`,
+  `doctor`, `slot`, `cli`. The façade keeps the `sys.path` bootstrap, 194 re-exports and
+  `python3 sorter.py serve`; `TestLayering` (5 tests) pins that no module imports it back,
+  `--help` is byte-identical, and the Colab cell downloads the package.
 - [x] **Combined nh-dw briefing** — `NHDW_WIRING.md` covers the sorter slot **and** the upscaler
   slot in one document (ports 5013/5012, capability gating, one verification checklist) so the
   extension session wires both at once.

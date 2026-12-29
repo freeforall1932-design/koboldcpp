@@ -119,6 +119,37 @@ def _terms(spec):
     return []
 
 
+def bucket_tags(name, spec=None, any_terms=(), all_terms=()):
+    """The filter chips a bucket publishes to the browser page.
+
+    Explicit `"tags": [...]` wins; otherwise the tags are derived from the bucket's own
+    match terms (the value half of `namespace:value`) plus its name, which is what a
+    filtered page needs anyway. Everything is lowercased and de-duplicated in order, so
+    the same rules file always yields the same chips.
+    """
+    spec = spec or {}
+    raw = []
+    if isinstance(spec.get("tags"), (list, tuple)):
+        raw.extend(str(tag) for tag in spec["tags"])
+    else:
+        for term in list(any_terms) + list(all_terms):
+            text = str(term).strip()
+            if ":" in text:
+                text = text.split(":", 1)[1]
+            if text.lower().startswith("re:"):
+                continue
+            raw.append(text)
+        raw.append(name)
+    tags, seen = [], set()
+    for tag in raw:
+        text = norm_text(tag)
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        tags.append(text)
+    return tags
+
+
 class Bucket:
     def __init__(self, spec, index=0):
         self.index = index
@@ -128,6 +159,8 @@ class Bucket:
         self.any = _terms(spec.get("any"))
         self.all = _terms(spec.get("all"))
         self.none = _terms(spec.get("none"))
+        self.tags = bucket_tags(self.name, spec, self.any, self.all)
+        self.explicit_tags = isinstance(spec.get("tags"), (list, tuple))
         if not self.name:
             raise ValueError(f"bucket #{index} has no name")
 
@@ -180,6 +213,26 @@ class RuleSet:
     def valid_names(self):
         return [b.name for b in self.buckets]
 
+    def tags_for(self, name):
+        """Filter chips for a bucket name — exact first, then the fuzzy matcher."""
+        for bucket in self.buckets:
+            if bucket.name == name:
+                return list(bucket.tags)
+        bucket = self.bucket_by_name(name) if name else None
+        return list(bucket.tags) if bucket else []
+
+    def taxonomy(self):
+        """`<out>/taxonomy.json`: what a browser page needs to build its filter chips."""
+        return {
+            "version": 1,
+            "mode": self.mode,
+            "default_bucket": self.default_bucket,
+            "buckets": [{"bucket": b.name, "priority": b.priority,
+                         "description": b.description,
+                         "catch_all": b.catch_all, "tags": list(b.tags)}
+                        for b in self.buckets],
+        }
+
     def bucket_by_name(self, name, cutoff=0.78):
         """Exact (normalised) name, else the closest bucket name above a cutoff."""
         target = norm_text(name)
@@ -221,18 +274,23 @@ def default_rules(kind="media"):
             "new_bucket_min_items": 2,
             "buckets": [
                 {"name": "Doujin", "priority": 30,
-                 "any": {"genre": ["doujinshi", "doujin"], "tag": ["doujin"]}},
+                 "any": {"genre": ["doujinshi", "doujin"], "tag": ["doujin"]},
+                 "tags": ["doujin", "doujinshi"]},
                 {"name": "Manga", "priority": 20,
                  "any": {"genre": ["manga"], "tag": ["long strip"]},
-                 "none": {"genre": ["doujinshi"]}},
+                 "none": {"genre": ["doujinshi"]},
+                 "tags": ["manga", "long strip"]},
                 {"name": "Manhwa / Manhua", "priority": 25,
                  "any": {"genre": ["manhwa", "manhua", "webtoon"],
-                         "tag": ["manhwa", "manhua"]}},
+                         "tag": ["manhwa", "manhua"]},
+                 "tags": ["manhwa", "manhua", "webtoon"]},
                 {"name": "Western / Comic", "priority": 15,
-                 "any": {"genre": ["western", "comic", "comic book"]}},
+                 "any": {"genre": ["western", "comic", "comic book"]},
+                 "tags": ["western", "comic", "comic book"]},
                 {"name": "One-shots & Anthology", "priority": 10,
                  "any": {"genre": ["one shot", "oneshot", "anthology"],
-                         "tag": ["one shot", "anthology"]}},
+                         "tag": ["one shot", "anthology"]},
+                 "tags": ["one shot", "anthology"]},
             ],
         }
     return {
@@ -245,32 +303,40 @@ def default_rules(kind="media"):
         "buckets": [
             {"name": "Characters", "priority": 40,
              "description": "a person or creature is the focus of the picture",
-             "any": {"subject": ["character"]}},
+             "any": {"subject": ["character"]},
+             "tags": ["character", "person", "portrait"]},
             {"name": "Objects", "priority": 30,
              "description": "a thing, product, vehicle, food or item is the focus",
-             "any": {"subject": ["object"]}},
+             "any": {"subject": ["object"]},
+             "tags": ["object", "product", "food", "vehicle"]},
             {"name": "Scenery", "priority": 20,
              "description": "landscape, room or background with no single focus",
-             "any": {"subject": ["scenery"]}},
+             "any": {"subject": ["scenery"]},
+             "tags": ["scenery", "landscape", "background"]},
             {"name": "Charts & Data", "priority": 35,
              "description": "stock charts, graphs, dashboards, trading screens",
              "any": {"content": ["stock chart", "data chart", "chart"],
                      "subject": ["chart ui"], "tag": ["chart", "candlestick",
-                                                     "graph", "ticker"]}},
+                                                     "graph", "ticker"]},
+             "tags": ["chart", "graph", "candlestick", "ticker", "dashboard"]},
             {"name": "Screenshots & Text", "priority": 30,
              "description": "app/web UI, chat, documents, pages of text",
              "any": {"content": ["ui screenshot", "text document", "screenshot"],
-                     "subject": ["text document", "chart ui"]}},
+                     "subject": ["text document", "chart ui"]},
+             "tags": ["screenshot", "ui", "document", "text"]},
             {"name": "Manga & Comics", "priority": 30,
              "description": "manga pages, comic panels, speech bubbles",
              "any": {"content": ["manga page", "comic panel", "anime screenshot"],
-                     "tag": ["manga", "panel", "speech bubble", "comic"]}},
+                     "tag": ["manga", "panel", "speech bubble", "comic"]},
+             "tags": ["manga", "comic", "panel", "speech bubble"]},
             {"name": "Illustration", "priority": 25,
              "description": "2D or 3D drawn artwork that is not a page or a photo",
-             "any": {"dimension": ["2d", "3d"], "content": ["illustration"]}},
+             "any": {"dimension": ["2d", "3d"], "content": ["illustration"]},
+             "tags": ["illustration", "2d", "3d", "artwork"]},
             {"name": "Photographs", "priority": 20,
              "description": "photographs of the real world",
-             "any": {"dimension": ["real life", "hybrid"], "content": ["photo"]}},
+             "any": {"dimension": ["real life", "hybrid"], "content": ["photo"]},
+             "tags": ["photo", "real life"]},
         ],
     }
 

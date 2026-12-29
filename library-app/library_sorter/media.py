@@ -29,6 +29,7 @@ from .common import (
     REVIEW_MANIFEST,
     SlotError,
     SlugRegistry,
+    TAXONOMY_NAME,
     _move_with_sidecar,
     _patch_sidecar,
     _probability,
@@ -688,6 +689,11 @@ def cmd_media(args):
 
     for path, digest, decision, probe in plan:
         meta = decision.get("meta") or {}
+        # Filter chips for a browser page: the bucket's published taxonomy first (stable,
+        # from rules.json), then whatever visual tags the model added for this picture.
+        bucket_tags = ruleset.tags_for(decision["bucket"])
+        visual_tags = [norm_text(tag) for tag in (meta.get("tags") or []) if norm_text(tag)]
+        tags = list(dict.fromkeys(bucket_tags + visual_tags))[:24]
         folder = _media_destination(out_dir, decision, meta, args.layout, slugs)
         dest = unique_destination(folder, path.name, digest)
         action = args.move and "move" or (args.link and "link" or "copy")
@@ -709,6 +715,9 @@ def cmd_media(args):
                     # re-ask) can then say which model the candidate came from.
                     atomic_write_bytes(sidecar, json.dumps({
                         "source": str(path), "sha256": digest, "bucket": decision["bucket"],
+                        # `tags` is what nh-dw-2.0's library.html filters on; `bucket_tags`
+                        # is the stable half, so a chip can stay scoped to its bucket.
+                        "tags": tags, "bucket_tags": bucket_tags,
                         "decision": decision, "probe": probe, "sorted_at": now_iso(),
                         "model": model_name or "", "mode": mode,
                     }, indent=1, ensure_ascii=False).encode("utf-8"))
@@ -723,7 +732,8 @@ def cmd_media(args):
                 counters["dry"] += 1
             rows.append({"sha256": digest, "src": str(path),
                          "dest": "" if args.dry_run else str(dest),
-                         "bucket": decision["bucket"], "source": decision["source"],
+                         "bucket": decision["bucket"], "tags": tags,
+                         "source": decision["source"],
                          "confidence": decision["confidence"], "why": decision["why"],
                          "needs_review": decision["needs_review"],
                          "question": review_question(decision) if decision["needs_review"] else "",
@@ -737,6 +747,11 @@ def cmd_media(args):
 
     report = Path(args.report) if args.report else out_dir / REPORT_NAME
     write_jsonl(report, rows)
+    # One file a browser page can read to build its filter chips without opening a single
+    # sidecar — and the same list every sidecar's `bucket_tags` was cut from.
+    atomic_write_bytes(out_dir / TAXONOMY_NAME,
+                       json.dumps(ruleset.taxonomy(), indent=1,
+                                  ensure_ascii=False).encode("utf-8"))
     info("")
     info("bucket                    count")
     for name, count in counters.most_common():

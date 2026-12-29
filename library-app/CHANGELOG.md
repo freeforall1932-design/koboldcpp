@@ -3,6 +3,34 @@
 Newest first. The reasoning behind each round lives in `WORKLOG.md`; this file is for skimming and
 for "when did that change?".
 
+## Round 25 — the gate becomes reachable: doctor, both worksheet halves, filter tags, a no-model demo
+- **`sorter.py doctor`** (new module): eleven checks — endpoint (with where the URL came from),
+  capabilities (vision true/false/missing), model name (abliterated or not), context length
+  (`<2048` fail, `<8192` warn), escalation endpoint, Pillow, rules load, input readable, output
+  writable with ≥1 GiB free, `--out` inside `--input`, `--session-dir` writable. Every red row
+  carries the command that fixes it; `--json` emits `{ok, kind, failures, warnings, checks[], next}`
+  and exits 1 on any `FAIL`, so a notebook cell can gate on it. `skip` is never a pass.
+- **The Mihon half of Phase 0** is scored by the same tool: `phase0_report.py --mihon BACKUP
+  [--session-dir DIR]` reads `<backup>.report.jsonl` and the pane's journal (or
+  `phase0-audit.jsonl` written next to the backup, with titles) and prints the same table — the
+  same bars, the same `Where the misses went` line, `Category` instead of `Bucket`.
+- **Filter tags**: every bucket publishes `tags` (explicit in the rules file, else derived from its
+  own terms). They land in `<out>/taxonomy.json`, in each sidecar (`bucket_tags` = the stable half,
+  `tags` = taxonomy + this picture's visual tags) and in the report rows — the chips nh-dw-2.0's
+  `library.html` filters on. Tags are chips, not match conditions: `any`/`all`/`none` still decide.
+- **`tools/demo_run.py`**: builds a complete 12-picture run with no model and no GPU (sidecars,
+  report, manifest, taxonomy, parked items, answers, hand audit), and a `--serve` that puts the pane
+  and the start page on screen. Every Phase 0 bar passes on it, so `--strict` exiting 0 is a test of
+  the *tooling*; `demo-run/DEMO.md` repeats the commands with that run's paths.
+- **Navigation, not just existence**: the slot now serves `GET /start` (doctor live, pane, worksheet
+  commands, demo, docs), `GET /docs/<name>` (allow-listed markdown as `text/plain`, names only —
+  `/docs/../sorter.py` is a 404) and `GET /api/doctor` (the same checks as the CLI, cached 30 s,
+  behind the slot token). The Colab cell prints `/start` and `/review` links and downloads
+  `web/start.html` + `tools/demo_run.py` + `library_sorter/doctor.py`.
+- 203 sorter tests (was 180): doctor, the Mihon worksheet, tags/taxonomy, the demo, and the new
+  routes — including that a polling tab sees the cached doctor answer and that `/api/doctor` is 401
+  without the token.
+
 ## Round 24 — the notebook opens on the job, not on a chat model
 - The launch cell's `Template` dropdown now **defaults to `Library Sort 8B (Library)`**, which is what
   a fresh Colab session press-plays. It used to open on `Gemma4 E4B Uncensored (General)`: this fork

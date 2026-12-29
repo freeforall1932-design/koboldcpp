@@ -20,6 +20,7 @@ Layout, in dependency order — each module imports only the ones before it:
   review     answers file, destinations, the per-pass options
   media      the picture flow, its review queue, re-ask
   mihon      the backup flow, ComicInfo.xml, its review queue
+  doctor     `doctor`: the preflight a real run deserves
   slot       `serve`: routes, token, containment, the two-pane page
   cli        the parser, `main`, and the three small commands
 
@@ -54,6 +55,7 @@ from library_sorter.common import (  # noqa: E402
     REVIEW_MANIFEST as REVIEW_MANIFEST,
     SlotError as SlotError,
     SlugRegistry as SlugRegistry,
+    TAXONOMY_NAME as TAXONOMY_NAME,
     _move_file as _move_file,
     _move_with_sidecar as _move_with_sidecar,
     _patch_sidecar as _patch_sidecar,
@@ -208,14 +210,42 @@ from library_sorter.mihon import (  # noqa: E402
     update_comicinfo as update_comicinfo,
 )
 
+from library_sorter.doctor import (  # noqa: E402
+    CHECKS as CHECKS,
+    CONTEXT_FLOOR as CONTEXT_FLOOR,
+    FAIL as FAIL,
+    OK as OK,
+    SKIP as SKIP,
+    WARN as WARN,
+    check_capabilities as check_capabilities,
+    check_context as check_context,
+    check_endpoint as check_endpoint,
+    check_input as check_input,
+    check_model as check_model_status,
+    check_output as check_output,
+    check_overlap as check_overlap,
+    check_pillow as check_pillow,
+    check_rules as check_rules,
+    check_second as check_second_endpoint,
+    cmd_doctor as cmd_doctor,
+    doctor_report as doctor_report,
+    render as render_doctor,
+    resolve_key as resolve_key,
+    resolve_url as resolve_url,
+)
+
 from library_sorter.slot import (  # noqa: E402
+    DOCS as DOCS,
+    DOCTOR_TTL as DOCTOR_TTL,
     DRAIN_CEILING as DRAIN_CEILING,
     JOB_CACHE_LIMIT as JOB_CACHE_LIMIT,
     REVIEW_PAGE as REVIEW_PAGE,
     SLOT_NAME as SLOT_NAME,
+    START_PAGE as START_PAGE,
     SLOT_TOKEN_HEADER as SLOT_TOKEN_HEADER,
     SLOT_VERSION as SLOT_VERSION,
-    _REVIEW_PAGE_CACHE as _REVIEW_PAGE_CACHE,
+    _DOCTOR_CACHE as _DOCTOR_CACHE,
+    _PAGE_CACHE as _PAGE_CACHE,
     _drain_body as _drain_body,
     _slot_classify as _slot_classify,
     _slot_multipart as _slot_multipart,
@@ -223,8 +253,12 @@ from library_sorter.slot import (  # noqa: E402
     _slot_ruleset as _slot_ruleset,
     _slot_sort_mihon as _slot_sort_mihon,
     cmd_serve as cmd_serve,
+    doc_text as doc_text,
+    doctor_args as doctor_args,
+    doctor_payload as doctor_payload,
     review_page_html as review_page_html,
     slot_health as slot_health,
+    start_page_html as start_page_html,
 )
 
 from library_sorter.cli import (  # noqa: E402
@@ -240,10 +274,55 @@ from library_sorter.cli import (  # noqa: E402
 # above it (and `slot` borrows the parser from `cli` lazily, so nothing imports back here).
 __all_modules__ = (
     "common", "protobuf", "rules", "journal", "model", "suggest", "review",
-    "media", "mihon", "slot", "cli",
+    "media", "mihon", "doctor", "slot", "cli",
 )
 
 __all__ = [
+
+    # library_sorter.doctor
+
+    "CHECKS",
+
+    "CONTEXT_FLOOR",
+
+    "FAIL",
+
+    "OK",
+
+    "SKIP",
+
+    "WARN",
+
+    "check_capabilities",
+
+    "check_context",
+
+    "check_endpoint",
+
+    "check_input",
+
+    "check_model_status",
+
+    "check_output",
+
+    "check_overlap",
+
+    "check_pillow",
+
+    "check_rules",
+
+    "check_second_endpoint",
+
+    "cmd_doctor",
+
+    "doctor_report",
+
+    "render_doctor",
+
+    "resolve_key",
+
+    "resolve_url",
+
 
     # library_sorter.common
 
@@ -272,6 +351,8 @@ __all__ = [
     "REVIEW_DIR",
 
     "REVIEW_MANIFEST",
+
+    "TAXONOMY_NAME",
 
     "SlotError",
 
@@ -557,13 +638,21 @@ __all__ = [
 
     "REVIEW_PAGE",
 
+    "START_PAGE",
+
+    "DOCS",
+
+    "DOCTOR_TTL",
+
     "SLOT_NAME",
 
     "SLOT_TOKEN_HEADER",
 
     "SLOT_VERSION",
 
-    "_REVIEW_PAGE_CACHE",
+    "_DOCTOR_CACHE",
+
+    "_PAGE_CACHE",
 
     "_drain_body",
 
@@ -580,6 +669,14 @@ __all__ = [
     "cmd_serve",
 
     "review_page_html",
+
+    "start_page_html",
+
+    "doc_text",
+
+    "doctor_args",
+
+    "doctor_payload",
 
     "slot_health",
 

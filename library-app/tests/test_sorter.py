@@ -77,6 +77,7 @@ class MockKobold(BaseHTTPRequestHandler):
                        "embeddings": False, "jinja": True, "protected": False}
     chat_content = "{}"
     model_list = {"data": [{"id": "Qwen3-VL-8B-Instruct-abliterated-v2.Q6_K"}]}
+    context_length = {"value": 16384}
     requests = []
     auth_headers = []
 
@@ -86,6 +87,8 @@ class MockKobold(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/api/extra/version":
             body = json.dumps(type(self).version_payload).encode()
+        elif self.path == "/api/extra/true_max_context_length":
+            body = json.dumps(type(self).context_length).encode()
         elif self.path == "/v1/models":
             body = json.dumps(type(self).model_list).encode()
         elif self.path.startswith("/thumb/"):
@@ -231,6 +234,9 @@ class SorterTest(unittest.TestCase):
     def setUp(self):
         MockKobold.chat_content = "{}"
         MockKobold.model_list = {"data": [{"id": "Qwen3-VL-8B-Instruct-abliterated-v2.Q6_K"}]}
+        MockKobold.context_length = {"value": 16384}
+        MockKobold.version_payload = {"version": "test-1", "llm": True, "vision": True,
+                                      "embeddings": False, "jinja": True, "protected": False}
         MockKobold.requests = []
         MockKobold.auth_headers = []
         librarian.API_KEY = None
@@ -864,6 +870,47 @@ MEDIA_REPLY_CHART = json.dumps({"items": [{
     "caption": "a trading chart", "confidence": 0.95, "suggest_bucket": None}]})
 
 
+class TestTaxonomy(unittest.TestCase):
+    """Per-bucket `tags`: the chips a browser page filters on, and where they come from."""
+
+    def test_explicit_tags_win_and_are_normalised(self):
+        ruleset = sorter.RuleSet({"buckets": [
+            {"name": "Charts", "any": {"content": ["stock chart"]},
+             "tags": ["Chart", "candlestick", "chart", " "]}]})
+        self.assertEqual(ruleset.tags_for("Charts"), ["chart", "candlestick"])
+
+    def test_derived_tags_come_from_the_bucket_terms(self):
+        ruleset = sorter.RuleSet({"buckets": [
+            {"name": "Street", "any": {"content": ["bus stop"], "subject": ["vehicle"]}}]})
+        self.assertEqual(ruleset.tags_for("Street"), ["bus stop", "vehicle", "street"])
+
+    def test_tags_for_falls_back_to_the_fuzzy_bucket_match(self):
+        ruleset = sorter.RuleSet({"buckets": [
+            {"name": "Charts & Data", "any": {"content": ["chart"]},
+             "tags": ["chart", "graph"]}]})
+        self.assertEqual(ruleset.tags_for("charts and data"), ["chart", "graph"])
+        self.assertEqual(ruleset.tags_for(""), [])
+
+    def test_the_taxonomy_document_lists_every_bucket(self):
+        ruleset = sorter.RuleSet(sorter.default_rules("media"))
+        doc = ruleset.taxonomy()
+        self.assertEqual(doc["version"], 1)
+        self.assertEqual([row["bucket"] for row in doc["buckets"]],
+                         [bucket.name for bucket in ruleset.buckets])
+        charts = next(row for row in doc["buckets"] if row["bucket"] == "Charts & Data")
+        self.assertIn("candlestick", charts["tags"])
+        self.assertFalse(charts["catch_all"])
+        self.assertTrue(all(tag == tag.lower() for row in doc["buckets"] for tag in row["tags"]))
+
+    def test_the_built_in_chips_are_short_and_unique(self):
+        for kind in ("media", "mihon"):
+            doc = sorter.RuleSet(sorter.default_rules(kind)).taxonomy()
+            for row in doc["buckets"]:
+                self.assertTrue(row["tags"], f"{kind}/{row['bucket']} publishes no tags")
+                self.assertEqual(len(row["tags"]), len(set(row["tags"])))
+                self.assertTrue(all(len(tag) <= 24 for tag in row["tags"]))
+
+
 class TestMedia(SorterTest):
     def make_input(self):
         folder = self.dir / "in"
@@ -905,6 +952,37 @@ class TestMedia(SorterTest):
         self.assertTrue((out / sorter.REPORT_NAME).is_file())
         # originals untouched (copy, not move)
         self.assertTrue((folder / "b_page.png").is_file())
+
+    def test_sidecar_publishes_filter_tags_and_the_run_publishes_the_taxonomy(self):
+        folder = self.make_input()
+        rules = write_rules(self.dir / "rules.json", [
+            {"name": "Charts", "priority": 20, "any": {"content": ["stock chart"]},
+             "tags": ["chart", "candlestick"]},
+            {"name": "Comics", "priority": 20, "any": {"content": ["manga page"]},
+             "tags": ["manga"]},
+        ])
+        out = self.dir / "out"
+        MockKobold.chat_content = [MEDIA_REPLY_CHART, MEDIA_REPLY_MANGA, MEDIA_REPLY_MANGA]
+        with self.quiet():
+            self.run_sorter(["media", "--input", str(folder), "--out", str(out),
+                             "--rules", str(rules), "--mode", "auto", "--url", self.base,
+                             "--batch", "1", "--sidecar"])
+        sidecar = json.loads((out / "Charts" / "a_chart.png.json").read_text())
+        self.assertEqual(sidecar["bucket_tags"], ["chart", "candlestick"])
+        self.assertEqual(sidecar["tags"][:2], ["chart", "candlestick"],
+                         "the bucket's chips come first, in rules order")
+        self.assertIn("grid", sidecar["tags"], "the model's own visual tag is kept too")
+        self.assertEqual(len(sidecar["tags"]), len(set(sidecar["tags"])))
+
+        taxonomy = json.loads((out / sorter.TAXONOMY_NAME).read_text())
+        self.assertEqual([row["bucket"] for row in taxonomy["buckets"]], ["Charts", "Comics"])
+        self.assertEqual(taxonomy["buckets"][1]["tags"], ["manga"])
+
+        rows = [json.loads(line) for line in
+                (out / sorter.REPORT_NAME).read_text().splitlines()]
+        self.assertTrue(all(row["tags"] for row in rows), "report rows are filterable too")
+        chart = next(row for row in rows if row["src"].endswith("a_chart.png"))
+        self.assertIn("candlestick", chart["tags"])
 
     def test_rerun_is_free_and_does_not_duplicate(self):
         folder = self.make_input()
@@ -2992,6 +3070,115 @@ class TestPhase0Report(unittest.TestCase):
             self.tool.build_report(self.root)
         self.assertIn(sorter.REPORT_NAME, str(caught.exception))
 
+    # ------------------------------------------------------------------ #
+    # the Mihon half of the gate
+    # ------------------------------------------------------------------ #
+
+    def mihon_rows(self):
+        return [
+            {"key": "1:m/1", "title": "Alpha", "genres": ["Action"], "bucket": "Characters",
+             "confidence": 0.9, "source": "rule", "needs_review": False},
+            {"key": "1:m/2", "title": "Beta", "genres": ["Action"], "bucket": "Characters",
+             "confidence": 0.5, "source": "model", "needs_review": True,
+             "candidates": ["Scenery"]},
+            {"key": "1:m/3", "title": "Gamma", "genres": [], "bucket": "Scenery",
+             "confidence": 0.55, "source": "model+2nd", "needs_review": True,
+             "candidates": ["Charts & Data"]},
+            {"key": "1:m/4", "title": "Delta", "genres": ["Romance"], "bucket": "Unsorted",
+             "confidence": 0.3, "source": "default", "needs_review": True,
+             "candidates": ["Characters"]},
+            {"key": "1:m/5", "title": "Epsilon", "genres": ["Comedy"], "bucket": "Characters",
+             "confidence": 0.95, "source": "rule", "needs_review": False},
+        ]
+
+    def mihon_backup(self):
+        backup = self.root / "lib.sorted.tachibk"
+        backup.write_bytes(b"placeholder")      # the tool only ever reads the report
+        self.report(self.mihon_rows(), name="lib.sorted.tachibk.report.jsonl")
+        return backup
+
+    def session(self, changes):
+        state = self.root / "state"
+        state.mkdir(exist_ok=True)
+        (state / sorter.REVIEW_JOURNAL).write_text(
+            json.dumps({"event": "commit", "job": "j1", "changes": changes}) + "\n",
+            encoding="utf-8")
+        return state
+
+    def test_mihon_counts_deciders_and_review_volume(self):
+        backup = self.mihon_backup()
+        data = self.tool.build_mihon_report(backup)
+        self.assertEqual(data["kind"], "mihon")
+        self.assertEqual(data["items"], 5)
+        self.assertEqual(data["review_flagged"], 3)
+        self.assertEqual(data["escalated"], 1)
+        self.assertEqual(data["sources"]["rule"]["items"], 2)
+        self.assertEqual(data["checks"]["review_volume"]["value"], "60.0%")
+        self.assertFalse(data["checks"]["review_volume"]["ok"])
+        self.assertEqual(data["truth_source"], "", "no journal and no labels yet")
+        rendered = self.tool.render(data)
+        self.assertIn("Mihon run", rendered)
+        self.assertIn("| Category |", rendered)
+
+    def test_the_session_journal_is_the_mihon_ground_truth(self):
+        backup = self.mihon_backup()
+        state = self.session([{"id": "Beta", "name": "Beta", "from": "Characters", "to": ""},
+                             {"id": "Gamma", "name": "Gamma", "from": "Scenery",
+                              "to": "Charts & Data"}])
+        data = self.tool.build_mihon_report(backup, session_dir=state)
+        self.assertEqual(data["judged"], 2)
+        self.assertEqual(data["kept"], 1)
+        self.assertEqual(data["moved"], 1)
+        self.assertIn("review-journal.jsonl", data["truth_source"])
+        self.assertEqual(data["checks"]["default_hit"]["value"], "50.0%")
+        self.assertEqual(data["confusions"][0]["move"], "Scenery -> Charts & Data")
+        scenery = next(row for row in data["per_bucket"] if row["bucket"] == "Scenery")
+        self.assertEqual(scenery["miss_rate"], "100.0%")
+
+    def test_a_hand_label_naming_the_same_category_is_not_a_miss(self):
+        backup = self.mihon_backup()
+        labels = self.root / "labels.jsonl"
+        labels.write_text(json.dumps({"title": "Alpha", "verdict": "Characters"}) + "\n"
+                          + json.dumps({"title": "Delta", "verdict": "ok"}) + "\n",
+                          encoding="utf-8")
+        data = self.tool.build_mihon_report(backup, labels_path=labels)
+        self.assertEqual(data["judged"], 2)
+        self.assertEqual(data["kept"], 2, "a label naming the landing category is a pass")
+        self.assertEqual(data["confusions"], [])
+
+    def test_mihon_audit_names_titles_and_skips_what_the_journal_answered(self):
+        backup = self.mihon_backup()
+        state = self.session([{"id": "Beta", "name": "Beta", "from": "Characters", "to": ""}])
+        path, sampled, pending = self.tool.write_mihon_audit(backup, 4, seed=1, session_dir=state)
+        self.assertEqual(pending, 4, "one of five was already committed in the pane")
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(all(row["verdict"] == "" for row in rows))
+        self.assertTrue(all(row["title"] for row in rows))
+        self.assertNotIn("Beta", [row["title"] for row in rows])
+
+    def test_a_filled_audit_is_picked_up_without_labels(self):
+        backup = self.mihon_backup()
+        path, _sampled, _pending = self.tool.write_mihon_audit(backup, 2, seed=3)
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        rows[0]["verdict"] = "ok"
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        data = self.tool.build_mihon_report(backup, labels_path=path)
+        self.assertIn("phase0-audit.jsonl", data["truth_source"])
+        self.assertGreaterEqual(data["judged"], 1)
+
+    def test_a_missing_report_says_how_to_make_one(self):
+        backup = self.root / "nothing.tachibk"
+        backup.write_bytes(b"x")
+        with self.assertRaises(SystemExit) as caught:
+            self.tool.build_mihon_report(backup)
+        self.assertIn("sorter.py mihon", str(caught.exception.code))
+
+    def test_out_and_mihon_are_mutually_exclusive(self):
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.tool.main(["--out", str(self.root), "--mihon", str(self.root / "b.tachibk")])
+
     def test_json_output_matches_the_table(self):
         self.report([self.row("a.png", "Objects")])
         buffer = io.StringIO()
@@ -3001,6 +3188,209 @@ class TestPhase0Report(unittest.TestCase):
         self.assertEqual(data["items"], 1)
         self.assertEqual(data["buckets"][0]["bucket"], "Objects")
 
+
+class TestDoctor(SorterTest):
+    """`sorter.py doctor` — the preflight, and the fact that it never dies mid-check."""
+
+    def doctor(self, *extra, expect_exit=None):
+        argv = ["doctor", "--url", self.base, *extra]
+        if expect_exit is None:
+            return sorter.main(argv)
+        with self.assertRaises(SystemExit) as caught:
+            sorter.main(argv)
+        self.assertEqual(caught.exception.code, expect_exit)
+        return None
+
+    def doctor_json(self, *extra, expect_exit=None):
+        argv = ["doctor", "--url", self.base, "--json", *extra]
+        buffer = io.StringIO()
+        if expect_exit is None:
+            with contextlib.redirect_stdout(buffer):
+                sorter.main(argv)
+        else:
+            with contextlib.redirect_stdout(buffer), self.assertRaises(SystemExit) as caught:
+                sorter.main(argv)
+            self.assertEqual(caught.exception.code, expect_exit)
+        return json.loads(buffer.getvalue())
+
+    def pictures(self, count=3, folder="pics"):
+        root = self.dir / folder
+        root.mkdir(exist_ok=True)
+        for index in range(count):
+            (root / f"p{index}.png").write_bytes(png_bytes(8, 8))
+        return root
+
+    def mihon_backup(self, path=None):
+        path = path or self.dir / "lib.tachibk"
+        data, _proto = backup_bytes(
+            [manga_bytes(source=i, url=f"m/{i}", title=f"Title {i}", genres=("Action",))
+             for i in range(1, 4)],
+            categories=[("Unsorted", 1)])
+        path.write_bytes(data)
+        return path
+
+    def test_a_good_setup_passes_and_suggests_the_next_command(self):
+        pics = self.pictures()
+        out = self.dir / "sorted"
+        report = self.doctor_json("--input", str(pics), "--out", str(out))
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["failures"], 0)
+        names = [check["name"] for check in report["checks"]]
+        self.assertEqual(names, list(sorter.CHECKS))
+        statuses = {check["name"]: check["status"] for check in report["checks"]}
+        self.assertEqual(statuses["endpoint"], "ok")
+        self.assertEqual(statuses["model"], "ok")
+        self.assertEqual(statuses["context"], "ok")
+        self.assertEqual(statuses["rules"], "ok")
+        self.assertEqual(statuses["input"], "ok")
+        self.assertIn("--limit 5 --dry-run", report["next"])
+        self.assertIn("3 picture(s)", report["checks"][names.index("input")]["detail"])
+
+    def test_no_endpoint_is_a_failure_not_a_crash(self):
+        with unittest.mock.patch.dict(os.environ, {"KCPP_URL": ""}, clear=False):
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer), self.assertRaises(SystemExit) as caught:
+                sorter.main(["doctor"])
+        self.assertEqual(caught.exception.code, 1)
+        self.assertIn("no endpoint configured", buffer.getvalue())
+        self.assertIn("koboldcpp_endpoint.json", buffer.getvalue())
+
+    def test_an_endpoint_file_supplies_the_url(self):
+        (self.dir / "koboldcpp_endpoint.json").write_text(
+            json.dumps({"url": self.base, "api_key": "secret"}), encoding="utf-8")
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            sorter.main(["doctor", "--json"])
+        report = json.loads(buffer.getvalue())
+        endpoint = next(c for c in report["checks"] if c["name"] == "endpoint")
+        self.assertEqual(endpoint["status"], "ok")
+        self.assertIn("koboldcpp_endpoint.json", endpoint["detail"])
+        key, source = sorter.resolve_key(sorter.build_parser().parse_args(["doctor"]))
+        self.assertEqual(key, "secret")
+        self.assertIn("koboldcpp_endpoint.json", source)
+
+    def test_a_text_only_model_fails_and_says_which_preset(self):
+        MockKobold.version_payload = {"version": "test-1", "llm": True, "vision": False}
+        report = self.doctor_json(expect_exit=1)
+        caps = next(c for c in report["checks"] if c["name"] == "capabilities")
+        self.assertEqual(caps["status"], "fail")
+        self.assertIn("Library Sort 8B (Library)", caps["hint"])
+        self.assertFalse(report["ok"])
+
+    def test_a_model_that_is_not_abliterated_warns_but_does_not_block(self):
+        MockKobold.model_list = {"data": [{"id": "Qwen3-VL-8B-Instruct.Q6_K"}]}
+        report = self.doctor_json()
+        model = next(c for c in report["checks"] if c["name"] == "model")
+        self.assertEqual(model["status"], "warn")
+        self.assertIn("abliterated", model["hint"])
+        self.assertTrue(report["ok"], "a warning must not stop a run")
+
+    def test_a_small_context_window_fails(self):
+        MockKobold.context_length = {"value": 1024}
+        report = self.doctor_json(expect_exit=1)
+        context = next(c for c in report["checks"] if c["name"] == "context")
+        self.assertEqual(context["status"], "fail")
+        self.assertIn("CustomCtxSize", context["hint"])
+
+    def test_the_context_route_missing_is_a_skip_not_a_failure(self):
+        MockKobold.context_length = None          # the mock answers 404 for it
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            sorter.main(["doctor", "--url", self.base, "--json"])
+        report = json.loads(buffer.getvalue())
+        context = next(c for c in report["checks"] if c["name"] == "context")
+        self.assertEqual(context["status"], "skip")
+        self.assertTrue(report["ok"])
+
+    def test_a_broken_rules_file_fails_with_the_fix(self):
+        bad = self.dir / "rules.json"
+        bad.write_text("{not json", encoding="utf-8")
+        report = self.doctor_json("--rules", str(bad), expect_exit=1)
+        rules = next(c for c in report["checks"] if c["name"] == "rules")
+        self.assertEqual(rules["status"], "fail")
+        self.assertIn("not valid JSON", rules["detail"])
+
+    def test_a_missing_rules_file_points_at_init_rules(self):
+        report = self.doctor_json("--rules", str(self.dir / "nope.json"), expect_exit=1)
+        rules = next(c for c in report["checks"] if c["name"] == "rules")
+        self.assertIn("init-rules", rules["hint"])
+
+    def test_a_real_rules_file_reports_the_buckets_it_will_use(self):
+        path = self.dir / "rules.json"
+        write_rules(path, [{"name": "Cats", "when": {"any": ["cat"]}},
+                           {"name": "Dogs", "when": {"any": ["dog"]}}])
+        report = self.doctor_json("--rules", str(path), "--kind", "media")
+        rules = next(c for c in report["checks"] if c["name"] == "rules")
+        self.assertEqual(rules["status"], "ok")
+        self.assertIn("2 bucket(s)", rules["detail"])
+        self.assertIn("default 'Unsorted'", rules["detail"])
+
+    def test_an_empty_picture_folder_fails(self):
+        empty = self.dir / "empty"
+        empty.mkdir()
+        report = self.doctor_json("--input", str(empty), expect_exit=1)
+        source = next(c for c in report["checks"] if c["name"] == "input")
+        self.assertEqual(source["status"], "fail")
+
+    def test_output_inside_the_input_is_a_warning(self):
+        pics = self.pictures()
+        report = self.doctor_json("--input", str(pics), "--out", str(pics / "sorted"))
+        overlap = next(c for c in report["checks"] if c["name"] == "overlap")
+        self.assertEqual(overlap["status"], "warn")
+        self.assertIn("re-scanned", overlap["hint"])
+
+    def test_an_unwritable_destination_fails(self):
+        blocker = self.dir / "blocked"
+        blocker.write_text("not a folder", encoding="utf-8")
+        report = self.doctor_json("--out", str(blocker / "sorted"), expect_exit=1)
+        output = next(c for c in report["checks"] if c["name"] == "output")
+        self.assertEqual(output["status"], "fail")
+
+    def test_a_second_endpoint_that_is_the_primary_one_warns(self):
+        report = self.doctor_json("--second-url", self.base + "/")
+        escalation = next(c for c in report["checks"] if c["name"] == "escalation")
+        self.assertEqual(escalation["status"], "warn")
+        self.assertIn("same model", escalation["hint"])
+
+    def test_mihon_kind_counts_the_backup_and_finds_the_review_category(self):
+        path = self.mihon_backup()
+        data, _proto = backup_bytes(
+            [manga_bytes(source=i, url=f"m/{i}", title=f"Title {i}")
+             for i in range(1, 3)],
+            categories=[("Unsorted", 1), (sorter.REVIEW_CATEGORY, 2)])
+        path.write_bytes(data)
+        report = self.doctor_json("--backup", str(path))
+        self.assertEqual(report["kind"], "mihon")
+        source = next(c for c in report["checks"] if c["name"] == "input")
+        self.assertEqual(source["status"], "ok")
+        self.assertIn("2 entries", source["detail"])
+        self.assertIn(sorter.REVIEW_CATEGORY, source["detail"])
+
+    def test_a_corrupt_backup_fails_without_a_traceback(self):
+        bad = self.dir / "broken.tachibk"
+        bad.write_bytes(b"not a backup")
+        report = self.doctor_json("--backup", str(bad), expect_exit=1)
+        source = next(c for c in report["checks"] if c["name"] == "input")
+        self.assertEqual(source["status"], "fail")
+        self.assertIn("will not open", source["detail"])
+
+    def test_the_session_folder_is_created_and_probed(self):
+        target = self.dir / "state"
+        report = self.doctor_json("--session-dir", str(target))
+        session = next(c for c in report["checks"] if c["name"] == "session")
+        self.assertEqual(session["status"], "ok")
+        self.assertTrue(target.is_dir())
+
+    def test_the_report_is_json_safe_and_renders(self):
+        report = sorter.doctor_report(self.doctor_args())
+        rendered = sorter.render_doctor(report)
+        self.assertIn("sorter.py doctor", rendered)
+        self.assertIn("ready to run", rendered)
+        json.dumps(report)          # every value must survive a notebook round-trip
+
+    def doctor_args(self):
+        parser = sorter.build_parser()
+        return parser.parse_args(["doctor", "--url", self.base])
 
 class TestPackaging(unittest.TestCase):
     """`pyproject.toml` is a claim about this directory; these check it is still true.
@@ -3054,6 +3444,150 @@ class TestPackaging(unittest.TestCase):
         self.assertEqual(sorter.REVIEW_PAGE, self.APP / "web" / "review.html")
         page = self.manifest()["project"]
         self.assertNotIn("web", json.dumps(page), "the page is not package data and must not be claimed as one")
+
+
+class TestStartSurface(SlotHTTPMixin, SorterTest):
+    """`/start`, `/docs`, `/api/doctor`: the navigation surface nh-dw links to."""
+
+    def test_the_start_page_links_every_phase_zero_tool(self):
+        port = self.start_slot()
+        status, headers, body = self.call(port, "/start", token=None)
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers.get("Content-Type", ""))
+        page = body.decode("utf-8")
+        for needle in ("/review", "/api/doctor", "phase0_report.py", "demo_run.py",
+                       "/docs/README.md"):
+            self.assertIn(needle, page)
+        self.assertIn('dir="rtl"', page)
+        # the token in the URL has to survive the hop to the pane
+        self.assertIn("URLSearchParams", page)
+
+    def test_the_docs_index_and_the_allow_list(self):
+        port = self.start_slot()
+        status, _headers, body = self.call(port, "/docs", token=None)
+        self.assertEqual(status, 200)
+        self.assertIn(b"/docs/README.md", body)
+
+        status, headers, body = self.call(port, "/docs/README.md", token=None)
+        self.assertEqual(status, 200)
+        self.assertIn("text/plain", headers.get("Content-Type", ""))
+        self.assertIn(b"Sorter", body)
+
+        for bad in ("/docs/../sorter.py", "/docs/nope.md", "/docs/"):
+            status, _headers, _body = self.call(port, bad, token=None)
+            self.assertIn(status, (404, 200), bad)
+            if bad != "/docs/":
+                self.assertEqual(status, 404, bad)
+
+    def test_the_doctor_route_is_behind_the_token_and_lists_every_check(self):
+        port = self.start_slot()
+        status, _headers, _body = self.call(port, "/api/doctor", token=None)
+        self.assertEqual(status, 401, "an /api/ route without the token stays closed")
+
+        status, _headers, body = self.call(port, "/api/doctor")
+        self.assertEqual(status, 200)
+        report = json.loads(body)
+        self.assertEqual(report["source"], "slot")
+        self.assertEqual([check["name"] for check in report["checks"]],
+                         list(sorter.CHECKS))
+        self.assertIn("checked_at", report)
+        # the slot knows the endpoint but not a run folder: those rows are honest skips
+        by_name = {check["name"]: check for check in report["checks"]}
+        self.assertEqual(by_name["output"]["status"], "skip")
+        self.assertEqual(by_name["input"]["status"], "skip")
+
+    def test_the_doctor_answer_is_cached_between_polls(self):
+        port = self.start_slot()
+        _status, _headers, first = self.call(port, "/api/doctor")
+        _status, _headers, second = self.call(port, "/api/doctor")
+        self.assertEqual(json.loads(first)["checked_at"], json.loads(second)["checked_at"],
+                         "a reloading tab must not re-probe the VM every time")
+        sorter._DOCTOR_CACHE["at"] = 0.0     # do not leak the cache into other tests
+        sorter._DOCTOR_CACHE["payload"] = None
+
+    def test_a_missing_page_is_a_clear_error_not_a_traceback(self):
+        from library_sorter import slot
+        with self.assertRaises(slot.SlotError) as caught:
+            slot.start_page_html(self.dir / "missing.html")
+        self.assertIn("start page missing", str(caught.exception))
+        with self.assertRaises(slot.SlotError) as caught:
+            slot.doc_text("../../etc/passwd")
+        self.assertIn("unknown document", str(caught.exception))
+
+
+class TestDemoRun(SorterTest):
+    """`tools/demo_run.py`: a full run with no model, and the worksheet that reads it."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        path = Path(__file__).resolve().parents[1] / "tools" / "demo_run.py"
+        spec = importlib.util.spec_from_file_location("demo_run", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        cls.demo = module
+
+    def test_the_demo_writes_a_complete_run(self):
+        out = self.dir / "demo"
+        summary = self.demo.build(out, quiet=True)
+        self.assertEqual(summary["pictures"], 12)
+        self.assertEqual(summary["review"], 2)
+        tree = summary["tree"]
+        for name in (sorter.REPORT_NAME, sorter.MANIFEST_NAME, sorter.TAXONOMY_NAME,
+                     sorter.REVIEW_MANIFEST, "phase0-audit.jsonl"):
+            self.assertTrue((tree / name).is_file(), name)
+        self.assertTrue((out / self.demo.MARKER).is_file())
+        self.assertTrue((out / "DEMO.md").is_file())
+        parked = list(tree.glob(f"*/{sorter.REVIEW_DIR}/*.png"))
+        self.assertEqual(len(parked), 2, "parked pictures stay inside their bucket")
+        self.assertTrue(all(row["tags"] for row in
+                            (json.loads(line) for line in
+                             (tree / sorter.REPORT_NAME).read_text().splitlines())))
+
+    def test_the_demo_passes_the_phase_zero_bars(self):
+        out = self.dir / "demo"
+        summary = self.demo.build(out, quiet=True)
+        tool = load_phase0()
+        data = tool.build_report(summary["tree"])
+        self.assertTrue(data["checks"]["review_volume"]["ok"])
+        self.assertTrue(data["checks"]["default_hit"]["ok"])
+        self.assertTrue(data["checks"]["escalation_share"]["ok"])
+        self.assertGreater(data["judged"], 0, "the demo has to be measurable, not just present")
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            self.assertEqual(tool.main(["--out", str(summary["tree"]), "--strict"]), 0)
+
+    def test_the_demo_notes_repeat_the_commands_with_its_own_paths(self):
+        out = self.dir / "demo"
+        summary = self.demo.build(out, quiet=True)
+        notes = (out / "DEMO.md").read_text(encoding="utf-8")
+        self.assertIn("tools/phase0_report.py", notes)
+        self.assertIn(str(summary["tree"]), notes)
+        self.assertIn("/start", notes)
+        self.assertIn("--serve", notes)
+
+    def test_the_demo_refuses_to_wreck_a_folder_it_did_not_make(self):
+        out = self.dir / "not-a-demo"
+        out.mkdir()
+        (out / "important.txt").write_text("do not delete", encoding="utf-8")
+        with self.assertRaises(SystemExit) as caught:
+            self.demo.build(out, quiet=True)
+        self.assertIn("not a demo folder", str(caught.exception))
+        self.assertTrue((out / "important.txt").is_file())
+
+    def test_the_demo_pictures_are_real_pngs_the_probe_can_read(self):
+        from library_sorter import media
+        blob = self.demo.png_bytes(24, 16, seed=3)
+        self.assertTrue(blob.startswith(b"\x89PNG\r\n\x1a\n"))
+        out = self.dir / "demo"
+        summary = self.demo.build(out, count=3, quiet=True)
+        pictures = sorted((summary["out"] / "in").rglob("*.png"))
+        self.assertEqual(len(pictures), 3)
+        for picture in pictures:
+            info = media.probe_image(picture)
+            self.assertGreater(info["w"], 0, "the header must be readable without Pillow")
+            self.assertGreater(info["h"], 0)
+            self.assertGreater(info["bytes"], 0)
 
 
 class TestLayering(unittest.TestCase):

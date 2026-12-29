@@ -65,6 +65,12 @@ bucket is small, and the ambiguity/review loop bounds what a worse call costs. O
    context size, or its mention in this file, so a half-edited preset cannot ship.
 2. Or check **LoadTextModel** manually in the notebook and paste any GGUF URL + mmproj URL
    (this overrides the template dropdown).
+3. Either way, **ask the endpoint what it actually loaded** before trusting a run: `python3 sorter.py
+   doctor --url <url>` (or `/api/doctor` on the slot, or `GET /start` in a browser) prints the
+   model name, whether it reports `vision`, and the true context length. A preset that silently fell
+   back to a text-only or general-chat load is the one failure this file cannot prevent and the
+   doctor catches in five seconds — `vision=false` is a red row, and a model name without
+   `abliterated`/`uncensored` is a warning, because a refusal breaks the JSON contract mid-run.
 
 ## Uncensoring caveats (be aware, not afraid)
 
